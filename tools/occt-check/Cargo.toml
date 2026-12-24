@@ -1,0 +1,6 @@
+[package]
+name = "occt-check"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+cadrum = "=0.9.3"

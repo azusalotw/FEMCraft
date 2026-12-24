@@ -1,0 +1,55 @@
+//! 找出兩塊實體共用的面。切割後每一塊是獨立的實體，核心不保留「共用面」，
+//! 但相鄰兩塊的節點必須對齊，所以在這裡用幾何比對找回來。
+
+use crate::{P3, Solid, distance};
+
+/// `a` 的第 `face_a` 面與 `b` 的第 `face_b` 面是同一個面。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SharedFace {
+    pub face_a: usize,
+    pub face_b: usize,
+    /// 對應的邊：(a 的邊, b 的邊)。
+    pub edges: Vec<(usize, usize)>,
+}
+
+/// 比對依據：種類相同，而且邊界的每一條邊都能在另一面找到重合的邊（兩端與內部取樣點都重合）。
+/// 平面的邊界相同就是同一個面。曲面的邊界相同不保證面相同，所以只接受平面；平面切割產生的
+/// 共用面一定是平面。
+pub fn shared_faces(a: &Solid, b: &Solid, tol: f64) -> Vec<SharedFace> {
+    let mut out = Vec::new();
+    for (i, fa) in a.faces().iter().enumerate() {
+        if fa.kind != crate::FaceKind::Plane {
+            continue;
+        }
+        for (j, fb) in b.faces().iter().enumerate() {
+            if fb.kind != fa.kind || edge_ids(fa).len() != edge_ids(fb).len() {
+                continue;
+            }
+            if let Some(edges) = match_edges(a, &edge_ids(fa), b, &edge_ids(fb), tol) {
+                out.push(SharedFace { face_a: i, face_b: j, edges });
+            }
+        }
+    }
+    out
+}
+
+fn edge_ids(f: &crate::Face) -> Vec<usize> {
+    f.loops.iter().flatten().map(|e| e.edge).collect()
+}
+
+fn match_edges(a: &Solid, ea: &[usize], b: &Solid, eb: &[usize], tol: f64) -> Option<Vec<(usize, usize)>> {
+    let mut free = eb.to_vec();
+    let mut pairs = Vec::new();
+    for &x in ea {
+        let at = free.iter().position(|&y| same_edge(a, x, b, y, tol))?;
+        pairs.push((x, free.swap_remove(at)));
+    }
+    Some(pairs)
+}
+
+fn same_edge(a: &Solid, x: usize, b: &Solid, y: usize, tol: f64) -> bool {
+    let sample = |s: &Solid, e: usize| -> Option<Vec<P3>> { (0..=4).map(|i| s.edge_point(e, f64::from(i) / 4.0)).collect() };
+    let (Some(p), Some(q)) = (sample(a, x), sample(b, y)) else { return false };
+    let near = |r: &mut dyn Iterator<Item = &P3>| p.iter().zip(r).all(|(m, n)| distance(*m, *n) <= tol);
+    near(&mut q.iter()) || near(&mut q.iter().rev())
+}

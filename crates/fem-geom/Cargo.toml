@@ -1,0 +1,10 @@
+[package]
+name = "fem-geom"
+description = "幾何：讀 STEP、用平面切割、面與邊的查詢、顯示用三角網格。唯一接觸 SolidCraft 的 crate。"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+solidcraft-kernel = { workspace = true }
+thiserror = { workspace = true }

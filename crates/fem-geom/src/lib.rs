@@ -1,0 +1,253 @@
+//! 幾何層：讀 STEP、用平面切割實體、查詢面／邊／頂點、產生顯示用三角網格、點選面。
+//!
+//! 整個專案只有這個 crate 接觸 SolidCraft 的幾何核心，對外只給自己的型別，
+//! 所以日後要換成別的核心時，只需要改這裡。長度單位一律是 mm。
+
+mod adjacency;
+mod pick;
+
+use solidcraft_kernel as k;
+
+pub use adjacency::{SharedFace, shared_faces};
+pub use pick::{Hit, Ray};
+
+pub type P3 = [f64; 3];
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("STEP 檔讀不進來：{0}")]
+    Step(String),
+    #[error("STEP 檔裡沒有實體")]
+    NoSolid,
+    #[error("平面的法線長度不能是 0")]
+    ZeroNormal,
+    #[error("幾何核心拒絕了這個操作：{0}")]
+    Kernel(String),
+}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+fn kernel(e: impl std::fmt::Display) -> Error {
+    Error::Kernel(e.to_string())
+}
+
+fn v(p: P3) -> k::api::Vec3 {
+    k::api::Vec3::new(p[0], p[1], p[2])
+}
+
+fn a(p: k::api::Vec3) -> P3 {
+    [p.x, p.y, p.z]
+}
+
+/// 切割用的無限平面。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CutPlane {
+    pub origin: P3,
+    /// 單位法線。
+    pub normal: P3,
+}
+
+impl CutPlane {
+    /// 一點加法線。
+    pub fn new(origin: P3, normal: P3) -> Result<Self> {
+        let len = dot(normal, normal).sqrt();
+        if !(len.is_finite() && len > 1e-12) {
+            return Err(Error::ZeroNormal);
+        }
+        Ok(Self { origin, normal: normal.map(|c| c / len) })
+    }
+
+    /// 三點決定的平面；三點共線時回傳錯誤。
+    pub fn through(p: P3, q: P3, r: P3) -> Result<Self> {
+        Self::new(p, cross(sub(q, p), sub(r, p)))
+    }
+
+    fn to_kernel(self) -> k::api::Plane {
+        // 任取一個不平行於法線的軸，做出平面上的兩個正交方向。
+        let n = self.normal;
+        let helper = if n[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let x = cross(helper, n);
+        let len = dot(x, x).sqrt();
+        let x = x.map(|c| c / len);
+        k::api::Plane { origin: v(self.origin), x: v(x), y: v(cross(n, x)) }
+    }
+}
+
+/// 面的幾何種類，網格程式用它判斷能不能用規則網格。
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FaceKind {
+    Plane,
+    Cylinder,
+    Cone,
+    Sphere,
+    Torus,
+    Other,
+}
+
+/// 一個面：種類、邊界迴圈（外圈在前），每圈是依序的邊編號。
+#[derive(Clone, Debug)]
+pub struct Face {
+    pub kind: FaceKind,
+    pub loops: Vec<Vec<OrientedEdge>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OrientedEdge {
+    pub edge: usize,
+    /// 迴圈是否沿著邊的起點到終點走。
+    pub forward: bool,
+}
+
+/// 一條邊的兩端頂點編號；封閉的邊（例如圓）兩端相同。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Edge {
+    pub vertices: [usize; 2],
+    pub straight: bool,
+}
+
+/// 顯示用三角網格。`tri_face[i]` 是第 i 個三角形所屬的面。
+#[derive(Clone, Debug, Default)]
+pub struct TriMesh {
+    pub positions: Vec<P3>,
+    pub normals: Vec<P3>,
+    pub triangles: Vec<[u32; 3]>,
+    pub tri_face: Vec<u32>,
+    /// 每條邊的折線，畫輪廓用。
+    pub edges: Vec<Vec<P3>>,
+}
+
+/// 一個封閉實體。複製很便宜（內部共用）。
+#[derive(Clone, Debug)]
+pub struct Solid {
+    pub name: String,
+    body: k::Body,
+    faces: Vec<Face>,
+    edges: Vec<Edge>,
+    vertices: Vec<P3>,
+}
+
+/// 讀 STEP 的結果。`warnings` 要給使用者看，不能默默丟掉。
+#[derive(Clone, Debug)]
+pub struct Import {
+    pub solids: Vec<Solid>,
+    pub warnings: Vec<String>,
+}
+
+/// 讀 STEP 文字內容。檔案裡的單位會換算成 mm。
+pub fn read_step(text: &str) -> Result<Import> {
+    let read = k::step_import(text).map_err(|e| Error::Step(e.to_string()))?;
+    let mut solids = Vec::new();
+    let mut warnings = read.warnings;
+    for b in read.bodies {
+        if b.body.is_manifold_solid().map_err(kernel)? {
+            solids.push(Solid::from_body(b.name, b.body)?);
+        } else {
+            warnings.push(format!("「{}」不是封閉實體，已略過", b.name));
+        }
+    }
+    if solids.is_empty() {
+        return Err(Error::NoSolid);
+    }
+    Ok(Import { solids, warnings })
+}
+
+impl Solid {
+    /// 以兩個對角點做長方體。
+    pub fn block(lo: P3, hi: P3) -> Result<Self> {
+        Self::from_body("block".into(), k::box_solid(v(lo), v(hi)).map_err(kernel)?)
+    }
+
+    fn from_body(name: String, body: k::Body) -> Result<Self> {
+        use k::api::record::brep::{Curve, Loop, Surface};
+        let record = body.try_record().map_err(kernel)?;
+        let faces = record.faces.iter().map(|f| Face {
+            kind: match f.surface {
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => FaceKind::Plane,
+                Surface::Cylinder { .. } => FaceKind::Cylinder,
+                Surface::Cone { .. } => FaceKind::Cone,
+                Surface::Sphere { .. } => FaceKind::Sphere,
+                Surface::Torus { .. } => FaceKind::Torus,
+                _ => FaceKind::Other,
+            },
+            loops: f.loops.iter().filter_map(|l| match l {
+                Loop::Edges { edges } => Some(edges.iter()
+                    .map(|e| OrientedEdge { edge: e.edge as usize, forward: e.forward }).collect()),
+                Loop::Vertex { .. } => None,
+            }).collect(),
+        }).collect();
+        let edges = record.edges.iter().map(|e| Edge {
+            vertices: e.vertices.map(|i| i as usize),
+            straight: matches!(e.curve, Curve::Line { .. }),
+        }).collect();
+        let vertices = record.vertices.iter().map(|p| p.point).collect();
+        Ok(Self { name, faces, edges, vertices, body })
+    }
+
+    pub fn faces(&self) -> &[Face] {
+        &self.faces
+    }
+
+    pub fn edges(&self) -> &[Edge] {
+        &self.edges
+    }
+
+    pub fn vertices(&self) -> &[P3] {
+        &self.vertices
+    }
+
+    /// 體積（mm³），由精確幾何計算，不是由三角網格估計。
+    pub fn volume(&self) -> Result<f64> {
+        self.body.volume_at(1e-6).ok_or_else(|| kernel("算不出體積"))
+    }
+
+    pub fn bounds(&self) -> Result<[P3; 2]> {
+        let b = self.body.exact_bounds().map_err(kernel)?;
+        Ok([a(b.min), a(b.max)])
+    }
+
+    /// 邊上的點，`s` 從 0（起點）到 1（終點），依曲線參數而不是弧長。
+    pub fn edge_point(&self, edge: usize, s: f64) -> Option<P3> {
+        let q = k::query::Query::of(&self.body);
+        let [t0, t1] = q.edge_interval(edge)?;
+        q.edge_at(edge, t0 + s * (t1 - t0)).map(|(p, _)| a(p))
+    }
+
+    /// 用平面切開。平面沒碰到實體時，回傳只有原實體的清單。
+    pub fn split(&self, plane: &CutPlane) -> Result<Vec<Solid>> {
+        let parts = k::split_body(&self.body, &k::SplitTool::Plane(plane.to_kernel())).map_err(kernel)?;
+        if parts.len() == 1 {
+            return Ok(vec![self.clone()]);
+        }
+        parts.into_iter().enumerate()
+            .map(|(i, b)| Solid::from_body(format!("{}-{}", self.name, i + 1), b)).collect()
+    }
+
+    /// 顯示用三角網格；`chord` 是三角形離真實曲面的最大距離（mm）。
+    pub fn display_mesh(&self, chord: f64) -> Result<TriMesh> {
+        let m = self.body.mesh(&k::api::MeshTolerance { chord, angle: Some(k::DISPLAY_ANGLE) }).map_err(kernel)?;
+        Ok(TriMesh {
+            positions: m.positions.iter().copied().map(a).collect(),
+            normals: m.normals.iter().copied().map(a).collect(),
+            triangles: m.triangles,
+            tri_face: m.tri_face,
+            edges: m.edges.iter().map(|e| e.iter().copied().map(a).collect()).collect(),
+        })
+    }
+}
+
+pub(crate) fn sub(p: P3, q: P3) -> P3 {
+    [p[0] - q[0], p[1] - q[1], p[2] - q[2]]
+}
+
+pub(crate) fn dot(p: P3, q: P3) -> f64 {
+    p[0] * q[0] + p[1] * q[1] + p[2] * q[2]
+}
+
+pub(crate) fn cross(p: P3, q: P3) -> P3 {
+    [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
+}
+
+pub(crate) fn distance(p: P3, q: P3) -> f64 {
+    let d = sub(p, q);
+    dot(d, d).sqrt()
+}

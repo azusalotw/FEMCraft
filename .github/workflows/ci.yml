@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # macOS 版只在手動啟動時建置：私人 repository 的 macOS 執行時間會以較高倍率扣免費額度。
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    if: github.event_name != 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      # 介面測試要有 Vulkan 軟體驅動和中文字型才畫得出來。
+      - run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers fonts-noto-cjk
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+
+  macos:
+    if: github.event_name == 'workflow_dispatch'
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked --release
+      - run: cargo build -p femcraft --locked --release
+      # zip 會保留執行權限；上傳工具自己的壓縮不會。
+      - run: |
+          packaging/macos-app.sh out
+          ditto -c -k --keepParent out/FEMCraft.app FEMCraft-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FEMCraft-macos-arm64
+          path: FEMCraft-macos-arm64.zip
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: ui-screenshots
+          path: target/tmp/ui
+          if-no-files-found: ignore

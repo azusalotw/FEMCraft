@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# SolidCraft 改版很快：一律鎖定同一個 commit，升級前先跑 fem-geom 的測試。
+solidcraft-kernel = { git = "https://github.com/tangency-labs/solidcraft", rev = "74a97b54eabad0330c6c618e0747a67a4e0a773b" }
+thiserror = "2"
+
+# 只加速開發：幾何核心不最佳化會非常慢。
+[profile.dev.package."*"]
+opt-level = 1
+debug = false
+
+# 有限元素計算在測試裡的運算量大。
+[profile.dev.package.fem-core]
+opt-level = 2

@@ -1,0 +1,32 @@
+//! 有限元素核心。不碰幾何核心也不碰介面，可以單獨測試。
+//!
+//! 單位由使用者自行一致；本專案其他部分用 mm、N、MPa（與 Abaqus 常見用法相同）。
+//! 應力與應變分量的順序和 Abaqus 相同：11、22、33、12、13、23，剪應變用工程剪應變。
+
+pub mod hex8;
+mod material;
+mod mesh;
+mod solve;
+
+pub use hex8::ElementType;
+pub use material::Elastic;
+pub use mesh::{HEX_FACES, Mesh};
+pub use solve::{Load, Model, Solution, mises};
+
+pub type P3 = [f64; 3];
+/// 11、22、33、12、13、23。
+pub type Voigt = [f64; 6];
+
+#[derive(Debug, thiserror::Error, PartialEq)]
+pub enum Error {
+    #[error("材料參數不合理：需要 E > 0 且 -1 < ν < 0.5，得到 E = {e}、ν = {nu}")]
+    Material { e: f64, nu: f64 },
+    #[error("第 {0} 個元素形狀太扭曲，或節點順序相反（Jacobian 不為正）")]
+    Distorted(usize),
+    #[error("節點編號 {0} 不存在")]
+    NoNode(usize),
+    #[error("方程式無法求解：模型的拘束可能不足，還能自由移動或轉動")]
+    Singular,
+}
+
+pub type Result<T> = std::result::Result<T, Error>;

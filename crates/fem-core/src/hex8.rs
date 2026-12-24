@@ -1,0 +1,221 @@
+//! 8 節點六面體元素 C3D8 與 C3D8R。
+//!
+//! 形狀函數：N_i = (1 + ξ ξ_i)(1 + η η_i)(1 + ζ ζ_i) / 8。
+//!
+//! - C3D8：2×2×2 高斯積分。體積應變用元素平均值（B-bar），材料接近不可壓縮時才不會過硬。
+//! - C3D8R：只在中心積分一次，使用整個元素的平均梯度。這樣有 12 種變形不產生應變（沙漏模式），
+//!   所以加上 Flanagan–Belytschko 的人工剛度壓制。剛度係數是本程式自己選的，和 Abaqus 的預設值不同。
+
+use crate::{Elastic, P3, Voigt};
+
+/// 分析使用的元素。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ElementType {
+    C3D8,
+    C3D8R {
+        /// 沙漏剛度係數，沒有單位。太小會出現鋸齒狀變形，太大會過硬。
+        hourglass: f64,
+    },
+}
+
+impl ElementType {
+    pub const C3D8R: Self = Self::C3D8R { hourglass: 0.05 };
+}
+
+/// 節點的自然座標，順序和 Abaqus 相同。
+pub const CORNERS: [P3; 8] = [
+    [-1.0, -1.0, -1.0], [1.0, -1.0, -1.0], [1.0, 1.0, -1.0], [-1.0, 1.0, -1.0],
+    [-1.0, -1.0, 1.0], [1.0, -1.0, 1.0], [1.0, 1.0, 1.0], [-1.0, 1.0, 1.0],
+];
+
+/// 24×24，自由度順序是節點 1 的 x、y、z，節點 2 的 x、y、z……
+pub type Stiffness = [[f64; 24]; 24];
+/// 每個節點的 ∂N/∂x、∂N/∂y、∂N/∂z。
+type Gradient = [P3; 8];
+
+pub fn shape(p: P3) -> [f64; 8] {
+    CORNERS.map(|c| (0..3).map(|a| 1.0 + p[a] * c[a]).product::<f64>() / 8.0)
+}
+
+/// ∂N/∂ξ、∂N/∂η、∂N/∂ζ。
+pub fn shape_derivative(p: P3) -> Gradient {
+    CORNERS.map(|c| {
+        let t: P3 = std::array::from_fn(|a| 1.0 + p[a] * c[a]);
+        [c[0] * t[1] * t[2] / 8.0, t[0] * c[1] * t[2] / 8.0, t[0] * t[1] * c[2] / 8.0]
+    })
+}
+
+/// 八個高斯點，順序和 `CORNERS` 對應。
+pub fn gauss_points() -> [P3; 8] {
+    CORNERS.map(|c| c.map(|x| x / 3f64.sqrt()))
+}
+
+/// 對實際座標的梯度與 Jacobian 行列式；元素翻面或過度扭曲時沒有答案。
+fn gradient(x: &[P3; 8], p: P3) -> Option<(Gradient, f64)> {
+    let d = shape_derivative(p);
+    // j[a][b] = ∂x_b/∂ξ_a
+    let j: [P3; 3] = std::array::from_fn(|a| std::array::from_fn(|b| (0..8).map(|i| d[i][a] * x[i][b]).sum()));
+    let minor = |r: [usize; 2], c: [usize; 2]| j[r[0]][c[0]] * j[r[1]][c[1]] - j[r[0]][c[1]] * j[r[1]][c[0]];
+    const NEXT: [[usize; 2]; 3] = [[1, 2], [2, 0], [0, 1]];
+    let det: f64 = (0..3).map(|b| j[0][b] * minor(NEXT[0], NEXT[b])).sum();
+    if !(det.is_finite() && det > 0.0) {
+        return None;
+    }
+    // inv[b][a] = ∂ξ_a/∂x_b
+    let inv: [P3; 3] = std::array::from_fn(|b| std::array::from_fn(|a| minor(NEXT[a], NEXT[b]) / det));
+    Some((d.map(|di| std::array::from_fn(|b| (0..3).map(|a| inv[b][a] * di[a]).sum())), det))
+}
+
+/// 某一點的應變計算方式：一般梯度，加上（C3D8 才有的）體積應變修正。
+struct Point {
+    grad: Gradient,
+    /// 平均梯度減去該點梯度，除以 3。
+    volumetric: Gradient,
+    weight: f64,
+}
+
+impl Point {
+    /// B 矩陣中第 `node` 節點的三欄。
+    fn b(&self, node: usize) -> [[f64; 3]; 6] {
+        let ([x, y, z], v) = (self.grad[node], self.volumetric[node]);
+        [
+            [x + v[0], v[1], v[2]],
+            [v[0], y + v[1], v[2]],
+            [v[0], v[1], z + v[2]],
+            [y, x, 0.0],
+            [z, 0.0, x],
+            [0.0, z, y],
+        ]
+    }
+
+    fn strain(&self, u: &[P3; 8]) -> Voigt {
+        let mut e = [0.0; 6];
+        for (n, u) in u.iter().enumerate() {
+            for (e, row) in e.iter_mut().zip(self.b(n)) {
+                *e += (0..3).map(|a| row[a] * u[a]).sum::<f64>();
+            }
+        }
+        e
+    }
+}
+
+/// 算好的一個元素。
+pub struct Hex8 {
+    points: Vec<Point>,
+    /// 沙漏模式的 γ 向量與剛度；C3D8 沒有。
+    hourglass: Option<([[f64; 8]; 4], f64)>,
+    kind: ElementType,
+}
+
+impl Hex8 {
+    /// 形狀不合格時回傳 `None`。
+    pub fn new(kind: ElementType, x: &[P3; 8], shear: f64) -> Option<Self> {
+        let at = gauss_points().map(|p| gradient(x, p));
+        let mut volume = 0.0;
+        let mut mean = [[0.0; 3]; 8];
+        for g in &at {
+            let (g, det) = g.as_ref()?;
+            volume += det;
+            for (m, g) in mean.iter_mut().zip(g) {
+                (0..3).for_each(|a| m[a] += det * g[a]);
+            }
+        }
+        mean.iter_mut().flatten().for_each(|m| *m /= volume);
+        Some(match kind {
+            ElementType::C3D8 => Self {
+                points: at.into_iter().flatten().map(|(grad, weight)| Point {
+                    volumetric: std::array::from_fn(|i| std::array::from_fn(|a| (mean[i][a] - grad[i][a]) / 3.0)),
+                    grad,
+                    weight,
+                }).collect(),
+                hourglass: None,
+                kind,
+            },
+            ElementType::C3D8R { hourglass } => {
+                let stiffness = hourglass * shear * volume * mean.iter().flatten().map(|b| b * b).sum::<f64>();
+                Self {
+                    points: vec![Point { grad: mean, volumetric: [[0.0; 3]; 8], weight: volume }],
+                    hourglass: Some((hourglass_vectors(x, &mean), stiffness)),
+                    kind,
+                }
+            }
+        })
+    }
+
+    pub fn stiffness(&self, material: &Elastic) -> Stiffness {
+        let mut k = [[0.0; 24]; 24];
+        for p in &self.points {
+            for j in 0..8 {
+                let bj = p.b(j);
+                for b in 0..3 {
+                    let s = material.stress(&bj.map(|row| row[b]));
+                    for i in 0..8 {
+                        let bi = p.b(i);
+                        for a in 0..3 {
+                            k[3 * i + a][3 * j + b] += p.weight * (0..6).map(|r| bi[r][a] * s[r]).sum::<f64>();
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((gamma, c)) = &self.hourglass {
+            for i in 0..8 {
+                for j in 0..8 {
+                    let v = c * gamma.iter().map(|g| g[i] * g[j]).sum::<f64>();
+                    (0..3).for_each(|a| k[3 * i + a][3 * j + a] += v);
+                }
+            }
+        }
+        k
+    }
+
+    /// 各積分點的應力：C3D8 有 8 個，C3D8R 有 1 個。
+    pub fn stresses(&self, material: &Elastic, u: &[P3; 8]) -> Vec<Voigt> {
+        self.points.iter().map(|p| material.stress(&p.strain(u))).collect()
+    }
+
+    /// 把積分點的值外插到八個節點。
+    pub fn to_nodes(&self, values: &[Voigt]) -> [Voigt; 8] {
+        match self.kind {
+            ElementType::C3D8R { .. } => [values[0]; 8],
+            // 高斯點本身構成一個小六面體，節點在它的 √3 倍處。
+            ElementType::C3D8 => CORNERS.map(|c| {
+                let n = shape(c.map(|x| x * 3f64.sqrt()));
+                std::array::from_fn(|r| (0..8).map(|q| n[q] * values[q][r]).sum())
+            }),
+        }
+    }
+
+    /// 每個節點分到的體積 ∫N dV，用來分配體積力。
+    pub fn node_volumes(&self, x: &[P3; 8]) -> [f64; 8] {
+        let mut out = [0.0; 8];
+        for p in gauss_points() {
+            // 建立元素時已確認過每個高斯點的 Jacobian 為正。
+            let det = gradient(x, p).map_or(0.0, |g| g.1);
+            out.iter_mut().zip(shape(p)).for_each(|(o, n)| *o += n * det);
+        }
+        out
+    }
+
+    pub fn volume(&self) -> f64 {
+        self.points.iter().map(|p| p.weight).sum()
+    }
+
+    /// 沙漏剛度吸收的能量。佔總應變能的比例偏高時，表示網格太粗。
+    pub fn hourglass_energy(&self, u: &[P3; 8]) -> f64 {
+        self.hourglass.as_ref().map_or(0.0, |(gamma, c)| {
+            gamma.iter().flat_map(|g| (0..3).map(|a| (0..8).map(|i| g[i] * u[i][a]).sum::<f64>()))
+                .map(|q| 0.5 * c * q * q).sum()
+        })
+    }
+}
+
+/// γ = (h − Σ_a (h·x_a) b_a) / 8。扣掉線性部分後，等應變與剛體運動都不會引發沙漏剛度。
+fn hourglass_vectors(x: &[P3; 8], mean: &Gradient) -> [[f64; 8]; 4] {
+    let modes: [fn(P3) -> f64; 4] = [|c| c[1] * c[2], |c| c[0] * c[2], |c| c[0] * c[1], |c| c[0] * c[1] * c[2]];
+    modes.map(|mode| {
+        let h = CORNERS.map(mode);
+        let hx: P3 = std::array::from_fn(|a| (0..8).map(|i| h[i] * x[i][a]).sum());
+        std::array::from_fn(|i| (h[i] - (0..3).map(|a| hx[a] * mean[i][a]).sum::<f64>()) / 8.0)
+    })
+}

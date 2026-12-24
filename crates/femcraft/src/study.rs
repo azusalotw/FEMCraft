@@ -1,0 +1,121 @@
+//! 分析設定：材料、元素、拘束、載重。條件設在幾何面上，求解前才轉到網格，
+//! 所以重切網格不必重新設定。
+
+use fem_core::{Elastic, ElementType, Load, Model, P3, Result, Solution};
+use fem_mesh::HexMesh;
+use std::sync::mpsc::{Receiver, channel};
+
+/// (第幾塊, 第幾面)
+pub type FaceId = (usize, usize);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Kind {
+    /// 固定的方向。
+    Fix([bool; 3]),
+    /// MPa，正值往內推。
+    Pressure(f64),
+    /// 平均分布在所有選取面上的合力，N。
+    Force(P3),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Condition {
+    pub kind: Kind,
+    pub faces: Vec<FaceId>,
+}
+
+impl Condition {
+    pub fn describe(&self) -> String {
+        let n = self.faces.len();
+        match self.kind {
+            Kind::Fix(d) => {
+                let axes: String = ["X", "Y", "Z"].iter().zip(d).filter(|(_, on)| *on).map(|(a, _)| *a).collect();
+                format!("固定 {axes}（{n} 個面）")
+            }
+            Kind::Pressure(p) => format!("壓力 {p} MPa（{n} 個面）"),
+            Kind::Force([x, y, z]) => format!("合力 ({x}, {y}, {z}) N（{n} 個面）"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Study {
+    pub e: f64,
+    pub nu: f64,
+    pub element: ElementType,
+    pub conditions: Vec<Condition>,
+}
+
+impl Default for Study {
+    fn default() -> Self {
+        // 一般結構鋼。
+        Self { e: 210_000.0, nu: 0.3, element: ElementType::C3D8R, conditions: Vec::new() }
+    }
+}
+
+impl Study {
+    pub fn model(&self, mesh: &HexMesh) -> Result<Model> {
+        let mut m = Model::new(mesh.mesh.clone(), Elastic::new(self.e, self.nu)?, self.element);
+        for c in &self.conditions {
+            let on: Vec<_> = c.faces.iter().flat_map(|&(p, f)| mesh.faces[p][f].iter().copied()).collect();
+            match c.kind {
+                Kind::Fix(d) => {
+                    let directions: Vec<usize> = (0..3).filter(|&a| d[a]).collect();
+                    for &(p, f) in &c.faces {
+                        m.fix(mesh.face_nodes(p, f), &directions);
+                    }
+                }
+                Kind::Pressure(pressure) => {
+                    m.loads.extend(on.iter().map(|&(element, face)| Load::Pressure { element, face, pressure }));
+                }
+                Kind::Force(force) => {
+                    let area: f64 = on.iter().map(|&f| m.face_area(f)).sum();
+                    let traction = force.map(|c| c / area);
+                    m.loads.extend(on.iter().map(|&(element, face)| Load::Traction { element, face, traction }));
+                }
+            }
+        }
+        Ok(m)
+    }
+}
+
+/// 在背景求解，介面才不會卡住。
+pub fn solve(model: Model, done: impl FnOnce() + Send + 'static) -> Receiver<Result<Solution>> {
+    let (send, receive) = channel();
+    std::thread::spawn(move || {
+        // 使用者可能已經改了模型而不再等這個答案，送不出去也沒關係。
+        let _ = send.send(model.solve());
+        done();
+    });
+    receive
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fem_geom::Solid;
+
+    #[test]
+    fn total_force_is_spread_over_all_chosen_faces() {
+        let plane = fem_geom::CutPlane::new([0.0, 6.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
+        let parts = Solid::block([0.0; 3], [50.0, 20.0, 10.0]).unwrap().split(&plane).unwrap();
+        let mesh = fem_mesh::mesh(&parts.iter().collect::<Vec<_>>(), 5.0).unwrap();
+        let ends = |x: f64| -> Vec<FaceId> {
+            (0..2).flat_map(|p| (0..6).map(move |f| (p, f)))
+                .filter(|&(p, f)| mesh.face_nodes(p, f).iter().all(|&n| (mesh.mesh.nodes[n][0] - x).abs() < 1e-9)).collect()
+        };
+        assert_eq!(ends(50.0).len(), 2);
+        let study = Study {
+            conditions: vec![
+                Condition { kind: Kind::Fix([true; 3]), faces: ends(0.0) },
+                Condition { kind: Kind::Force([100.0, -30.0, 7.0]), faces: ends(50.0) },
+            ],
+            ..Default::default()
+        };
+        let s = study.model(&mesh).unwrap().solve().unwrap();
+        for (a, want) in [-100.0, 30.0, -7.0].into_iter().enumerate() {
+            let got: f64 = s.reaction.iter().map(|r| r[a]).sum();
+            assert!((got - want).abs() < 1e-6, "{got} 應為 {want}");
+        }
+    }
+}

@@ -51,6 +51,11 @@ impl Model {
         Self { mesh, material, element, loads: Vec::new(), fixed: BTreeMap::new() }
     }
 
+    /// 元素面的面積。
+    pub fn face_area(&self, (element, face): (usize, usize)) -> f64 {
+        self.face_weights(element, face).iter().map(|w| w.2).sum()
+    }
+
     /// 固定節點的指定方向。
     pub fn fix(&mut self, nodes: impl IntoIterator<Item = usize>, directions: &[usize]) {
         for n in nodes {

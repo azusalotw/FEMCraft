@@ -14,6 +14,14 @@ pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
     pub color: [u8; 4],
+    /// 雲圖的值（0 到 1）；負值表示用 `color`。
+    pub value: f32,
+}
+
+impl Vertex {
+    pub fn new(p: [f64; 3], n: [f64; 3], [r, g, b]: [u8; 3]) -> Self {
+        Self { position: p.map(|c| c as f32), normal: n.map(|c| c as f32), color: [r, g, b, 255], value: -1.0 }
+    }
 }
 
 /// 一次要畫的東西。內容改變時要換新的 `version`，GPU 才會重新上傳。
@@ -96,7 +104,7 @@ impl Gpu {
                 buffers: &[Some(wgpu::VertexBufferLayout {
                     array_stride: size_of::<Vertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4],
+                    attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Unorm8x4, 3 => Float32],
                 })],
             },
             primitive: wgpu::PrimitiveState { topology, ..Default::default() },

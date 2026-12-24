@@ -1304,7 +1304,9 @@ dependencies = [
  "eframe",
  "egui-wgpu",
  "egui_kittest",
+ "fem-core",
  "fem-geom",
+ "fem-mesh",
  "image",
  "rfd",
 ]

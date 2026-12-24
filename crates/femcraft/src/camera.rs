@@ -85,6 +85,12 @@ impl Camera {
         Ray { origin, direction: f.map(|c| -c) }
     }
 
+    /// 世界座標的一點在裁切座標的位置，(x, y, 深度)。
+    pub fn project(&self, p: P3, aspect: f64) -> P3 {
+        let m = self.view_proj(aspect);
+        std::array::from_fn(|i| (0..3).map(|j| f64::from(m[j][i]) * p[j]).sum::<f64>() + f64::from(m[3][i]))
+    }
+
     /// 目標點前後各看多深；平移後模型仍要在範圍內，所以留餘裕。
     fn depth(&self) -> f64 {
         20.0 * self.radius
@@ -95,10 +101,6 @@ impl Camera {
 mod tests {
     use super::*;
 
-    fn apply(m: [[f32; 4]; 4], p: P3) -> [f64; 3] {
-        std::array::from_fn(|i| (0..3).map(|j| f64::from(m[j][i]) * p[j]).sum::<f64>() + f64::from(m[3][i]))
-    }
-
     #[test]
     fn a_ray_passes_through_the_point_drawn_at_its_pixel() {
         let mut c = Camera::default();
@@ -106,7 +108,7 @@ mod tests {
         c.orbit(0.13, 0.07);
         c.pan(0.05, -0.02);
         let p = [31.0, 7.0, 4.0];
-        let [x, y, z] = apply(c.view_proj(1.6), p);
+        let [x, y, z] = c.project(p, 1.6);
         assert!((0.0..=1.0).contains(&z));
         let ray = c.ray(x, y, 1.6);
         let t: f64 = (0..3).map(|i| (p[i] - ray.origin[i]) * ray.direction[i]).sum();
@@ -119,6 +121,6 @@ mod tests {
     fn nearer_points_have_smaller_depth() {
         let c = Camera::default();
         let near = c.axes()[2].map(|v| 10.0 * v);
-        assert!(apply(c.view_proj(1.0), near)[2] < apply(c.view_proj(1.0), [0.0; 3])[2]);
+        assert!(c.project(near, 1.0)[2] < c.project([0.0; 3], 1.0)[2]);
     }
 }

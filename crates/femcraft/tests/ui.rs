@@ -1,19 +1,19 @@
-//! 用軟體繪圖實際畫出視窗，並用滑鼠操作：載入範例、選面、切割、復原。
-//! 圖片寫到 target/ui/，方便人工檢查。沒有可用的 GPU 或軟體驅動時會失敗。
+//! 用軟體繪圖實際畫出視窗，並用滑鼠操作。圖片寫到 target/tmp/ui/，方便人工檢查。
+//! 沒有可用的 GPU 或軟體驅動時會失敗。
 
+use eframe::egui::{Event, Modifiers, Pos2, Theme, Vec2};
 use egui_kittest::{Harness, kittest::Queryable};
-use eframe::egui::{Pos2, Vec2};
 use femcraft::App;
 
-fn harness() -> Harness<'static, App> {
-    Harness::builder()
-        .with_size(Vec2::new(1100.0, 700.0))
-        .with_theme(eframe::egui::Theme::Light)
-        .wgpu()
-        .build_eframe(|cc| App::new(cc))
+type Window = Harness<'static, App>;
+
+fn window() -> Window {
+    let mut h = Harness::builder().with_size(Vec2::new(1200.0, 760.0)).with_theme(Theme::Light).wgpu().build_eframe(|cc| App::new(cc));
+    h.run();
+    h
 }
 
-fn shot(h: &mut Harness<'static, App>, name: &str) -> image::RgbaImage {
+fn shot(h: &mut Window, name: &str) -> image::RgbaImage {
     let img = h.render().unwrap();
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("ui");
     std::fs::create_dir_all(&dir).unwrap();
@@ -21,44 +21,154 @@ fn shot(h: &mut Harness<'static, App>, name: &str) -> image::RgbaImage {
     img
 }
 
-fn click(h: &mut Harness<'static, App>, label: &str) {
+fn click(h: &mut Window, label: &str) {
     h.get_by_label(label).click();
     h.run();
 }
 
-/// 接近選取用橘色的像素數。
-fn orange(img: &image::RgbaImage) -> usize {
-    img.pixels().filter(|p| p[0] > 100 && u32::from(p[2]) * 3 < u32::from(p[0]) && p[1] < p[0]).count()
+fn click_at(h: &mut Window, x: f32, y: f32) {
+    // 按下和放開之間不能跑畫面，模擬的時間會長到不算點一下。
+    let at = Pos2::new(x, y);
+    h.hover_at(at);
+    h.drag_at(at);
+    h.drop_at(at);
+    h.run();
+}
+
+fn drag(h: &mut Window, from: Pos2, to: Pos2) {
+    h.hover_at(from);
+    h.drag_at(from);
+    h.run();
+    h.hover_at(to);
+    h.drop_at(to);
+    h.run();
+}
+
+fn count(img: &image::RgbaImage, pick: impl Fn([i32; 3]) -> bool) -> usize {
+    img.pixels().filter(|p| pick([p[0], p[1], p[2]].map(i32::from))).count()
+}
+
+/// 接近選取用橘色。
+fn orange([r, g, b]: [i32; 3]) -> bool {
+    r > 100 && b * 3 < r && g < r && g * 3 > r
 }
 
 #[test]
-fn load_pick_cut_and_undo() {
-    let mut h = harness();
-    h.run();
+fn cut_a_plate_and_undo() {
+    let mut h = window();
     click(&mut h, "範例");
     click(&mut h, "有孔平板");
     h.get_by_label_contains("已讀入 有孔平板");
-    let whole = shot(&mut h, "1-loaded");
-    assert_eq!(orange(&whole), 0);
+    h.get_by_label_contains("要再切割");
+    shot(&mut h, "plate-1-loaded");
 
     click(&mut h, "在此切割");
     h.get_by_label("已切割，現在有 2 塊");
     click(&mut h, "Y");
     click(&mut h, "在此切割");
     h.get_by_label("已切割，現在有 4 塊");
-    shot(&mut h, "2-quarters");
-
-    // 靠近畫面中央但避開圓孔的位置。
-    let at = Pos2::new(800.0, 350.0);
-    h.hover_at(at);
-    h.drag_at(at);
-    h.drop_at(at);
-    h.run();
-    h.get_by_label_contains("選到第");
-    assert!(orange(&shot(&mut h, "3-picked")) > 500);
-
+    click(&mut h, "點三個頂點切割");
+    shot(&mut h, "plate-2-vertices");
+    click(&mut h, "點三個頂點切割");
     click(&mut h, "復原切割");
     click(&mut h, "復原切割");
     h.get_by_label_contains("第 1 塊：187433.6 mm³");
     assert!(h.query_by_label_contains("第 2 塊").is_none());
+}
+
+/// 開始分析並等背景求解完成。計算中的轉圈動畫會一直重畫，所以只能逐格前進。
+fn solve(h: &mut Window) {
+    h.get_by_label("開始分析").click();
+    h.run_steps(3);
+    for _ in 0..600 {
+        h.step();
+        if h.query_by_label("計算中…").is_none() {
+            h.run();
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    panic!("一分鐘還沒算完");
+}
+
+/// 水平拖曳一個畫面高度是轉半圈。範例零件轉半圈後看起來一樣，所以同一個位置會點到另一端。
+fn half_turn(h: &mut Window) {
+    drag(h, Pos2::new(330.0, 680.0), Pos2::new(330.0 + 735.0, 680.0));
+}
+
+fn select(h: &mut Window, places: &[(f32, f32)]) {
+    for (i, &(x, y)) in places.iter().enumerate() {
+        h.event(Event::ModifiersChanged(if i > 0 { Modifiers::COMMAND } else { Modifiers::NONE }));
+        click_at(h, x, y);
+    }
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run();
+    h.get_by_label(&format!("已選 {} 個面", places.len()));
+}
+
+/// 一端固定、另一端受 1000 N：樑理論的端點位移是 0.96 mm。
+#[test]
+fn analyse_a_cantilever() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    select(&mut h, &[(995.0, 465.0)]);
+    assert!(count(&shot(&mut h, "beam-1-selected"), orange) > 2000);
+    click(&mut h, "加合力");
+    half_turn(&mut h);
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "固定");
+    h.get_by_label("固定 XYZ（1 個面）");
+    h.get_by_label("合力 (0, 0, -1000) N（1 個面）");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    h.get_by_label_contains("2500 個元素");
+    shot(&mut h, "beam-2-mesh");
+    solve(&mut h);
+    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((largest / 0.96 - 1.0).abs() < 0.03, "{done}");
+    let img = shot(&mut h, "beam-3-result");
+    assert!(count(&img, |[r, g, b]| b > 150 && r < 20 && g < 120) > 1000, "低應力區應為藍色");
+    assert!(count(&img, |[r, g, b]| r > 150 && b < 20 && g < 120) > 100, "固定端應為紅色");
+
+    // 改條件後舊結果必須消失，不能讓人誤看。
+    h.get_all_by_label("刪除").next().unwrap().click();
+    h.run();
+    assert!(h.query_by_label("變形放大").is_none());
+    h.get_by_label("還沒設定載重");
+}
+
+/// 有孔平板從切割到應力，全部用滑鼠操作。
+#[test]
+fn analyse_a_plate_with_a_hole() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "有孔平板");
+    click(&mut h, "在此切割");
+    click(&mut h, "Y");
+    click(&mut h, "在此切割");
+    click(&mut h, "點三個頂點切割");
+    for (x, y) in [(881.0, 499.0), (881.0, 525.0), (599.0, 209.0)] {
+        click_at(&mut h, x, y);
+    }
+    h.get_by_label("已切割，現在有 6 塊");
+    click(&mut h, "點三個頂點切割");
+    for (x, y) in [(413.0, 321.0), (413.0, 348.0), (1066.0, 387.0)] {
+        click_at(&mut h, x, y);
+    }
+    h.get_by_label("已切割，現在有 8 塊");
+    assert!(h.query_by_label_contains("要再切割").is_none());
+    let end = [(1020.0, 428.0), (928.0, 485.0)];
+    select(&mut h, &end);
+    click(&mut h, "加壓力");
+    half_turn(&mut h);
+    select(&mut h, &end);
+    click(&mut h, "固定");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    shot(&mut h, "plate-3-mesh");
+    solve(&mut h);
+    h.get_by_label_contains("計算完成");
+    shot(&mut h, "plate-4-result");
 }

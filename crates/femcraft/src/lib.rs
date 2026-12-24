@@ -2,8 +2,10 @@
 
 mod app;
 mod camera;
+mod contour;
 mod fonts;
 mod scene;
+mod study;
 mod viewport;
 
 pub use app::App;

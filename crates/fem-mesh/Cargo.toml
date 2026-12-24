@@ -1,0 +1,11 @@
+[package]
+name = "fem-mesh"
+description = "六面體網格：把切割好的實體變成元素"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+fem-core = { path = "../fem-core" }
+fem-geom = { path = "../fem-geom" }
+thiserror.workspace = true

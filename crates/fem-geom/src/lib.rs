@@ -8,7 +8,7 @@ mod pick;
 
 use solidcraft_kernel as k;
 
-pub use adjacency::{SharedFace, shared_faces};
+pub use adjacency::{SharedFace, same_edge, shared_faces};
 pub use pick::{Hit, Ray};
 
 pub type P3 = [f64; 3];
@@ -212,6 +212,43 @@ impl Solid {
         q.edge_at(edge, t0 + s * (t1 - t0)).map(|(p, _)| a(p))
     }
 
+    fn edge_samples(&self, edge: usize) -> Vec<P3> {
+        let n = if self.edges[edge].straight { 1 } else { 512 };
+        (0..=n).filter_map(|i| self.edge_point(edge, f64::from(i) / f64::from(n))).collect()
+    }
+
+    pub fn edge_length(&self, edge: usize) -> f64 {
+        self.edge_samples(edge).windows(2).map(|w| distance(w[0], w[1])).sum()
+    }
+
+    /// 把邊等弧長分成 `n` 段的 `n + 1` 個點。結果和曲線的參數化無關，
+    /// 所以相鄰兩塊各自算同一條邊，也會得到同樣的點。
+    pub fn edge_points(&self, edge: usize, n: usize) -> Vec<P3> {
+        let samples = self.edge_samples(edge);
+        let mut reached = vec![0.0];
+        for w in samples.windows(2) {
+            reached.push(reached[reached.len() - 1] + distance(w[0], w[1]));
+        }
+        let last = samples.len() - 1;
+        (0..=n).map(|i| {
+            if i == 0 || i == n {
+                return samples[if i == 0 { 0 } else { last }];
+            }
+            let want = reached[last] * i as f64 / n as f64;
+            let k = reached.partition_point(|&r| r < want).clamp(1, last);
+            let s = (k as f64 - (reached[k] - want) / (reached[k] - reached[k - 1])) / last as f64;
+            self.edge_point(edge, s).unwrap_or(samples[k])
+        }).collect()
+    }
+
+    /// 把點移到面所在的曲面上最近的位置；算不出來的點維持原位。
+    pub fn project(&self, face: usize, points: &[P3]) -> Vec<P3> {
+        match k::query::face_surface_points(&self.body, face, points) {
+            Ok(on) => on.into_iter().zip(points).map(|(q, &p)| q.unwrap_or(p)).collect(),
+            Err(_) => points.to_vec(),
+        }
+    }
+
     /// 用平面切開。平面沒碰到實體時，回傳只有原實體的清單。
     pub fn split(&self, plane: &CutPlane) -> Result<Vec<Solid>> {
         let parts = k::split_body(&self.body, &k::SplitTool::Plane(plane.to_kernel())).map_err(kernel)?;
@@ -247,7 +284,7 @@ pub(crate) fn cross(p: P3, q: P3) -> P3 {
     [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
 }
 
-pub(crate) fn distance(p: P3, q: P3) -> f64 {
+pub fn distance(p: P3, q: P3) -> f64 {
     let d = sub(p, q);
     dot(d, d).sqrt()
 }

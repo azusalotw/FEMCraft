@@ -66,6 +66,30 @@ fn gradient(x: &[P3; 8], p: P3) -> Option<(Gradient, f64)> {
     Some((d.map(|di| std::array::from_fn(|b| (0..3).map(|a| inv[b][a] * di[a]).sum())), det))
 }
 
+/// 三向量的混合積除以長度：正交時為 1，共面時為 0，翻面時為負。
+fn corner_jacobian(x: &[P3; 8], c: usize, scaled: bool) -> f64 {
+    // 每個角沿三個軸的鄰居，順序保證正常元素為正。
+    const NEXT: [[usize; 3]; 8] = [[1, 3, 4], [2, 0, 5], [3, 1, 6], [0, 2, 7], [7, 5, 0], [4, 6, 1], [5, 7, 2], [6, 4, 3]];
+    let [a, b, d]: [P3; 3] = NEXT[c].map(|n| std::array::from_fn(|k| x[n][k] - x[c][k]));
+    let det = a[0] * (b[1] * d[2] - b[2] * d[1]) - a[1] * (b[0] * d[2] - b[2] * d[0]) + a[2] * (b[0] * d[1] - b[1] * d[0]);
+    if !scaled {
+        return det;
+    }
+    let len = |v: P3| v.iter().map(|c| c * c).sum::<f64>().sqrt();
+    let size = len(a) * len(b) * len(d);
+    if size > 0.0 { det / size } else { 0.0 }
+}
+
+/// 元素品質（scaled Jacobian）：1 是長方體，0 以下不能分析。
+pub fn quality(x: &[P3; 8]) -> f64 {
+    (0..8).map(|c| corner_jacobian(x, c, true)).fold(1.0, f64::min)
+}
+
+/// 有正負號的概略體積，節點順序相反時為負。
+pub fn signed_volume(x: &[P3; 8]) -> f64 {
+    (0..8).map(|c| corner_jacobian(x, c, false)).sum::<f64>() / 8.0
+}
+
 /// 某一點的應變計算方式：一般梯度，加上（C3D8 才有的）體積應變修正。
 struct Point {
     grad: Gradient,

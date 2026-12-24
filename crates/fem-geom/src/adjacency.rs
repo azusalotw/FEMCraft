@@ -47,7 +47,15 @@ fn match_edges(a: &Solid, ea: &[usize], b: &Solid, eb: &[usize], tol: f64) -> Op
     Some(pairs)
 }
 
-fn same_edge(a: &Solid, x: usize, b: &Solid, y: usize, tol: f64) -> bool {
+/// 兩條邊是否重合，方向可以相反。
+pub fn same_edge(a: &Solid, x: usize, b: &Solid, y: usize, tol: f64) -> bool {
+    // 先比端點，絕大多數的邊在這裡就排除了。
+    let ends = |s: &Solid, e: usize| s.edges()[e].vertices.map(|v| s.vertices()[v]);
+    let ([p0, p1], [q0, q1]) = (ends(a, x), ends(b, y));
+    let near = |p, q| distance(p, q) <= tol;
+    if !(near(p0, q0) && near(p1, q1) || near(p0, q1) && near(p1, q0)) {
+        return false;
+    }
     let sample = |s: &Solid, e: usize| -> Option<Vec<P3>> { (0..=4).map(|i| s.edge_point(e, f64::from(i) / 4.0)).collect() };
     let (Some(p), Some(q)) = (sample(a, x), sample(b, y)) else { return false };
     let near = |r: &mut dyn Iterator<Item = &P3>| p.iter().zip(r).all(|(m, n)| distance(*m, *n) <= tol);

@@ -11,6 +11,8 @@ pub enum Unmeshable {
     Hole(usize),
     #[error("有完整的圓，請切過圓心")]
     Closed,
+    #[error("第 {} 面和第 {} 面之間有一條線，請沿線切體", .0 + 1, .1 + 1)]
+    Line(usize, usize),
     #[error("不是六面體，也不是三、五、六邊形的柱體（有 {0} 個面）")]
     Shape(usize),
     #[error("形狀太扭曲，切出的元素不能用")]
@@ -58,6 +60,20 @@ impl Shape {
 
 /// 能不能切網格；不能時說明原因。除了看形狀，也試切一次粗網格確認元素能用。
 pub fn check(solid: &Solid) -> Result<(), Unmeshable> {
+    try_mesh(solid).map_err(|why| {
+        if matches!(why, Unmeshable::Hole(_) | Unmeshable::Closed) {
+            return why;
+        }
+        // 面上有線時，說明怎麼處理比說形狀不對有用。
+        let line = (0..solid.edges().len()).find(|&e| solid.line_plane(e).is_some());
+        line.map_or(why, |e| {
+            let f = solid.edge_faces(e);
+            Unmeshable::Line(f[0], f[1])
+        })
+    })
+}
+
+fn try_mesh(solid: &Solid) -> Result<(), Unmeshable> {
     let shape = classify(solid)?;
     let longest = (0..solid.edges().len()).map(|e| solid.edge_length(e)).fold(0.0, f64::max);
     match build(&[solid], &[shape], &Seeds::size(longest / 6.0)) {

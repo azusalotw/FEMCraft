@@ -73,21 +73,25 @@ pub fn draw(
     let mut d = Drawing::default();
     for &face in boundary {
         let ids = mesh.face_nodes(face);
-        let p = ids.map(|i| positions[i]);
-        let diagonal = |a: usize, b: usize| -> P3 { std::array::from_fn(|k| p[b][k] - p[a][k]) };
-        let (a, b) = (diagonal(0, 2), diagonal(1, 3));
-        let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
-        let len = n.iter().map(|c| c * c).sum::<f64>().sqrt().max(f64::MIN_POSITIVE);
-        let corner = |i: usize| {
-            let mut v = Vertex::new(p[i], n.map(|c| c / len), plain(face.0));
-            if let Some((values, [lo, hi])) = contour {
-                // 整個模型同一個值時，畫成最低的一格。
-                v.value = if hi > lo { ((values[ids[i]] - lo) / (hi - lo)) as f32 } else { 0.0 };
-            }
-            v
-        };
-        d.surface.extend([0, 1, 2, 0, 2, 3].map(corner));
-        d.lines.extend([0, 1, 1, 2, 2, 3, 3, 0].map(|i| Vertex::new(p[i], [0.0; 3], EDGE)));
+        quad(&mut d, ids.map(|i| positions[i]), plain(face.0), contour.map(|(values, range)| (ids.map(|i| values[i]), range)));
     }
     d
+}
+
+/// 一個四邊形與它的邊線。`contour` 是四個角的值與整體範圍。
+pub fn quad(d: &mut Drawing, p: [P3; 4], plain: [u8; 3], contour: Option<([f64; 4], [f64; 2])>) {
+    let diagonal = |a: usize, b: usize| -> P3 { std::array::from_fn(|k| p[b][k] - p[a][k]) };
+    let (a, b) = (diagonal(0, 2), diagonal(1, 3));
+    let n = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let len = n.iter().map(|c| c * c).sum::<f64>().sqrt().max(f64::MIN_POSITIVE);
+    let corner = |i: usize| {
+        let mut v = Vertex::new(p[i], n.map(|c| c / len), plain);
+        if let Some((values, [lo, hi])) = contour {
+            // 整個模型同一個值時，畫成最低的一格。
+            v.value = if hi > lo { ((values[i] - lo) / (hi - lo)) as f32 } else { 0.0 };
+        }
+        v
+    };
+    d.surface.extend([0, 1, 2, 0, 2, 3].map(corner));
+    d.lines.extend([0, 1, 1, 2, 2, 3, 3, 0].map(|i| Vertex::new(p[i], [0.0; 3], EDGE)));
 }

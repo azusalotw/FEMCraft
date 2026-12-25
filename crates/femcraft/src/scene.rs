@@ -12,6 +12,8 @@ pub struct Part {
     pub volume: f64,
     /// 能不能切六面體網格；不能時是原因。
     pub meshable: std::result::Result<(), fem_mesh::Unmeshable>,
+    /// 畫在平面上的線（邊的編號），以及沿它切體的平面。
+    pub lines: Vec<(usize, CutPlane)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -28,6 +30,10 @@ pub enum Cut {
     Plane { origin: P3, normal: P3 },
     /// 沿著這一點所在的面切割。記位置而不記編號，幾何核心改版後仍找得到。
     Face { point: P3 },
+    /// 在邊上加一個點。
+    EdgePoint { point: P3 },
+    /// 在面上從一點到另一點畫線，把面分開。
+    FaceLine { from: P3, to: P3 },
 }
 
 #[derive(Default)]
@@ -42,6 +48,8 @@ pub struct Scene {
 
 pub const PALETTE: [[u8; 3]; 6] =
     [[122, 162, 204], [143, 188, 143], [214, 170, 110], [178, 150, 200], [120, 190, 190], [208, 144, 144]];
+/// 指定為殼元素的面。
+const SHELL: [u8; 3] = [70, 185, 150];
 const SELECTED: [u8; 3] = [255, 140, 40];
 const EDGE: [u8; 3] = [25, 28, 34];
 
@@ -55,14 +63,35 @@ impl Scene {
         Ok(read.warnings)
     }
 
-    /// 切開所有實體，回傳多出幾塊。失敗時模型維持原狀。
-    pub fn cut(&mut self, cut: Cut) -> Result<usize> {
+    /// 做一次切割，回傳有沒有切到東西。失敗時模型維持原狀。
+    pub fn cut(&mut self, cut: Cut) -> Result<bool> {
+        let parts = match cut {
+            Cut::Plane { .. } | Cut::Face { .. } => self.split(cut)?,
+            Cut::EdgePoint { point } => {
+                self.check_edge_point(point)?;
+                self.parts.clone()
+            }
+            Cut::FaceLine { from, to } => self.draw_line(from, to)?,
+        };
+        let faces = |parts: &[Part]| parts.iter().map(|p| p.solid.faces().len()).sum::<usize>();
+        let changed = matches!(cut, Cut::EdgePoint { .. }) || faces(&parts) != faces(&self.parts);
+        if changed {
+            self.undo.push(std::mem::replace(&mut self.parts, parts));
+            self.cuts.push(cut);
+            self.selection.clear();
+        }
+        Ok(changed)
+    }
+
+    /// 切開所有實體。
+    fn split(&self, cut: Cut) -> Result<Vec<Part>> {
         let cutter = match cut {
             Cut::Plane { origin, normal } => Cutter::Plane(CutPlane::new(origin, normal)?),
             Cut::Face { point } => {
-                let (part, face) = self.face_at(point).ok_or_else(|| Error::Kernel("找不到切割用的面".into()))?;
+                let (part, face) = self.face_at(point).ok_or(Error::Input("找不到切割用的面"))?;
                 Cutter::Face(&self.parts[part].solid, face)
             }
+            Cut::EdgePoint { .. } | Cut::FaceLine { .. } => return Ok(self.parts.clone()),
         };
         let chord = 5e-4 * diagonal(self.parts.iter().map(|p| &p.solid))?;
         let mut parts = Vec::new();
@@ -76,13 +105,57 @@ impl Scene {
                 }
             }
         }
-        let added = parts.len() - self.parts.len();
-        if added > 0 {
-            self.undo.push(std::mem::replace(&mut self.parts, parts));
-            self.cuts.push(cut);
-            self.selection.clear();
+        Ok(parts)
+    }
+
+    fn check_edge_point(&self, point: P3) -> Result<()> {
+        let near = 100.0 * self.tolerance();
+        if self.edge_at(point).is_none() {
+            return Err(Error::Input("這一點不在邊上"));
         }
-        Ok(added)
+        if self.points().chain(self.parts.iter().flat_map(|p| p.solid.vertices().iter().copied())).any(|q| distance(q, point) < near) {
+            return Err(Error::Input("這裡已經有點了"));
+        }
+        Ok(())
+    }
+
+    /// 在兩點都碰到的面上畫線。相鄰的塊貼在一起的面要一起畫，網格才接得起來。
+    fn draw_line(&self, from: P3, to: P3) -> Result<Vec<Part>> {
+        let tol = self.tolerance();
+        if distance(from, to) < 100.0 * tol {
+            return Err(Error::Input("兩點太近"));
+        }
+        let middle: P3 = std::array::from_fn(|i| 0.5 * (from[i] + to[i]));
+        let chord = 5e-4 * self.diagonal();
+        let (mut found, mut parts) = (false, self.parts.clone());
+        for part in &mut parts {
+            for f in 0..part.solid.faces().len() {
+                let s = &part.solid;
+                if ![from, to].iter().all(|&p| s.face_contains(f, p, 10.0 * tol)) {
+                    continue;
+                }
+                let on = s.project(f, &[middle])[0];
+                if !s.face_contains(f, on, 10.0 * tol) || (0..s.edges().len()).any(|e| s.edge_distance(e, on).is_some_and(|d| d < 10.0 * tol)) {
+                    continue;
+                }
+                // 曲面上，弦的中點到曲面的方向就是法線；線本身在曲面上時才查網格。
+                let lift: P3 = std::array::from_fn(|i| on[i] - middle[i]);
+                let normal = s.plane_normal(f).unwrap_or_else(|| {
+                    if distance(on, middle) > 100.0 * tol { lift } else { part.mesh.face_normal(f as u32, on) }
+                });
+                let plane = CutPlane::through(from, to, std::array::from_fn(|i| from[i] + normal[i]))?;
+                *part = Part::new(s.split_face(f, plane)?, chord)?;
+                found = true;
+                // 兩點之間在同一塊上只會有一個面；編號也已經改變。
+                break;
+            }
+        }
+        if found { Ok(parts) } else { Err(Error::Input("這兩點之間沒有可以畫線的面：兩點要在同一個面的邊界上，而且線不能沿著原有的邊")) }
+    }
+
+    /// 使用者加在邊上的點。
+    pub fn points(&self) -> impl Iterator<Item = P3> + '_ {
+        self.cuts.iter().filter_map(|c| if let Cut::EdgePoint { point } = c { Some(*point) } else { None })
     }
 
     fn tolerance(&self) -> f64 {
@@ -102,6 +175,17 @@ impl Scene {
         self.parts.iter().enumerate().find_map(|(i, p)| {
             (0..p.solid.edges().len()).find(|&e| p.solid.edge_distance(e, point).is_some_and(|d| d <= tol)).map(|e| (i, e))
         })
+    }
+
+    /// 從面內部的一點垂直往實體內走，到對面的距離。
+    pub fn thickness_at(&self, id: FaceId) -> Option<f64> {
+        let mesh = &self.parts[id.0].mesh;
+        let from = self.point_on(id)?;
+        let inward = mesh.face_normal(id.1 as u32, from).map(|c| -c);
+        // 起點往內移一點，才不會打到自己。
+        let gap = 1e-6 * self.diagonal();
+        let origin = std::array::from_fn(|i| from[i] + gap * inward[i]);
+        mesh.pick(&Ray { origin, direction: inward }).map(|h| h.t + gap)
     }
 
     /// 面內部的一點。
@@ -180,13 +264,20 @@ impl Scene {
         self.parts[part].solid.faces()[face].kind
     }
 
-    pub fn drawing(&self) -> Drawing {
+    /// `shells` 是要標示出來的殼面。
+    pub fn drawing(&self, shells: &[FaceId]) -> Drawing {
         let mut d = Drawing::default();
         for (i, part) in self.parts.iter().enumerate() {
             let m = &part.mesh;
             for (tri, &face) in m.triangles.iter().zip(&m.tri_face) {
-                let picked = self.selection.iter().any(|s| s.id == (i, face as usize));
-                let color = if picked { SELECTED } else { PALETTE[i % PALETTE.len()] };
+                let id = (i, face as usize);
+                let color = if self.selection.iter().any(|s| s.id == id) {
+                    SELECTED
+                } else if shells.contains(&id) {
+                    SHELL
+                } else {
+                    PALETTE[i % PALETTE.len()]
+                };
                 d.surface.extend(tri.map(|v| Vertex::new(m.positions[v as usize], m.normals[v as usize], color)));
             }
             for line in &m.edges {
@@ -203,6 +294,7 @@ impl Part {
             mesh: Arc::new(solid.display_mesh(chord)?),
             volume: solid.volume()?,
             meshable: fem_mesh::check(&solid),
+            lines: (0..solid.edges().len()).filter_map(|e| Some((e, solid.line_plane(e)?))).collect(),
             solid,
         })
     }

@@ -3,7 +3,7 @@
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
-use crate::{dynamic::{Dynamic, Method}, nonlinear::Nonlinear, scene::{Cut, Scene}, study::{Condition, Kind, Study}};
+use crate::{dynamic::{Dynamic, Method}, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
@@ -11,10 +11,10 @@ use std::path::Path;
 
 /// 格式改到舊版讀不懂時加一。
 /// 2：加入動態分析，舊版會把它當成靜力分析。
-/// 4：加入塑性與大變形，舊版會把它們忽略掉。3 留給同時開發的殼元素。
-const FORMAT: u32 = 4;
-/// 沒用到塑性與大變形時，仍存成舊版讀得懂的格式。
-const LINEAR: u32 = 2;
+/// 3：加入殼元素。沒用到殼的檔案仍存成 2，只支援 2 的版本也能開。
+/// 4：切割步驟加入邊上的點與面上的線。沒用到時仍存成 2 或 3。
+/// 5：加入塑性與大變形，舊版會把它們忽略掉。沒用到時仍存成 2 到 4。
+const FORMAT: u32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -34,6 +34,8 @@ pub struct Project {
     e: f64,
     nu: f64,
     element: Element,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell: Option<SavedShell>,
     #[serde(default)]
     method: Method,
     #[serde(default)]
@@ -51,6 +53,15 @@ pub struct Project {
 enum Element {
     C3D8,
     C3D8R,
+    S4R,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedShell {
+    thickness: f64,
+    outer: bool,
+    /// 每個面內部的一點。
+    faces: Vec<P3>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -68,20 +79,30 @@ struct SavedEdge {
 
 impl Project {
     pub fn capture(scene: &Scene, study: &Study, seeds: &Seeds) -> Self {
+        let points = |faces: &[_]| faces.iter().filter_map(|&f| scene.point_on(f)).collect();
+        let uses_shell = study.element == study::Element::S4R || !study.shell.faces.is_empty()
+            || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
+        let uses_lines = scene.cuts.iter().any(|c| matches!(c, Cut::EdgePoint { .. } | Cut::FaceLine { .. }));
         Self {
-            format: if study.nonlinear.active() { FORMAT } else { LINEAR },
+            format: if study.nonlinear.active() { FORMAT } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
-                ElementType::C3D8 => Element::C3D8,
-                ElementType::C3D8R { .. } => Element::C3D8R,
+                study::Element::Solid(ElementType::C3D8) => Element::C3D8,
+                study::Element::Solid(ElementType::C3D8R { .. }) => Element::C3D8R,
+                study::Element::S4R => Element::S4R,
             },
+            shell: uses_shell.then(|| SavedShell {
+                thickness: study.shell.thickness,
+                outer: study.shell.outer,
+                faces: points(&study.shell.faces),
+            }),
             method: study.method,
             dynamic: study.dynamic,
             nonlinear: study.nonlinear.clone(),
             conditions: study.conditions.iter().map(|c| SavedCondition {
                 kind: c.kind,
-                faces: c.faces.iter().filter_map(|&f| scene.point_on(f)).collect(),
+                faces: points(&c.faces),
             }).collect(),
             size: seeds.size,
             edges: seeds.edges.iter().map(|(&(p, e), &count)| SavedEdge {
@@ -132,11 +153,17 @@ impl Project {
         }).filter(|c| !c.faces.is_empty()).collect();
         let edges = self.edges.iter().filter_map(|e| found(scene.edge_at(e.middle)).map(|id| (id, e.count))).collect();
         let element = match self.element {
-            Element::C3D8 => ElementType::C3D8,
-            Element::C3D8R => ElementType::C3D8R,
+            Element::C3D8 => study::Element::Solid(ElementType::C3D8),
+            Element::C3D8R => study::Element::Solid(ElementType::C3D8R),
+            Element::S4R => study::Element::S4R,
         };
-        let study = Study { e: self.e, nu: self.nu, element, conditions, method: self.method, dynamic: self.dynamic, nonlinear: self.nonlinear.clone() };
-        Ok((scene, study, Seeds { size: self.size, edges }, missing))
+        let shell = self.shell.as_ref().map_or_else(Shell::default, |s| Shell {
+            thickness: s.thickness,
+            outer: s.outer,
+            faces: s.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
+        });
+        let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic, nonlinear: self.nonlinear.clone() };
+        Ok((scene, study, Seeds { size: self.size, edges, points: Vec::new() }, missing))
     }
 }
 
@@ -159,7 +186,7 @@ mod tests {
         };
         let study = Study {
             nu: 0.25,
-            element: ElementType::C3D8,
+            element: study::Element::Solid(ElementType::C3D8),
             conditions: vec![
                 Condition { kind: Kind::Fix([true, true, false]), faces: end(0.0) },
                 Condition { kind: Kind::Pressure(3.5), faces: end(120.0) },
@@ -170,8 +197,27 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [8, 4]);
-        let seeds = Seeds { size: 4.0, edges: [((0, 0), 6), ((5, 2), 4)].into() };
+        let seeds = Seeds { edges: [((0, 0), 6), ((5, 2), 4)].into(), ..Seeds::size(4.0) };
         (scene, study, seeds)
+    }
+
+    /// 殼面、厚度與固定端都要存下來；沒用到殼的檔案仍是舊格式。
+    #[test]
+    fn shells_are_saved_without_breaking_old_files() {
+        let (scene, mut study, seeds) = shaft();
+        study.nonlinear = Nonlinear::default();
+        let old = Project::capture(&scene, &study, &seeds);
+        assert_eq!(old.format, 2);
+        assert!(!serde_json::to_string(&old).unwrap().contains("shell"));
+
+        study.element = study::Element::S4R;
+        study.shell = Shell { thickness: 2.5, outer: false, faces: study.conditions[0].faces.clone() };
+        study.conditions[1].kind = Kind::Clamp([true, false, true]);
+        let bytes = serde_json::to_vec(&Project::capture(&scene, &study, &seeds)).unwrap();
+        let (_, study2, _, missing) = Project::read(&bytes).unwrap().restore().unwrap();
+        assert_eq!(missing, 0);
+        assert_eq!((study2.element, &study2.conditions), (study.element, &study.conditions));
+        assert_eq!(study2.shell, study.shell);
     }
 
     #[test]
@@ -215,7 +261,60 @@ mod tests {
         let (scene, mut study, seeds) = shaft();
         assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
         study.nonlinear = Nonlinear::default();
-        assert_eq!(Project::capture(&scene, &study, &seeds).format, LINEAR);
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 2);
+    }
+
+    /// 點、線、沿線切體都要能存檔重做；條件跟著面走，復原也一樣。
+    #[test]
+    fn points_and_lines_are_saved_and_undone() {
+        let mut scene = Scene::default();
+        scene.load(include_str!("../../fem-geom/tests/data/beam.step")).unwrap();
+        let top = scene.face_at([50.0, 10.0, 10.0]).unwrap();
+        let whole = scene.parts.clone();
+        let (from, to) = ([30.0, 0.0, 10.0], [60.0, 20.0, 10.0]);
+        assert!(scene.cut(Cut::EdgePoint { point: [50.0, 10.0, 10.0] }).is_err(), "不在邊上");
+        assert!(scene.cut(Cut::EdgePoint { point: from }).unwrap());
+        assert!(scene.cut(Cut::EdgePoint { point: from }).is_err(), "重複的點");
+        assert!(scene.cut(Cut::EdgePoint { point: to }).unwrap());
+        assert!(scene.cut(Cut::FaceLine { from: [0.0, 0.0, 10.0], to: [100.0, 0.0, 10.0] }).is_err(), "沿著原有的邊");
+        assert!(scene.cut(Cut::FaceLine { from, to }).unwrap());
+        assert_eq!(scene.parts[0].solid.faces().len(), 7);
+        assert_eq!(scene.successors(&whole, top).len(), 2);
+
+        let bytes = serde_json::to_vec(&Project::capture(&scene, &Study::default(), &Seeds::size(5.0))).unwrap();
+        let project = Project::read(&bytes).unwrap();
+        assert_eq!(project.format, 4);
+        let (again, _, _, missing) = project.restore().unwrap();
+        assert_eq!((missing, &again.cuts), (0, &scene.cuts));
+        assert_eq!(again.points().collect::<Vec<_>>(), [from, to]);
+
+        let line = (0..scene.parts[0].solid.edges().len()).find_map(|e| scene.parts[0].solid.line_plane(e)).unwrap();
+        assert!(scene.cut(Cut::Plane { origin: line.origin, normal: line.normal }).unwrap());
+        assert_eq!(scene.parts.len(), 2);
+        assert!(scene.parts.iter().all(|p| p.meshable.is_ok()));
+        for _ in 0..4 {
+            scene.undo();
+        }
+        assert_eq!((scene.points().count(), scene.parts[0].solid.faces().len(), scene.can_undo()), (0, 6, false));
+    }
+
+    /// 圓柱面上也能畫線：沿軸向和沿圓周各一條。
+    #[test]
+    fn lines_on_a_cylinder() {
+        let mut scene = Scene::default();
+        scene.load(include_str!("../../fem-geom/tests/data/shaft.step")).unwrap();
+        for normal in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            scene.cut(Cut::Plane { origin: [0.0; 3], normal }).unwrap();
+        }
+        let count = |s: &Scene| s.parts.iter().map(|p| p.solid.faces().len()).sum::<usize>();
+        let before = count(&scene);
+        // 大圓柱半徑由頂點量出，不寫死。
+        let r = scene.parts.iter().flat_map(|p| p.solid.vertices()).map(|v| v[0].hypot(v[1])).fold(0.0, f64::max);
+        let d = r / 2f64.sqrt();
+        scene.cut(Cut::FaceLine { from: [r, 0.0, 20.0], to: [0.0, r, 20.0] }).unwrap();
+        assert_eq!(count(&scene), before + 1);
+        scene.cut(Cut::FaceLine { from: [d, d, 0.0], to: [d, d, 20.0] }).unwrap();
+        assert_eq!(count(&scene), before + 2);
     }
 
     #[test]

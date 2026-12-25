@@ -4,7 +4,7 @@
 //! 收斂不了時把這一段縮短再試（和 Abaqus 的 automatic incrementation 做法類似）；
 //! 縮到很小還是不行，就停在最後一個平衡的狀態，通常表示零件已經撐不住或開始挫曲。
 
-use crate::{Error, HEX_FACES, Load, Model, P3, Result, Voigt, finite::{Evaluated, Memory}, hex8::{Hex8, Stiffness}, plastic::Hardening, symmetric::Symmetric};
+use crate::{Error, HEX_FACES, Load, Model, P3, Result, Voigt, finite::{Evaluated, Memory}, hex8::{Hex8, Stiffness}, plastic::Hardening, symmetric::Symmetric, system::trustworthy};
 use faer::{Mat, sparse::{Argsort, Pair, SparseColMat, SymbolicSparseColMat}};
 use rayon::prelude::*;
 
@@ -299,7 +299,7 @@ impl<'a> Problem<'a> {
             let mut x = rhs.clone();
             let positive = self.solver.solve_positive(&k, &mut x);
             // 還沒加載就解不出來，是拘束不足。
-            if from.load == 0.0 && iteration == 1 && !(positive && self.model.trustworthy(&k, &x, &rhs)) {
+            if from.load == 0.0 && iteration == 1 && !(positive && trustworthy(&k, &x, &rhs)) {
                 return Err(Error::Singular);
             }
             if !positive {

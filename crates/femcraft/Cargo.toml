@@ -19,6 +19,9 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(target_os = "macos")'.dependencies]
+winit = { version = "0.30", default-features = false }
+
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["eframe", "wgpu"] }
 image = { version = "0.25", default-features = false, features = ["png"] }

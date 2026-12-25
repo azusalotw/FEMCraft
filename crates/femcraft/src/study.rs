@@ -1,7 +1,7 @@
 //! 分析設定：材料、元素、拘束、載重。條件設在幾何面上，求解前才轉到網格，
 //! 所以重切網格不必重新設定。
 
-use crate::{dynamic::{Dynamic, Method}, nonlinear::Nonlinear};
+use crate::{dynamic::{Dynamic, Method}, nonlinear::Nonlinear, shell::Shell};
 use fem_core::{Elastic, ElementType, Explicit, History, Load, Model, P3, Path, Result, Solution, Trial};
 use fem_mesh::HexMesh;
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,8 @@ pub type FaceId = (usize, usize);
 pub enum Kind {
     /// 固定的方向。
     Fix([bool; 3]),
+    /// 固定的方向，加上全部轉角。實體沒有轉角，等於 `Fix`。
+    Clamp([bool; 3]),
     /// MPa，正值往內推。
     Pressure(f64),
     /// 平均分布在所有選取面上的合力，N。
@@ -26,13 +28,27 @@ pub struct Condition {
     pub faces: Vec<FaceId>,
 }
 
+impl Kind {
+    pub fn is_support(&self) -> bool {
+        matches!(self, Self::Fix(_) | Self::Clamp(_))
+    }
+}
+
+/// 使用者選的元素。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Element {
+    Solid(ElementType),
+    S4R,
+}
+
 impl Condition {
     pub fn describe(&self) -> String {
         let n = self.faces.len();
         match self.kind {
-            Kind::Fix(d) => {
+            Kind::Fix(d) | Kind::Clamp(d) => {
                 let axes: String = ["X", "Y", "Z"].iter().zip(d).filter(|(_, on)| *on).map(|(a, _)| *a).collect();
-                format!("固定 {axes}（{n} 個面）")
+                let turn = if matches!(self.kind, Kind::Clamp(_)) { " 轉角" } else { "" };
+                format!("固定 {axes}{turn}（{n} 個面）")
             }
             Kind::Pressure(p) => format!("壓力 {p} MPa（{n} 個面）"),
             Kind::Force([x, y, z]) => format!("合力 ({x}, {y}, {z}) N（{n} 個面）"),
@@ -44,7 +60,8 @@ impl Condition {
 pub struct Study {
     pub e: f64,
     pub nu: f64,
-    pub element: ElementType,
+    pub element: Element,
+    pub shell: Shell,
     pub conditions: Vec<Condition>,
     pub method: Method,
     /// 只用在靜力分析。
@@ -58,7 +75,8 @@ impl Default for Study {
         Self {
             e: 210_000.0,
             nu: 0.3,
-            element: ElementType::C3D8R,
+            element: Element::Solid(ElementType::C3D8R),
+            shell: Shell::default(),
             conditions: Vec::new(),
             method: Method::default(),
             nonlinear: Nonlinear::default(),
@@ -68,7 +86,7 @@ impl Default for Study {
 }
 
 impl Study {
-    /// 要用哪一種求解器。
+    /// 實體模型要用哪一種求解器。
     pub fn analysis(&self) -> Result<Analysis> {
         Ok(match self.method {
             Method::Explicit => Analysis::Explicit(self.dynamic.settings()),
@@ -77,12 +95,13 @@ impl Study {
         })
     }
 
-    pub fn model(&self, mesh: &HexMesh) -> Result<Model> {
-        let mut m = Model::new(mesh.mesh.clone(), Elastic::new(self.e, self.nu)?, self.element);
+    /// 實體模型。
+    pub fn model(&self, mesh: &HexMesh, element: ElementType) -> Result<Model> {
+        let mut m = Model::new(mesh.mesh.clone(), Elastic::new(self.e, self.nu)?, element);
         for c in &self.conditions {
             let on: Vec<_> = c.faces.iter().flat_map(|&(p, f)| mesh.faces[p][f].iter().copied()).collect();
             match c.kind {
-                Kind::Fix(d) => {
+                Kind::Fix(d) | Kind::Clamp(d) => {
                     let directions: Vec<usize> = (0..3).filter(|&a| d[a]).collect();
                     for &(p, f) in &c.faces {
                         m.fix(mesh.face_nodes(p, f), &directions);
@@ -107,6 +126,9 @@ pub enum Analysis {
     Nonlinear(fem_core::Nonlinear),
     Explicit(Explicit),
 }
+
+/// 背景計算沒有回傳就結束時的說明。
+pub const STOPPED: &str = "計算中途停止，可能是記憶體不足。請加大元素再試";
 
 pub enum Outcome {
     Static(Solution),
@@ -174,7 +196,7 @@ mod tests {
             ],
             ..Default::default()
         };
-        let s = study.model(&mesh).unwrap().solve().unwrap();
+        let s = study.model(&mesh, ElementType::C3D8R).unwrap().solve().unwrap();
         for (a, want) in [-100.0, 30.0, -7.0].into_iter().enumerate() {
             let got: f64 = s.reaction.iter().map(|r| r[a]).sum();
             assert!((got - want).abs() < 1e-6, "{got} 應為 {want}");

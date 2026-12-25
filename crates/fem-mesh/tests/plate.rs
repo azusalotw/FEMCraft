@@ -99,6 +99,30 @@ fn a_chosen_edge_sets_the_count_on_both_blocks() {
     assert_eq!(m.mesh.hexes.len(), 20 * 4 * 7);
 }
 
+/// 邊上的點一定有節點，而且相鄰的塊、長方體和柱體都接得起來。
+#[test]
+fn points_on_edges_become_nodes() {
+    let has = |m: &HexMesh, p: [f64; 3]| m.mesh.nodes.iter().any(|q| fem_geom::distance(*q, p) < 1e-6);
+    let parts = cut(cut(vec![load("beam")], [50.0, 0.0, 0.0], [1.0, 0.0, 0.0]), [0.0, 0.0, 5.0], [0.0, 0.0, 1.0]);
+    let mut seeds = Seeds::size(5.0);
+    // 一點在兩塊共用的內部邊上，一點在外面的長邊上。
+    seeds.points = vec![[50.0, 7.3, 5.0], [13.0, 0.0, 0.0]];
+    let m = mesh(&parts.iter().collect::<Vec<_>>(), &seeds).unwrap();
+    assert!(seeds.points.iter().all(|&p| has(&m, p)));
+    near(volume(&m), 20_000.0, 1e-9);
+    near(surface_area(&m), 6400.0, 1e-9);
+
+    // 五邊形柱體：點在被分成兩半的邊上，靠中央和靠邊各一個。
+    let parts = cut(cut(vec![load("plate_hole")], [0.0; 3], [1.0, 0.0, 0.0]), [0.0; 3], [0.0, 1.0, 0.0]);
+    let z = parts[0].vertices()[0][2];
+    seeds.points = vec![[55.0, 0.0, z], [30.0, 50.0, z], [92.0, 50.0, z]];
+    let m = mesh(&parts.iter().collect::<Vec<_>>(), &seeds).unwrap();
+    assert!(seeds.points.iter().all(|&p| has(&m, p)));
+    let pi = std::f64::consts::PI;
+    near(surface_area(&m), 2.0 * (20_000.0 - 400.0 * pi) + 6000.0 + 400.0 * pi, 2e-3);
+    assert!(m.worst().0 > 0.3, "{}", m.worst().0);
+}
+
 #[test]
 fn partial_contact_is_reported() {
     let base = Solid::block([0.0; 3], [10.0, 10.0, 10.0]).unwrap();
@@ -120,6 +144,9 @@ fn unsupported_shapes_say_why() {
     assert!(matches!(try_mesh(&[&beam, &load("plate_hole")], 5.0), Err(Error::Unmeshable(v)) if v.len() == 1 && v[0].0 == 1));
     assert!(matches!(try_mesh(&[&beam], 0.0), Err(Error::Size)));
     assert!(matches!(try_mesh(&[&beam], 1e-3), Err(Error::TooMany(_))));
+    let top = (0..6).find(|&f| beam.face_contains(f, [50.0, 10.0, 10.0], 1e-6)).unwrap();
+    let marked = beam.split_face(top, CutPlane::new([50.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap()).unwrap();
+    assert!(matches!(check(&marked), Err(Unmeshable::Line(..))));
     // 凹的 H 形截面要切成幾塊，不能硬切。
     assert!(check(&load("h_beam")).is_err());
 }

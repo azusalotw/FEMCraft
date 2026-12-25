@@ -7,12 +7,15 @@
 mod explicit;
 mod finite;
 pub mod hex8;
+pub mod shell4;
 mod material;
 mod mesh;
 mod nonlinear;
 mod plastic;
+mod shell;
 mod solve;
 mod symmetric;
+mod system;
 
 pub use explicit::{Amplitude, Energy, Explicit, Frame, History, Progress};
 pub use hex8::ElementType;
@@ -20,6 +23,7 @@ pub use material::Elastic;
 pub use mesh::{HEX_FACES, Mesh};
 pub use nonlinear::{Balance, End, Increment, Nonlinear, Path, Trial};
 pub use plastic::Hardening;
+pub use shell::{QuadMesh, Section, ShellLoad, ShellModel, ShellSolution};
 pub use solve::{Load, Model, Solution, mises};
 
 pub type P3 = [f64; 3];
@@ -32,6 +36,8 @@ pub enum Error {
     Material { e: f64, nu: f64 },
     #[error("第 {0} 個元素形狀太扭曲，或節點順序相反（Jacobian 不為正）")]
     Distorted(usize),
+    #[error("殼的厚度必須大於 0")]
+    Thickness,
     #[error("節點編號 {0} 不存在")]
     NoNode(usize),
     #[error("方程式無法求解：模型的拘束可能不足，還能自由移動或轉動")]

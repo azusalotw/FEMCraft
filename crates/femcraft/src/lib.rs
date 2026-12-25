@@ -8,6 +8,7 @@ mod file;
 mod fonts;
 mod nonlinear;
 mod scene;
+mod shell;
 mod study;
 mod viewport;
 

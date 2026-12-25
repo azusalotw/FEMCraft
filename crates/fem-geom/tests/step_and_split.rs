@@ -122,3 +122,41 @@ fn a_cylinder_face_cuts_beyond_its_own_extent() {
     close(volumes[0], pi * (400.0 - 144.0) * 60.0, "外環");
     close(volumes[1], pi * 144.0 * 120.0, "芯軸");
 }
+
+/// 在上表面畫一條線：多一個面，形狀不變；沿線可以把實體切開。
+#[test]
+fn a_line_splits_a_face_and_then_the_solid() {
+    let beam = load("beam");
+    let top = (0..6).find(|&f| beam.face_contains(f, [50.0, 10.0, 10.0], 1e-6)).unwrap();
+    // 從 (30, 0) 斜到 (60, 20)。
+    let marked = beam.split_face(top, CutPlane::through([30.0, 0.0, 10.0], [60.0, 20.0, 10.0], [30.0, 0.0, 0.0]).unwrap()).unwrap();
+    assert_eq!(marked.faces().len(), 7);
+    close(marked.volume().unwrap(), 20_000.0, "畫線後");
+    let lines: Vec<_> = (0..marked.edges().len()).filter_map(|e| marked.line_plane(e)).collect();
+    assert_eq!(lines.len(), 1, "原本的稜線不算");
+    let mut parts: Vec<f64> = marked.split(&Cutter::Plane(lines[0])).unwrap().iter().map(|p| p.volume().unwrap()).collect();
+    parts.sort_by(f64::total_cmp);
+    close(parts[0], 45.0 * 200.0, "左半");
+    close(parts[1], 55.0 * 200.0, "右半");
+}
+
+#[test]
+fn a_line_across_a_hole_is_refused() {
+    let plate = load("plate_hole");
+    let top = plate.faces().iter().position(|f| f.loops.len() == 2).unwrap();
+    assert!(plate.split_face(top, CutPlane::new([0.0; 3], [0.0, 1.0, 0.0]).unwrap()).is_err());
+}
+
+#[test]
+fn a_point_on_an_edge_has_a_fraction() {
+    let beam = load("beam");
+    let long = (0..12).find(|&e| (beam.edge_length(e) - 100.0).abs() < 1e-9).unwrap();
+    let p = beam.edge_points(long, &[0.3])[0];
+    assert!((beam.edge_fraction(long, p, 1e-6).unwrap() - 0.3).abs() < 1e-12);
+    assert!(beam.edge_fraction(long, [50.0, 10.0, 5.0], 1e-6).is_none());
+    // 圓弧也一樣。
+    let shaft = load("shaft").split(&Cutter::Plane(CutPlane::new([0.0; 3], [1.0, 0.0, 0.0]).unwrap())).unwrap().remove(0);
+    let arc = (0..shaft.edges().len()).find(|&e| !shaft.edges()[e].straight).unwrap();
+    let p = shaft.edge_points(arc, &[0.37])[0];
+    assert!((shaft.edge_fraction(arc, p, 1e-6).unwrap() - 0.37).abs() < 1e-5);
+}

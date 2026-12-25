@@ -1,7 +1,7 @@
 //! 用軟體繪圖實際畫出視窗，並用滑鼠操作。圖片寫到 target/tmp/ui/，方便人工檢查。
 //! 沒有可用的 GPU 或軟體驅動時會失敗。
 
-use eframe::egui::{Event, Key, Modifiers, Role, Pos2, Theme, Vec2};
+use eframe::egui::{Event, Key, Modifiers, Role, Pos2, Theme, Vec2, ViewportCommand, ViewportEvent, ViewportId};
 use egui_kittest::{Harness, kittest::Queryable};
 use femcraft::App;
 
@@ -318,4 +318,87 @@ fn analyse_a_shell() {
     click(&mut h, "C3D8R");
     assert!(h.query_by_label("變形放大").is_none());
     h.get_by_label("還沒切網格");
+}
+
+/// 點切線、線切面、沿線切體。
+#[test]
+fn partition_with_points_and_lines() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    click(&mut h, "點切線");
+    let ends = [(751.0, 382.0), (729.0, 295.0)];
+    for (i, (x, y)) in ends.into_iter().enumerate() {
+        click_at(&mut h, x, y);
+        h.get_by_label("調整位置後按「加點」");
+        if i == 0 {
+            assert!(count(&shot(&mut h, "partition-1-point"), orange) > 100);
+        }
+        click(&mut h, "加點");
+        h.get_by_label("已在邊上加點，切網格時這裡一定會有節點");
+    }
+    // 有修改時換模型要先問；取消後模型還在。
+    click(&mut h, "範例");
+    click(&mut h, "有孔平板");
+    h.get_by_label("「方樑」有還沒存的修改");
+    shot(&mut h, "partition-2-unsaved");
+    click(&mut h, "取消");
+
+    click(&mut h, "線切面");
+    for (x, y) in ends {
+        click_at(&mut h, x, y);
+    }
+    h.get_by_label("已在面上畫線");
+    h.get_by_label_contains("請沿線切體");
+    // 只選到線一側的面。
+    select(&mut h, &[(900.0, 390.0)]);
+    let half = count(&shot(&mut h, "partition-3-half-selected"), orange);
+    assert!((8_000..25_000).contains(&half), "{half}");
+    click(&mut h, "加壓力");
+
+    click(&mut h, "沿線切體");
+    shot(&mut h, "partition-4-line");
+    click_at(&mut h, 740.0, 338.0);
+    h.get_by_label("已切割，現在有 2 塊");
+    h.get_by_label("壓力 10 MPa（1 個面）");
+    assert!(h.query_by_label_contains("請沿線切體").is_none());
+    click(&mut h, "切網格");
+    h.get_by_label_contains("個元素");
+    shot(&mut h, "partition-5-mesh");
+
+    // 存檔後就不再問。
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("partition.femcraft");
+    h.state_mut().save(&path);
+    h.run();
+    click(&mut h, "範例");
+    click(&mut h, "有孔平板");
+    h.get_by_label_contains("已讀入 有孔平板");
+    assert!(h.query_by_label_contains("有還沒存的修改").is_none());
+}
+
+/// 送出關閉視窗的要求，回傳視窗有沒有被留住。
+fn close(h: &mut Window) -> bool {
+    h.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+    h.step();
+    h.output().viewport_output[&ViewportId::ROOT].commands.contains(&ViewportCommand::CancelClose)
+}
+
+#[test]
+fn closing_asks_to_save_changes() {
+    let mut h = window();
+    assert!(!close(&mut h), "沒有模型時直接關閉");
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    assert!(!close(&mut h), "只載入沒修改時直接關閉");
+    click(&mut h, "在此切割");
+    assert!(close(&mut h));
+    h.run();
+    click(&mut h, "取消");
+    assert!(h.query_by_label_contains("有還沒存的修改").is_none());
+    assert!(close(&mut h));
+    h.run();
+    h.get_by_label("不存檔").click();
+    h.step();
+    assert!(h.output().viewport_output[&ViewportId::ROOT].commands.contains(&ViewportCommand::Close));
+    assert!(!close(&mut h), "同意之後不再攔下");
 }

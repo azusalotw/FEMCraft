@@ -3,7 +3,7 @@
 //! 四條邊的面切成規則網格；三、五、六條邊的面從中心連到各邊中點，分成幾個四邊形再切。
 //! 共用邊的面共用節點，三個以上的面接在同一條邊也可以。
 
-use crate::{Error, MAX_ELEMENTS, Seeds, contact, grid::{Sheet, combine, curve, even, mean, sheet}, merge_nodes, seeds::{self, Divisions}, tolerance};
+use crate::{Error, MAX_ELEMENTS, Seeds, contact, grid::{Sheet, average, combine, curve, even, mean, sheet}, merge_nodes, seeds::{self, Divisions}, tolerance};
 use fem_core::{QuadMesh, shell4};
 use fem_geom::{FaceKind, OrientedEdge, P3, Solid, distance, same_edge};
 use std::collections::BTreeMap;
@@ -145,7 +145,8 @@ fn sheets(solid: &Solid, face: usize, ring: &[OrientedEdge], d: &Divisions) -> V
     let lines: Vec<Vec<P3>> = ring.iter().map(|&e| curve(solid, d, e)).collect();
     if let [a, b, c, e] = &lines[..] {
         let (c, e) = (reversed(c.clone()), reversed(e.clone()));
-        return vec![sheet(on, [a, &c], [&e, b], &d.positions(ring[0]), &d.positions(ring[1]))];
+        let across = |i: usize| average(d, &[ring[i], OrientedEdge { forward: !ring[i + 2].forward, ..ring[i + 2] }]);
+        return vec![sheet(on, [a, &c], [&e, b], &across(0), &across(1))];
     }
     let n = ring.len();
     let prev = |i: usize| (i + n - 1) % n;

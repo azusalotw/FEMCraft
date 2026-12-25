@@ -4,6 +4,8 @@ description = "六面體網格：把切割好的實體變成元素"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 fem-core = { path = "../fem-core" }

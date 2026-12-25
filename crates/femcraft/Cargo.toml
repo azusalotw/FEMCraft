@@ -4,6 +4,8 @@ description = "FEMCraft：有限元素分析桌面程式"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 fem-core = { path = "../fem-core" }

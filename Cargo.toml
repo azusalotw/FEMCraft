@@ -6,6 +6,8 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.95"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/azusalotw/FEMCraft"
 
 [workspace.dependencies]
 # SolidCraft 改版很快：一律鎖定同一個 commit，升級前先跑 fem-geom 的測試。

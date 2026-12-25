@@ -4,6 +4,8 @@ description = "有限元素核心：網格、元素、組裝、求解、應力"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg"] }

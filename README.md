@@ -55,3 +55,7 @@ cargo test
 1. 存檔、逐邊指定份數、更多可切網格的形狀
 2. S4R 殼元素
 3. 非線性與 explicit 動力分析
+
+## 授權
+
+可任選 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。除非另外聲明，提交到本專案的貢獻也以同樣的雙授權提供。

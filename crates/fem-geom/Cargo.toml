@@ -4,6 +4,8 @@ description = "幾何：讀 STEP、用平面切割、面與邊的查詢、顯示
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 solidcraft-kernel = { workspace = true }

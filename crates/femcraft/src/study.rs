@@ -103,7 +103,7 @@ pub enum Update {
 
 /// 在背景求解，介面才不會卡住。有 `explicit` 時做動態分析，否則做靜力分析。
 /// 每次有新消息就呼叫 `wake`。丟掉接收端，動態分析就會停止。
-pub fn solve(model: Model, explicit: Option<Explicit>, wake: impl Fn() + Send + 'static) -> Receiver<Update> {
+pub fn solve(model: Model, explicit: Option<Explicit>, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Update> {
     let (send, receive) = channel();
     std::thread::spawn(move || {
         let answer = match explicit {

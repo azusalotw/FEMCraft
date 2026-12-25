@@ -220,9 +220,12 @@ impl Hex8 {
         }
         if let Some((gamma, c)) = &self.hourglass {
             for g in gamma {
-                for a in 0..3 {
-                    let q = c * (0..8).map(|i| g[i] * u[i][a]).sum::<f64>();
-                    (0..8).for_each(|i| f[i][a] += q * g[i]);
+                let mut q = [0.0; 3];
+                for (g, u) in g.iter().zip(u) {
+                    (0..3).for_each(|a| q[a] += c * g * u[a]);
+                }
+                for (g, f) in g.iter().zip(&mut f) {
+                    (0..3).for_each(|a| f[a] += q[a] * g);
                 }
             }
         }

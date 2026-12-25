@@ -125,7 +125,12 @@ struct Node {
 
 impl Model {
     /// explicit 動態分析。`progress` 會不定時收到進度，回傳 `false` 就停止計算。
-    pub fn solve_explicit(&self, settings: &Explicit, mut progress: impl FnMut(Progress) -> bool) -> Result<History> {
+    pub fn solve_explicit(&self, settings: &Explicit, progress: impl FnMut(Progress) -> bool + Send) -> Result<History> {
+        // 每一步只有幾百微秒。整個迴圈都在 rayon 的執行緒裡跑，才不必每一步從外面喚醒它們好幾次。
+        rayon::scope(|_| self.march(settings, progress))
+    }
+
+    fn march(&self, settings: &Explicit, mut progress: impl FnMut(Progress) -> bool) -> Result<History> {
         let Explicit { density, duration, amplitude, frames } = *settings;
         if [density, duration].iter().any(|v| !(v.is_finite() && *v > 0.0)) {
             return Err(Error::Dynamic);
@@ -164,10 +169,10 @@ impl Model {
 
         for step in 0..=steps {
             let load = amplitude.at(step as f64 / steps as f64);
-            forces.par_iter_mut().zip(&hexes).zip(&limit).zip(&self.mesh.hexes).with_min_len(256).for_each(|(((f, el), l), hex)| {
+            forces.par_iter_mut().zip(&hexes).zip(&limit).zip(&self.mesh.hexes).with_min_len(512).for_each(|(((f, el), l), hex)| {
                 *f = el.force(&self.material, &hex.map(|i| nodes[i].displacement), &hex.map(|i| nodes[i].velocity), l.1);
             });
-            nodes.par_iter_mut().enumerate().with_min_len(1024).for_each(|(i, node)| {
+            nodes.par_iter_mut().enumerate().with_min_len(2048).for_each(|(i, node)| {
                 node.internal = [0.0; 3];
                 for &(e, c) in corners.of(i) {
                     (0..3).for_each(|a| node.internal[a] += forces[e].0[c][a]);
@@ -202,7 +207,7 @@ impl Model {
 
             // 速度從前半步推到後半步；一開始是靜止的，所以第一次只推半步。
             let kick = if step == 0 { 0.5 * dt } else { dt };
-            nodes.par_iter_mut().with_min_len(1024).for_each(|node| {
+            nodes.par_iter_mut().with_min_len(2048).for_each(|node| {
                 for a in 0..3 {
                     node.velocity[a] += kick * node.acceleration[a];
                     node.displacement[a] += dt * node.velocity[a];

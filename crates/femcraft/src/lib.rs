@@ -6,6 +6,7 @@ mod contour;
 mod dynamic;
 mod file;
 mod fonts;
+mod nonlinear;
 mod scene;
 mod study;
 mod viewport;

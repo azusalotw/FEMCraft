@@ -6,12 +6,14 @@ use fem_core::{Mesh, P3, Voigt, mises};
 pub const BANDS: usize = 12;
 const EDGE: [u8; 3] = [25, 28, 34];
 
-/// 某一時刻的結果。靜力分析只有一個，時間是 0。
+/// 某一時刻或某一段載重的結果。線性靜力分析只有一個。
 pub struct State {
-    /// 秒
-    pub time: f64,
+    /// 顯示在時間列上的時刻或載重。
+    pub title: String,
     pub displacement: Vec<P3>,
     pub nodal_stress: Vec<Voigt>,
+    /// 等效塑性應變；材料不會降伏時是空的。
+    pub nodal_plastic: Vec<f64>,
 }
 
 /// 可以畫成雲圖的結果。
@@ -20,12 +22,14 @@ pub enum Field {
     Mises,
     Stress(usize),
     Displacement,
+    /// 等效塑性應變。
+    Plastic,
 }
 
 impl Field {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Mises, Self::Stress(0), Self::Stress(1), Self::Stress(2),
-        Self::Stress(3), Self::Stress(4), Self::Stress(5), Self::Displacement,
+        Self::Stress(3), Self::Stress(4), Self::Stress(5), Self::Displacement, Self::Plastic,
     ];
 
     /// 沿用 Abaqus 的變數名稱。
@@ -34,6 +38,7 @@ impl Field {
             Self::Mises => "Mises 應力 (MPa)",
             Self::Stress(i) => ["S11 (MPa)", "S22 (MPa)", "S33 (MPa)", "S12 (MPa)", "S13 (MPa)", "S23 (MPa)"][i],
             Self::Displacement => "位移大小 (mm)",
+            Self::Plastic => "塑性應變 PEEQ",
         }
     }
 
@@ -41,6 +46,7 @@ impl Field {
         match self {
             Self::Mises => s.nodal_stress.iter().map(mises).collect(),
             Self::Stress(i) => s.nodal_stress.iter().map(|v| v[i]).collect(),
+            Self::Plastic => s.nodal_plastic.clone(),
             Self::Displacement => s.displacement.iter().map(|u| u.iter().map(|c| c * c).sum::<f64>().sqrt()).collect(),
         }
     }

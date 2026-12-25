@@ -3,7 +3,7 @@
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
-use crate::{dynamic::{Dynamic, Method}, scene::{Cut, Scene}, study::{Condition, Kind, Study}};
+use crate::{dynamic::{Dynamic, Method}, nonlinear::Nonlinear, scene::{Cut, Scene}, study::{Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,10 @@ use std::path::Path;
 
 /// 格式改到舊版讀不懂時加一。
 /// 2：加入動態分析，舊版會把它當成靜力分析。
-const FORMAT: u32 = 2;
+/// 4：加入塑性與大變形，舊版會把它們忽略掉。3 留給同時開發的殼元素。
+const FORMAT: u32 = 4;
+/// 沒用到塑性與大變形時，仍存成舊版讀得懂的格式。
+const LINEAR: u32 = 2;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -35,6 +38,8 @@ pub struct Project {
     method: Method,
     #[serde(default)]
     dynamic: Dynamic,
+    #[serde(default)]
+    nonlinear: Nonlinear,
     conditions: Vec<SavedCondition>,
     size: f64,
     edges: Vec<SavedEdge>,
@@ -64,7 +69,7 @@ struct SavedEdge {
 impl Project {
     pub fn capture(scene: &Scene, study: &Study, seeds: &Seeds) -> Self {
         Self {
-            format: FORMAT,
+            format: if study.nonlinear.active() { FORMAT } else { LINEAR },
             e: study.e,
             nu: study.nu,
             element: match study.element {
@@ -73,6 +78,7 @@ impl Project {
             },
             method: study.method,
             dynamic: study.dynamic,
+            nonlinear: study.nonlinear.clone(),
             conditions: study.conditions.iter().map(|c| SavedCondition {
                 kind: c.kind,
                 faces: c.faces.iter().filter_map(|&f| scene.point_on(f)).collect(),
@@ -129,7 +135,7 @@ impl Project {
             Element::C3D8 => ElementType::C3D8,
             Element::C3D8R => ElementType::C3D8R,
         };
-        let study = Study { e: self.e, nu: self.nu, element, conditions, method: self.method, dynamic: self.dynamic };
+        let study = Study { e: self.e, nu: self.nu, element, conditions, method: self.method, dynamic: self.dynamic, nonlinear: self.nonlinear.clone() };
         Ok((scene, study, Seeds { size: self.size, edges }, missing))
     }
 }
@@ -160,6 +166,7 @@ mod tests {
             ],
             method: Method::Explicit,
             dynamic: Dynamic { density: 2700.0, duration: 0.25, gradual: true },
+            nonlinear: Nonlinear { plastic: true, table: vec![[110.0, 0.0], [150.0, 0.05], [160.0, 0.2]], large: true, increments: 7 },
             ..Default::default()
         };
         assert_eq!(study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [8, 4]);
@@ -179,6 +186,7 @@ mod tests {
         assert_eq!(scene2.cuts, scene.cuts);
         assert_eq!((study2.e, study2.nu, study2.element), (study.e, study.nu, study.element));
         assert_eq!((study2.method, study2.dynamic), (study.method, study.dynamic));
+        assert_eq!(study2.nonlinear, study.nonlinear);
         assert_eq!(study2.conditions, study.conditions);
         // 共用的邊可能記到相鄰的另一塊，切出的網格必須相同。
         let mesh = |s: &Scene, seeds: &Seeds| {
@@ -188,16 +196,26 @@ mod tests {
         assert!(mesh(&scene, &seeds) == mesh(&scene2, &seeds2));
     }
 
-    /// 格式 1 沒有動態分析的欄位，要讀成靜力分析。
+    /// 格式 1 沒有動態分析和非線性的欄位，要讀成線性靜力分析。
     #[test]
     fn older_files_are_static() {
         let (scene, study, seeds) = shaft();
         let mut json = serde_json::to_value(Project::capture(&scene, &study, &seeds)).unwrap();
         let fields = json.as_object_mut().unwrap();
         fields["format"] = 1.into();
-        assert!(fields.remove("method").is_some() && fields.remove("dynamic").is_some());
+        assert!(fields.remove("method").is_some() && fields.remove("dynamic").is_some() && fields.remove("nonlinear").is_some());
         let old = Project::read(json.to_string().as_bytes()).unwrap();
         assert_eq!((old.method, old.dynamic), (Method::Static, Dynamic::default()));
+        assert_eq!(old.nonlinear, Nonlinear::default());
+    }
+
+    /// 只有用到塑性或大變形時，舊版才會算錯，才需要擋下舊版。
+    #[test]
+    fn linear_projects_stay_readable_by_older_versions() {
+        let (scene, mut study, seeds) = shaft();
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
+        study.nonlinear = Nonlinear::default();
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, LINEAR);
     }
 
     #[test]

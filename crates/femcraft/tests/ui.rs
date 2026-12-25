@@ -194,6 +194,106 @@ fn analyse_a_suddenly_loaded_cantilever() {
     assert!(h.query_by_label("播放").is_none());
 }
 
+/// 在數字欄位裡輸入新的值。
+fn enter(h: &mut Window, label: &str, value: &str) {
+    h.get_by_role_and_label(Role::SpinButton, label).scroll_to_me();
+    h.run();
+    let at = h.get_by_role_and_label(Role::SpinButton, label).rect().center();
+    click_at(h, at.x, at.y);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text(value.into()));
+    h.key_press(Key::Enter);
+    h.run();
+}
+
+fn status(h: &Window, part: &str) -> String {
+    h.get_by_label_contains(part).value().unwrap_or_default()
+}
+
+fn number_after(text: &str, before: &str) -> f64 {
+    let rest = text.split(before).nth(1).unwrap_or_else(|| panic!("「{text}」裡沒有「{before}」"));
+    rest.split([' ', '%']).next().unwrap().parse().unwrap()
+}
+
+/// 同一根樑，降伏應力 250 MPa 且不硬化時，由樑理論最多撐 1250 N；固定端限制側向收縮，實際會再高一些，但不超過 1.155 倍（1443 N）。
+/// 1200 N 時根部降伏，1500 N 時撐不住。
+#[test]
+fn analyse_a_yielding_cantilever() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    select(&mut h, &[(995.0, 465.0)]);
+    enter(&mut h, "Fz", "-1200");
+    click(&mut h, "加合力");
+    half_turn(&mut h);
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "固定");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    assert!(h.query_by_label("載重分成").is_none());
+    click(&mut h, "會降伏（塑性）");
+    shot(&mut h, "plastic-1-settings");
+    // 應力往下掉的表不合理，要說明原因而且不能開始。
+    enter(&mut h, "降伏應力 2", "200");
+    h.get_by_label_contains("降伏應力表不合理");
+    enter(&mut h, "降伏應力 2", "400");
+    assert!(h.query_by_label_contains("降伏應力表不合理").is_none());
+    solve(&mut h);
+    let done = status(&h, "計算完成");
+    assert!(number_after(&done, "最大位移 ") > 1.2 * 0.96 && number_after(&done, "最大塑性應變 ") > 0.05, "{done}");
+    assert!(!done.contains("注意"), "{done}");
+    h.get_by_label("載重 100.0%");
+    h.get_by_label("載重–位移曲線");
+    let full = shot(&mut h, "plastic-2-mises");
+    click(&mut h, "上一刻");
+    h.get_by_label("載重 90.0%");
+    assert!(shot(&mut h, "plastic-3-earlier") != full);
+
+    // 拿掉硬化，載重加到 1500 N。
+    h.get_all_by_label("刪除").nth(2).unwrap().click();
+    h.run();
+    h.get_all_by_label("刪除").next().unwrap().click();
+    h.run();
+    select(&mut h, &[(995.0, 465.0)]);
+    enter(&mut h, "Fz", "-1500");
+    click(&mut h, "加合力");
+    solve(&mut h);
+    let done = status(&h, "撐不住了");
+    let reached = number_after(&done, "載重超過 ") * 15.0;
+    assert!((1200.0..1443.0).contains(&reached), "{done}");
+    h.get_by_label("載重 90.0%");
+    // 收起上面的區塊，才看得到最下面的曲線。
+    click(&mut h, "1. 切割");
+    click(&mut h, "2. 網格");
+    shot(&mut h, "plastic-4-limit");
+}
+
+/// 10 萬 N 會讓線性分析的位移接近樑長，並不合理。
+/// 大變形時 PL²/EI ≈ 3，由 elastica 的表，端點位移的大小約是樑長的 0.65 倍。
+#[test]
+fn analyse_a_far_bending_cantilever() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    select(&mut h, &[(995.0, 465.0)]);
+    enter(&mut h, "Fz", "-100000");
+    click(&mut h, "加合力");
+    half_turn(&mut h);
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "固定");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    solve(&mut h);
+    let linear = status(&h, "計算完成");
+    assert!(linear.contains("請打開「大變形」"), "{linear}");
+    click(&mut h, "大變形（NLGEOM）");
+    solve(&mut h);
+    let done = status(&h, "計算完成");
+    assert!((number_after(&done, "最大位移 ") / 65.0 - 1.0).abs() < 0.05, "{linear} / {done}");
+    assert!(!done.contains("大變形"), "{done}");
+    shot(&mut h, "large-1-result");
+}
+
 /// 有孔平板從切割到應力，全部用滑鼠操作。
 #[test]
 fn analyse_a_plate_with_a_hole() {

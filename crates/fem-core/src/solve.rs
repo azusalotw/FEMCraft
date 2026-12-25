@@ -68,24 +68,11 @@ impl Model {
         self.check_nodes(n)?;
         let elements = self.elements()?;
 
-        // 未知數編號；不屬於任何元素的節點沒有剛度，不放進方程式。
-        let mut used = vec![false; n];
-        self.mesh.hexes.iter().flatten().for_each(|&i| used[i] = true);
         let mut u = vec![[0.0; 3]; n];
         for (&(i, d), &v) in &self.fixed {
             u[i][d] = v;
         }
-        let mut unknown = vec![[usize::MAX; 3]; n];
-        let mut count = 0;
-        for i in (0..n).filter(|&i| used[i]) {
-            for d in 0..3 {
-                if !self.fixed.contains_key(&(i, d)) {
-                    unknown[i][d] = count;
-                    count += 1;
-                }
-            }
-        }
-
+        let (unknown, count) = self.unknowns();
         let applied = self.load_vector(&elements);
         let mut rhs = Mat::<f64>::zeros(count, 1);
         for i in 0..n {
@@ -134,6 +121,22 @@ impl Model {
         Ok(self.recover(&elements, u, &applied))
     }
 
+    /// 每個節點三個方向的未知數編號，以及總數；有拘束的是 `usize::MAX`。
+    /// 不屬於任何元素的節點沒有剛度，也不放進方程式。
+    pub(crate) fn unknowns(&self) -> (Vec<[usize; 3]>, usize) {
+        let mut used = vec![false; self.mesh.nodes.len()];
+        self.mesh.hexes.iter().flatten().for_each(|&i| used[i] = true);
+        let mut unknown = vec![[usize::MAX; 3]; used.len()];
+        let mut count = 0;
+        for i in (0..used.len()).filter(|&i| used[i]) {
+            for d in (0..3).filter(|&d| !self.fixed.contains_key(&(i, d))) {
+                unknown[i][d] = count;
+                count += 1;
+            }
+        }
+        (unknown, count)
+    }
+
     pub(crate) fn check_nodes(&self, n: usize) -> Result<()> {
         let forced = self.loads.iter().filter_map(|l| if let Load::Force { node, .. } = l { Some(*node) } else { None });
         let mut all = self.mesh.hexes.iter().flatten().copied().chain(self.fixed.keys().map(|k| k.0)).chain(forced);
@@ -147,7 +150,7 @@ impl Model {
     }
 
     /// 殘差要小，而且以剛度對角線衡量，剛體運動造成的假位移不能蓋過實際變形。
-    fn trustworthy(&self, k: &SparseColMat<usize, f64>, x: &Mat<f64>, rhs: &Mat<f64>) -> bool {
+    pub(crate) fn trustworthy(&self, k: &SparseColMat<usize, f64>, x: &Mat<f64>, rhs: &Mat<f64>) -> bool {
         let n = x.nrows();
         let (mut ax, mut diagonal) = (vec![0.0; n], vec![0.0; n]);
         for t in k.triplet_iter() {

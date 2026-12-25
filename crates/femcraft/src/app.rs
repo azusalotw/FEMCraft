@@ -6,6 +6,7 @@ use crate::{
     dynamic::{self, Method, Player},
     file::Project,
     fonts,
+    nonlinear,
     scene::{Cut, PALETTE, Part, Scene},
     study::{self, Condition, Kind, Outcome, Study, Update},
     viewport::{self, Drawing},
@@ -42,7 +43,7 @@ enum Pick {
 }
 
 struct Results {
-    /// 靜力分析有一個，動態分析依時間排列。
+    /// 線性靜力分析有一個，其他依時間或載重排列。
     states: Vec<State>,
     /// 目前顯示第幾個。
     shown: usize,
@@ -53,6 +54,8 @@ struct Results {
     /// 目前顯示的節點值。範圍涵蓋所有時刻，播放時顏色才能互相比較。
     values: Vec<f64>,
     range: [f64; 2],
+    /// 非線性分析的 [最大位移, 載重比例]，和 `states` 對應。
+    curve: Vec<[f64; 2]>,
 }
 
 pub struct App {
@@ -262,11 +265,10 @@ impl App {
 
     fn solve(&mut self, ctx: &egui::Context) {
         let Some(mesh) = &self.mesh else { return };
-        match self.study.model(mesh) {
-            Ok(model) => {
+        match self.study.model(mesh).and_then(|m| Ok((m, self.study.analysis()?))) {
+            Ok((model, analysis)) => {
                 let ctx = ctx.clone();
-                let explicit = (self.study.method == Method::Explicit).then(|| self.study.dynamic.settings());
-                self.solving = Some(study::solve(model, explicit, move || ctx.request_repaint()));
+                self.solving = Some(study::solve(model, analysis, move || ctx.request_repaint()));
                 self.message = "計算中…".into();
             }
             Err(e) => self.message = e.to_string(),
@@ -286,41 +288,64 @@ impl App {
                 self.message = dynamic::progress(done, left);
                 return;
             }
+            Ok(Update::Loading(trial)) => {
+                self.message = nonlinear::progress(&trial);
+                return;
+            }
             Ok(Update::Done(answer)) => answer,
         };
         self.solving = None;
         match answer {
             Ok(outcome) => {
                 let largest_of = |s: &State| contour::range(&Field::Displacement.values(s))[1];
+                let mut curve = Vec::new();
                 let (states, shown, largest) = match outcome {
                     Outcome::Static(s) => {
-                        let state = State { time: 0.0, displacement: s.displacement, nodal_stress: s.nodal_stress };
+                        let state = State { title: String::new(), displacement: s.displacement, nodal_stress: s.nodal_stress, nodal_plastic: Vec::new() };
                         let largest = largest_of(&state);
                         self.message = format!("計算完成，最大位移 {largest:.4} mm");
                         let hourglass = s.hourglass_energy / s.strain_energy;
                         if hourglass > 0.05 {
                             self.message += &format!("。注意：沙漏能量佔 {:.0}%，網格太粗，請縮小元素", 100.0 * hourglass);
                         }
+                        self.message += nonlinear::too_large(largest, self.scene.diagonal());
                         (vec![state], 0, largest)
+                    }
+                    Outcome::Nonlinear(mut path) => {
+                        let plastic = self.study.nonlinear.plastic;
+                        let states: Vec<State> = path.increments.iter_mut().map(|i| State {
+                            title: format!("載重 {:.1}%", 100.0 * i.load),
+                            displacement: std::mem::take(&mut i.displacement),
+                            nodal_stress: std::mem::take(&mut i.nodal_stress),
+                            nodal_plastic: if plastic { i.nodal_plastic.clone() } else { Vec::new() },
+                        }).collect();
+                        curve = states.iter().zip(&path.increments).map(|(s, i)| [largest_of(s), i.load]).collect();
+                        let shown = self.study.nonlinear.first_shown(&path, &curve);
+                        let largest = curve[shown][0];
+                        self.message = self.study.nonlinear.describe(&path, &curve, self.scene.diagonal());
+                        (states, shown, largest)
                     }
                     Outcome::Explicit(mut h) => {
                         let states: Vec<State> = h.frames.iter_mut().map(|f| State {
-                            time: f.time,
+                            title: format!("t = {:.4} ms", 1e3 * f.time),
                             displacement: std::mem::take(&mut f.displacement),
                             nodal_stress: std::mem::take(&mut f.nodal_stress),
+                            nodal_plastic: Vec::new(),
                         }).collect();
                         // 先顯示位移最大的時刻。
                         let (shown, largest) = states.iter().map(largest_of).enumerate()
                             .fold((0, 0.0), |best, (i, u)| if u > best.1 { (i, u) } else { best });
                         self.message = format!("計算完成，共 {} 步，每步 {:.3} µs。最大位移 {largest:.4} mm，在 t = {:.4} ms{}",
-                            h.steps, 1e6 * h.increment, 1e3 * states[shown].time,
+                            h.steps, 1e6 * h.increment, 1e3 * h.frames[shown].time,
                             self.study.dynamic.warnings(&h, largest, self.scene.diagonal()));
                         (states, shown, largest)
                     }
                 };
                 // 放大到最大變形約為模型的 5%，和 Abaqus 的自動倍數做法類似。
                 let scale = if largest > 0.0 { nice(0.05 * self.scene.diagonal() / largest) } else { 1.0 };
-                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, scale, values: Vec::new(), range: [0.0; 2] };
+                // 大變形要看真正的形狀，除非小到看不出來。
+                let scale = if curve.is_empty() || !self.study.nonlinear.large || scale >= 5.0 { scale } else { 1.0 };
+                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, scale, values: Vec::new(), range: [0.0; 2], curve };
                 r.choose(Field::Mises);
                 self.results = Some(r);
                 self.show(View::Result);
@@ -550,8 +575,17 @@ impl App {
                 self.study_changed();
             }
         });
-        if dynamic::settings(ui, &mut self.study.method, &mut self.study.dynamic) {
+        let mut changed = dynamic::settings(ui, &mut self.study.method, &mut self.study.dynamic);
+        if self.study.method == Method::Static {
+            changed |= nonlinear::settings(ui, &mut self.study.nonlinear);
+        }
+        if changed {
             self.study_changed();
+        }
+        // 說明很長，放在按鈕旁邊會擠不下。
+        let wrong = self.study.analysis().err();
+        if let Some(e) = &wrong {
+            ui.label(RichText::new(e.to_string()).color(Color32::from_rgb(176, 72, 16)));
         }
         let missing = if self.mesh.is_none() {
             Some("還沒切網格")
@@ -563,12 +597,12 @@ impl App {
             None
         };
         ui.horizontal(|ui| {
-            if ui.add_enabled(missing.is_none() && self.solving.is_none(), Button::new("開始分析")).clicked() {
+            if ui.add_enabled(missing.is_none() && wrong.is_none() && self.solving.is_none(), Button::new("開始分析")).clicked() {
                 self.solve(ui.ctx());
             }
             if self.solving.is_some() {
                 ui.spinner();
-                if self.study.method == Method::Explicit && ui.button("停止").clicked() {
+                if (self.study.method == Method::Explicit || self.study.nonlinear.active()) && ui.button("停止").clicked() {
                     self.solving = None;
                     self.message = "已停止計算".into();
                 }
@@ -579,7 +613,8 @@ impl App {
         if let Some(r) = &mut self.results {
             let mut field = r.field;
             ComboBox::from_label("顯示").selected_text(field.name()).show_ui(ui, |ui| {
-                for f in Field::ALL {
+                let plastic = !r.states[r.shown].nodal_plastic.is_empty();
+                for f in Field::ALL.into_iter().filter(|&f| plastic || f != Field::Plastic) {
                     ui.selectable_value(&mut field, f, f.name());
                 }
             });
@@ -591,6 +626,9 @@ impl App {
                 ui.label("變形放大");
                 self.dirty |= ui.add(DragValue::new(&mut r.scale).range(0.0..=1e9).prefix("×")).changed();
             });
+            if !r.curve.is_empty() {
+                nonlinear::curve(ui, &r.curve, r.shown);
+            }
         }
     }
 
@@ -780,6 +818,8 @@ fn number(v: f64, largest: f64) -> String {
     if largest == 0.0 {
         return "0".into();
     }
+    // 相減的捨入誤差會讓 0 顯示成 -0.0。
+    let v = if v.abs() < 1e-9 * largest { 0.0 } else { v };
     let digits = 3 - largest.log10().floor() as i32;
     if (0..=6).contains(&digits) { format!("{v:.*}", digits as usize) } else { format!("{v:.3e}") }
 }
@@ -799,11 +839,10 @@ impl eframe::App for App {
         self.receive();
         egui::Panel::left("tools").default_size(280.0).show(ui, |ui| self.tools(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.message);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.weak("拖曳：旋轉　Shift+拖曳：平移　捲動：縮放");
-                });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                ui.weak("拖曳：旋轉　Shift+拖曳：平移　捲動：縮放");
+                // 說明太長時換行，不要蓋到右邊的字。
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| ui.add(egui::Label::new(&self.message).wrap()));
             });
         });
         if self.view == View::Result

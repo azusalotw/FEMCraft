@@ -91,11 +91,11 @@ pub fn signed_volume(x: &[P3; 8]) -> f64 {
 }
 
 /// 某一點的應變計算方式：一般梯度，加上（C3D8 才有的）體積應變修正。
-struct Point {
-    grad: Gradient,
+pub(crate) struct Point {
+    pub(crate) grad: Gradient,
     /// 平均梯度減去該點梯度，除以 3。
     volumetric: Gradient,
-    weight: f64,
+    pub(crate) weight: f64,
 }
 
 impl Point {
@@ -131,9 +131,9 @@ impl Point {
 
 /// 算好的一個元素。
 pub struct Hex8 {
-    points: Vec<Point>,
+    pub(crate) points: Vec<Point>,
     /// 沙漏模式的 γ 向量與剛度；C3D8 沒有。
-    hourglass: Option<([[f64; 8]; 4], f64)>,
+    pub(crate) hourglass: Option<([[f64; 8]; 4], f64)>,
     kind: ElementType,
 }
 

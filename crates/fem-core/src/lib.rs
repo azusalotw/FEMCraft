@@ -5,15 +5,21 @@
 //! 應力與應變分量的順序和 Abaqus 相同：11、22、33、12、13、23，剪應變用工程剪應變。
 
 mod explicit;
+mod finite;
 pub mod hex8;
 mod material;
 mod mesh;
+mod nonlinear;
+mod plastic;
 mod solve;
+mod symmetric;
 
 pub use explicit::{Amplitude, Energy, Explicit, Frame, History, Progress};
 pub use hex8::ElementType;
 pub use material::Elastic;
 pub use mesh::{HEX_FACES, Mesh};
+pub use nonlinear::{Balance, End, Increment, Nonlinear, Path, Trial};
+pub use plastic::Hardening;
 pub use solve::{Load, Model, Solution, mises};
 
 pub type P3 = [f64; 3];
@@ -36,6 +42,10 @@ pub enum Error {
     Prescribed,
     #[error("計算發散：位移變成無限大")]
     Diverged,
+    #[error("降伏應力表不合理：第一列的塑性應變必須是 0，往下塑性應變要遞增，應力要大於 0 而且不能變小")]
+    Hardening,
+    #[error("第一小段載重就算不出來：載重可能遠超過零件能承受的，請檢查大小與單位")]
+    NoProgress,
     #[error("已停止計算")]
     Stopped,
 }

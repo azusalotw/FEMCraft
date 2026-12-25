@@ -42,6 +42,8 @@ pub struct Scene {
 
 pub const PALETTE: [[u8; 3]; 6] =
     [[122, 162, 204], [143, 188, 143], [214, 170, 110], [178, 150, 200], [120, 190, 190], [208, 144, 144]];
+/// 指定為殼元素的面。
+const SHELL: [u8; 3] = [70, 185, 150];
 const SELECTED: [u8; 3] = [255, 140, 40];
 const EDGE: [u8; 3] = [25, 28, 34];
 
@@ -102,6 +104,17 @@ impl Scene {
         self.parts.iter().enumerate().find_map(|(i, p)| {
             (0..p.solid.edges().len()).find(|&e| p.solid.edge_distance(e, point).is_some_and(|d| d <= tol)).map(|e| (i, e))
         })
+    }
+
+    /// 從面內部的一點垂直往實體內走，到對面的距離。
+    pub fn thickness_at(&self, id: FaceId) -> Option<f64> {
+        let mesh = &self.parts[id.0].mesh;
+        let from = self.point_on(id)?;
+        let inward = mesh.face_normal(id.1 as u32, from).map(|c| -c);
+        // 起點往內移一點，才不會打到自己。
+        let gap = 1e-6 * self.diagonal();
+        let origin = std::array::from_fn(|i| from[i] + gap * inward[i]);
+        mesh.pick(&Ray { origin, direction: inward }).map(|h| h.t + gap)
     }
 
     /// 面內部的一點。
@@ -180,13 +193,20 @@ impl Scene {
         self.parts[part].solid.faces()[face].kind
     }
 
-    pub fn drawing(&self) -> Drawing {
+    /// `shells` 是要標示出來的殼面。
+    pub fn drawing(&self, shells: &[FaceId]) -> Drawing {
         let mut d = Drawing::default();
         for (i, part) in self.parts.iter().enumerate() {
             let m = &part.mesh;
             for (tri, &face) in m.triangles.iter().zip(&m.tri_face) {
-                let picked = self.selection.iter().any(|s| s.id == (i, face as usize));
-                let color = if picked { SELECTED } else { PALETTE[i % PALETTE.len()] };
+                let id = (i, face as usize);
+                let color = if self.selection.iter().any(|s| s.id == id) {
+                    SELECTED
+                } else if shells.contains(&id) {
+                    SHELL
+                } else {
+                    PALETTE[i % PALETTE.len()]
+                };
                 d.surface.extend(tri.map(|v| Vertex::new(m.positions[v as usize], m.normals[v as usize], color)));
             }
             for line in &m.edges {

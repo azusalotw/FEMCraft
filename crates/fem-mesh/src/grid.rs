@@ -5,7 +5,7 @@ use fem_core::Mesh;
 use fem_geom::{FaceKind, OrientedEdge, P3, Solid, distance};
 
 /// 一個面上的節點，`[i][j]`。
-type Sheet = Vec<Vec<P3>>;
+pub type Sheet = Vec<Vec<P3>>;
 
 /// 一個規則的六面體區塊。
 pub struct Lattice {
@@ -59,13 +59,13 @@ impl Lattice {
     }
 }
 
-fn combine(terms: &[(f64, P3)]) -> P3 {
+pub fn combine(terms: &[(f64, P3)]) -> P3 {
     std::array::from_fn(|a| terms.iter().map(|(w, p)| w * p[a]).sum())
 }
 
 /// 四條邊圍成的面：`u0`、`u1` 沿第一個方向，`v0`、`v1` 沿第二個方向（Coons 內插）。
 /// 給了幾何面而且是曲面時，內部的點投影回曲面。
-fn sheet(on: Option<(&Solid, usize)>, [u0, u1]: [&[P3]; 2], [v0, v1]: [&[P3]; 2], tu: &[f64], tv: &[f64]) -> Sheet {
+pub fn sheet(on: Option<(&Solid, usize)>, [u0, u1]: [&[P3]; 2], [v0, v1]: [&[P3]; 2], tu: &[f64], tv: &[f64]) -> Sheet {
     let (n, m) = (tu.len() - 1, tv.len() - 1);
     let mut out: Sheet = (0..=n).map(|i| (0..=m).map(|j| {
         let (u, v) = (tu[i], tv[j]);
@@ -87,7 +87,7 @@ fn sheet(on: Option<(&Solid, usize)>, [u0, u1]: [&[P3]; 2], [v0, v1]: [&[P3]; 2]
     out
 }
 
-fn curve(solid: &Solid, d: &Divisions, e: OrientedEdge) -> Vec<P3> {
+pub fn curve(solid: &Solid, d: &Divisions, e: OrientedEdge) -> Vec<P3> {
     // 一律沿邊本身的方向計算再反轉，正反兩種走法的點才會完全相同。
     let mut p = solid.edge_points(e.edge, &d.positions(OrientedEdge { forward: true, ..e }));
     if !e.forward {
@@ -122,11 +122,11 @@ fn block(solid: &Solid, b: &Block, d: &Divisions) -> Lattice {
     Lattice::fill(&sheets, &t, faces.map(|f| f.map(Some)))
 }
 
-fn even(n: usize) -> Vec<f64> {
+pub fn even(n: usize) -> Vec<f64> {
     (0..=n).map(|i| i as f64 / n as f64).collect()
 }
 
-fn mean(points: impl Iterator<Item = P3> + Clone) -> P3 {
+pub fn mean(points: impl Iterator<Item = P3> + Clone) -> P3 {
     let n = points.clone().count() as f64;
     points.fold([0.0; 3], |s, p| std::array::from_fn(|a| s[a] + p[a] / n))
 }

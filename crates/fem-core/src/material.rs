@@ -16,6 +16,16 @@ impl Elastic {
         self.e / (2.0 * (1.0 + self.nu))
     }
 
+    /// 體積模數。
+    pub fn bulk(&self) -> f64 {
+        self.lambda() + 2.0 / 3.0 * self.shear()
+    }
+
+    /// 壓力波（縱波）波速 √((λ + 2G) / ρ)，是材料裡傳得最快的波。
+    pub fn wave_speed(&self, density: f64) -> f64 {
+        ((self.lambda() + 2.0 * self.shear()) / density).sqrt()
+    }
+
     fn lambda(&self) -> f64 {
         self.e * self.nu / ((1.0 + self.nu) * (1.0 - 2.0 * self.nu))
     }

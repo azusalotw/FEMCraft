@@ -114,11 +114,17 @@ impl Point {
 
     fn strain(&self, u: &[P3; 8]) -> Voigt {
         let mut e = [0.0; 6];
-        for (n, u) in u.iter().enumerate() {
-            for (e, row) in e.iter_mut().zip(self.b(n)) {
-                *e += (0..3).map(|a| row[a] * u[a]).sum::<f64>();
-            }
+        let mut volumetric = 0.0;
+        for ((&[u, v, w], [x, y, z]), m) in u.iter().zip(self.grad).zip(self.volumetric) {
+            e[0] += x * u;
+            e[1] += y * v;
+            e[2] += z * w;
+            e[3] += y * u + x * v;
+            e[4] += z * u + x * w;
+            e[5] += z * v + y * w;
+            volumetric += m[0] * u + m[1] * v + m[2] * w;
         }
+        (0..3).for_each(|a| e[a] += volumetric);
         e
     }
 }
@@ -191,6 +197,36 @@ impl Hex8 {
             }
         }
         k
+    }
+
+    /// 節點內力，等於剛度乘以位移，但不必組剛度矩陣。
+    ///
+    /// `viscosity` 是體積黏性：積分點另外承受「黏性 × 體積應變率」的均勻拉力，
+    /// 應變率由節點速度 `v` 算。第二個回傳值是黏性消耗的功率。
+    pub fn force(&self, material: &Elastic, u: &[P3; 8], v: &[P3; 8], viscosity: f64) -> ([P3; 8], f64) {
+        let mut f = [[0.0; 3]; 8];
+        let mut dissipated = 0.0;
+        for p in &self.points {
+            let mut s = material.stress(&p.strain(u));
+            let rate: f64 = (0..8).map(|i| (0..3).map(|a| v[i][a] * (p.grad[i][a] + 3.0 * p.volumetric[i][a])).sum::<f64>()).sum();
+            (0..3).for_each(|a| s[a] += viscosity * rate);
+            dissipated += p.weight * viscosity * rate * rate;
+            let pressure = s[0] + s[1] + s[2];
+            for ((f, [x, y, z]), v) in f.iter_mut().zip(p.grad).zip(p.volumetric) {
+                f[0] += p.weight * (x * s[0] + y * s[3] + z * s[4] + v[0] * pressure);
+                f[1] += p.weight * (y * s[1] + x * s[3] + z * s[5] + v[1] * pressure);
+                f[2] += p.weight * (z * s[2] + x * s[4] + y * s[5] + v[2] * pressure);
+            }
+        }
+        if let Some((gamma, c)) = &self.hourglass {
+            for g in gamma {
+                for a in 0..3 {
+                    let q = c * (0..8).map(|i| g[i] * u[i][a]).sum::<f64>();
+                    (0..8).for_each(|i| f[i][a] += q * g[i]);
+                }
+            }
+        }
+        (f, dissipated)
     }
 
     /// 各積分點的應力：C3D8 有 8 個，C3D8R 有 1 個。

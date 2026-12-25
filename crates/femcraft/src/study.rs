@@ -1,10 +1,11 @@
 //! 分析設定：材料、元素、拘束、載重。條件設在幾何面上，求解前才轉到網格，
 //! 所以重切網格不必重新設定。
 
-use fem_core::{Elastic, ElementType, Load, Model, P3, Result, Solution};
+use crate::dynamic::{Dynamic, Method};
+use fem_core::{Elastic, ElementType, Explicit, History, Load, Model, P3, Result, Solution};
 use fem_mesh::HexMesh;
 use serde::{Deserialize, Serialize};
-use std::sync::mpsc::{Receiver, channel};
+use std::{sync::mpsc::{Receiver, channel}, time::{Duration, Instant}};
 
 /// (第幾塊, 第幾面)
 pub type FaceId = (usize, usize);
@@ -45,12 +46,21 @@ pub struct Study {
     pub nu: f64,
     pub element: ElementType,
     pub conditions: Vec<Condition>,
+    pub method: Method,
+    pub dynamic: Dynamic,
 }
 
 impl Default for Study {
     fn default() -> Self {
         // 一般結構鋼。
-        Self { e: 210_000.0, nu: 0.3, element: ElementType::C3D8R, conditions: Vec::new() }
+        Self {
+            e: 210_000.0,
+            nu: 0.3,
+            element: ElementType::C3D8R,
+            conditions: Vec::new(),
+            method: Method::default(),
+            dynamic: Dynamic::default(),
+        }
     }
 }
 
@@ -80,13 +90,38 @@ impl Study {
     }
 }
 
-/// 在背景求解，介面才不會卡住。
-pub fn solve(model: Model, done: impl FnOnce() + Send + 'static) -> Receiver<Result<Solution>> {
+pub enum Outcome {
+    Static(Solution),
+    Explicit(History),
+}
+
+pub enum Update {
+    /// 完成的比例，以及估計還要多久。只有 explicit 會回報。
+    Progress(f64, Duration),
+    Done(Result<Outcome>),
+}
+
+/// 在背景求解，介面才不會卡住。有 `explicit` 時做動態分析，否則做靜力分析。
+/// 每次有新消息就呼叫 `wake`。丟掉接收端，動態分析就會停止。
+pub fn solve(model: Model, explicit: Option<Explicit>, wake: impl Fn() + Send + 'static) -> Receiver<Update> {
     let (send, receive) = channel();
     std::thread::spawn(move || {
+        let answer = match explicit {
+            None => model.solve().map(Outcome::Static),
+            Some(settings) => {
+                let start = Instant::now();
+                model.solve_explicit(&settings, |p| {
+                    let done = p.step as f64 / p.steps as f64;
+                    let left = start.elapsed().mul_f64((1.0 - done) / done.max(1e-3));
+                    let wanted = send.send(Update::Progress(done, left)).is_ok();
+                    wake();
+                    wanted
+                }).map(Outcome::Explicit)
+            }
+        };
         // 使用者可能已經改了模型而不再等這個答案，送不出去也沒關係。
-        let _ = send.send(model.solve());
-        done();
+        let _ = send.send(Update::Done(answer));
+        wake();
     });
     receive
 }

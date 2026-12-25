@@ -78,11 +78,14 @@ fn cut_a_plate_and_undo() {
 
 /// 開始分析並等背景求解完成。計算中的轉圈動畫會一直重畫，所以只能逐格前進。
 fn solve(h: &mut Window) {
+    // 塊數多時按鈕在捲動範圍外，要先捲到看得見。
+    h.get_by_label("開始分析").scroll_to_me();
+    h.run();
     h.get_by_label("開始分析").click();
     h.run_steps(3);
     for _ in 0..600 {
         h.step();
-        if h.query_by_label("計算中…").is_none() {
+        if h.query_by_label_contains("計算中").is_none() {
             h.run();
             return;
         }
@@ -137,6 +140,48 @@ fn analyse_a_cantilever() {
     h.run();
     assert!(h.query_by_label("變形放大").is_none());
     h.get_by_label("還沒設定載重");
+}
+
+/// 同一根樑突然受力：最大位移約是靜力 0.96 mm 的兩倍，而且可以看不同時刻。
+#[test]
+fn analyse_a_suddenly_loaded_cantilever() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "加合力");
+    half_turn(&mut h);
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "固定");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    assert!(h.query_by_label("密度").is_none());
+    click(&mut h, "動態（explicit）");
+    h.get_by_label("算受力後每一刻怎麼動");
+
+    // 計算中可以停止。
+    h.get_by_label("開始分析").click();
+    h.run_steps(3);
+    h.get_by_label("停止").click();
+    h.run_steps(3);
+    h.run();
+    h.get_by_label("已停止計算");
+
+    solve(&mut h);
+    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((largest / (2.0 * 0.96) - 1.0).abs() < 0.05, "{done}");
+    assert!(!done.contains("注意"), "{done}");
+    let peak = shot(&mut h, "beam-4-explicit");
+    click(&mut h, "下一刻");
+    assert!(shot(&mut h, "beam-5-later") != peak, "換時刻後畫面要跟著變");
+    h.get_by_label("播放").click();
+    h.run_steps(5);
+    click(&mut h, "暫停");
+
+    // 改設定後舊結果必須消失。
+    click(&mut h, "靜力（implicit）");
+    assert!(h.query_by_label("播放").is_none());
 }
 
 /// 有孔平板從切割到應力，全部用滑鼠操作。

@@ -3,6 +3,7 @@
 mod app;
 mod camera;
 mod contour;
+mod dynamic;
 mod file;
 mod fonts;
 mod scene;

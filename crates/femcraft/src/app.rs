@@ -2,16 +2,17 @@
 
 use crate::{
     camera::Camera,
-    contour::{self, Field},
+    contour::{self, Field, State},
+    dynamic::{self, Method, Player},
     file::Project,
     fonts,
     scene::{Cut, PALETTE, Part, Scene},
     shell,
-    study::{self, Condition, Element, Kind, Study},
+    study::{self, Condition, Element, Kind, Outcome, Study, Update},
     viewport::{self, Drawing},
 };
 use eframe::egui::{self, Align2, Button, Color32, CollapsingHeader, ComboBox, DragValue, FontId, Pos2, Rect, RichText, Sense, Ui, pos2, vec2};
-use fem_core::{ElementType, P3, Solution};
+use fem_core::{ElementType, P3};
 use fem_geom::{CutPlane, FaceKind};
 use fem_mesh::{HexMesh, Seeds};
 use std::{path::{Path, PathBuf}, sync::{Arc, mpsc::{Receiver, TryRecvError}}};
@@ -42,11 +43,15 @@ enum Pick {
 }
 
 struct Results {
-    solution: Solution,
+    /// 靜力分析有一個，動態分析依時間排列。
+    states: Vec<State>,
+    /// 目前顯示第幾個。
+    shown: usize,
+    player: Player,
     field: Field,
     /// 變形放大倍數。
     scale: f64,
-    /// 目前 `field` 的節點值與範圍。
+    /// 目前顯示的節點值。範圍涵蓋所有時刻，播放時顏色才能互相比較。
     values: Vec<f64>,
     range: [f64; 2],
 }
@@ -57,7 +62,7 @@ pub struct App {
     mesh: Option<HexMesh>,
     boundary: Vec<(usize, usize)>,
     results: Option<Results>,
-    solving: Option<Receiver<fem_core::Result<Solution>>>,
+    solving: Option<Receiver<Update>>,
     /// 殼的網格與結果。用殼時，上面四項都是空的。
     shell: shell::Work,
 
@@ -290,7 +295,8 @@ impl App {
         match self.study.model(mesh, element) {
             Ok(model) => {
                 let ctx = ctx.clone();
-                self.solving = Some(study::solve(move || model.solve(), move || ctx.request_repaint()));
+                let explicit = (self.study.method == Method::Explicit).then(|| self.study.dynamic.settings());
+                self.solving = Some(study::solve(model, explicit, move || ctx.request_repaint()));
                 self.message = "計算中…".into();
             }
             Err(e) => self.message = e.to_string(),
@@ -312,20 +318,45 @@ impl App {
                 self.message = study::STOPPED.into();
                 return;
             }
-            Ok(answer) => answer,
+            Ok(Update::Progress(done, left)) => {
+                self.message = dynamic::progress(done, left);
+                return;
+            }
+            Ok(Update::Done(answer)) => answer,
         };
         self.solving = None;
         match answer {
-            Ok(solution) => {
-                let largest = contour::range(&Field::Displacement.values(&solution))[1];
+            Ok(outcome) => {
+                let largest_of = |s: &State| contour::range(&Field::Displacement.values(s))[1];
+                let (states, shown, largest) = match outcome {
+                    Outcome::Static(s) => {
+                        let state = State { time: 0.0, displacement: s.displacement, nodal_stress: s.nodal_stress };
+                        let largest = largest_of(&state);
+                        self.message = format!("計算完成，最大位移 {largest:.4} mm");
+                        let hourglass = s.hourglass_energy / s.strain_energy;
+                        if hourglass > 0.05 {
+                            self.message += &format!("。注意：沙漏能量佔 {:.0}%，網格太粗，請縮小元素", 100.0 * hourglass);
+                        }
+                        (vec![state], 0, largest)
+                    }
+                    Outcome::Explicit(mut h) => {
+                        let states: Vec<State> = h.frames.iter_mut().map(|f| State {
+                            time: f.time,
+                            displacement: std::mem::take(&mut f.displacement),
+                            nodal_stress: std::mem::take(&mut f.nodal_stress),
+                        }).collect();
+                        // 先顯示位移最大的時刻。
+                        let (shown, largest) = states.iter().map(largest_of).enumerate()
+                            .fold((0, 0.0), |best, (i, u)| if u > best.1 { (i, u) } else { best });
+                        self.message = format!("計算完成，共 {} 步，每步 {:.3} µs。最大位移 {largest:.4} mm，在 t = {:.4} ms{}",
+                            h.steps, 1e6 * h.increment, 1e3 * states[shown].time,
+                            self.study.dynamic.warnings(&h, largest, self.scene.diagonal()));
+                        (states, shown, largest)
+                    }
+                };
                 // 放大到最大變形約為模型的 5%，和 Abaqus 的自動倍數做法類似。
                 let scale = if largest > 0.0 { nice(0.05 * self.scene.diagonal() / largest) } else { 1.0 };
-                let hourglass = solution.hourglass_energy / solution.strain_energy;
-                self.message = format!("計算完成，最大位移 {largest:.4} mm");
-                if hourglass > 0.05 {
-                    self.message += &format!("。注意：沙漏能量佔 {:.0}%，網格太粗，請縮小元素", 100.0 * hourglass);
-                }
-                let mut r = Results { solution, field: Field::Mises, scale, values: Vec::new(), range: [0.0; 2] };
+                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, scale, values: Vec::new(), range: [0.0; 2] };
                 r.choose(Field::Mises);
                 self.results = Some(r);
                 self.show(View::Result);
@@ -340,7 +371,7 @@ impl App {
         let mut d = match (self.view, &self.mesh, &self.results) {
             (View::Mesh, Some(m), _) => contour::draw(&m.mesh, &m.mesh.nodes, &self.boundary, None, part),
             (View::Result, Some(m), Some(r)) => {
-                let moved: Vec<P3> = m.mesh.nodes.iter().zip(&r.solution.displacement)
+                let moved: Vec<P3> = m.mesh.nodes.iter().zip(&r.states[r.shown].displacement)
                     .map(|(x, u)| std::array::from_fn(|a| x[a] + r.scale * u[a])).collect();
                 contour::draw(&m.mesh, &moved, &self.boundary, Some((&r.values, r.range)), part)
             }
@@ -585,6 +616,11 @@ impl App {
                 self.study_changed();
             }
         });
+        if self.study.element == Element::S4R {
+            ui.weak("S4R 目前只能做靜力分析");
+        } else if dynamic::settings(ui, &mut self.study.method, &mut self.study.dynamic) {
+            self.study_changed();
+        }
         let missing = if self.mesh.is_none() && self.shell.mesh.is_none() {
             Some("還沒切網格")
         } else if !self.study.conditions.iter().any(|c| c.kind.is_support()) {
@@ -601,6 +637,10 @@ impl App {
             }
             if solving {
                 ui.spinner();
+                if self.solving.is_some() && self.study.method == Method::Explicit && ui.button("停止").clicked() {
+                    self.solving = None;
+                    self.message = "已停止計算".into();
+                }
             } else if let Some(why) = missing {
                 ui.weak(why);
             }
@@ -785,8 +825,9 @@ impl App {
 impl Results {
     fn choose(&mut self, field: Field) {
         self.field = field;
-        self.values = field.values(&self.solution);
-        self.range = contour::range(&self.values);
+        self.values = field.values(&self.states[self.shown]);
+        self.range = self.states.iter().map(|s| contour::range(&field.values(s)))
+            .fold([f64::INFINITY, f64::NEG_INFINITY], |[l, h], [lo, hi]| [l.min(lo), h.max(hi)]);
     }
 }
 
@@ -837,6 +878,17 @@ impl eframe::App for App {
                 });
             });
         });
+        if self.view == View::Result
+            && let Some(r) = &mut self.results
+            && r.states.len() > 1
+        {
+            egui::Panel::bottom("time").show(ui, |ui| {
+                if r.player.show(ui, &r.states, &mut r.shown) {
+                    r.values = r.field.values(&r.states[r.shown]);
+                    self.dirty = true;
+                }
+            });
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
     }
 }

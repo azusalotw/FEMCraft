@@ -11,7 +11,7 @@ use eframe::egui::{self, Button, Color32, ComboBox, DragValue, RichText, Ui};
 use fem_core::{Elastic, P3, Section, ShellLoad, ShellModel, ShellSolution, mises};
 use fem_geom::Solid;
 use fem_mesh::{Seeds, ShellMesh, check_face, shell_mesh};
-use std::sync::mpsc::{Receiver, TryRecvError};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
 /// 哪些面是殼，以及截面。
 #[derive(Clone, Debug, PartialEq)]
@@ -196,7 +196,13 @@ impl Work {
         if let Some(mesh) = &self.mesh {
             let model = study.shell_model(mesh)?;
             let ctx = ctx.clone();
-            self.solving = Some(study::solve(move || model.solve(), move || ctx.request_repaint()));
+            let (send, receive) = channel();
+            std::thread::spawn(move || {
+                // 使用者可能已經改了模型而不再等這個答案，送不出去也沒關係。
+                let _ = send.send(model.solve());
+                ctx.request_repaint();
+            });
+            self.solving = Some(receive);
         }
         Ok("計算中…".into())
     }

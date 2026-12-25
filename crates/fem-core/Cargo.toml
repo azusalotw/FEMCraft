@@ -9,4 +9,5 @@ repository.workspace = true
 
 [dependencies]
 faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
+rayon = "1.12"
 thiserror.workspace = true

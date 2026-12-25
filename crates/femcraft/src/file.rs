@@ -3,14 +3,16 @@
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
-use crate::{scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
+use crate::{dynamic::{Dynamic, Method}, scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-/// 格式改到舊版讀不懂時加一。2 加入殼元素；沒用到殼的檔案仍存成 1，舊版也能開。
-const FORMAT: u32 = 2;
+/// 格式改到舊版讀不懂時加一。
+/// 2：加入動態分析，舊版會把它當成靜力分析。
+/// 3：加入殼元素。沒用到殼的檔案仍存成 2，只支援 2 的版本也能開。
+const FORMAT: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -32,6 +34,10 @@ pub struct Project {
     element: Element,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     shell: Option<SavedShell>,
+    #[serde(default)]
+    method: Method,
+    #[serde(default)]
+    dynamic: Dynamic,
     conditions: Vec<SavedCondition>,
     size: f64,
     edges: Vec<SavedEdge>,
@@ -73,7 +79,7 @@ impl Project {
         let uses_shell = study.element == study::Element::S4R || !study.shell.faces.is_empty()
             || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
         Self {
-            format: if uses_shell { FORMAT } else { 1 },
+            format: if uses_shell { FORMAT } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
@@ -86,6 +92,8 @@ impl Project {
                 outer: study.shell.outer,
                 faces: points(&study.shell.faces),
             }),
+            method: study.method,
+            dynamic: study.dynamic,
             conditions: study.conditions.iter().map(|c| SavedCondition {
                 kind: c.kind,
                 faces: points(&c.faces),
@@ -148,7 +156,7 @@ impl Project {
             outer: s.outer,
             faces: s.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
         });
-        let study = Study { e: self.e, nu: self.nu, element, shell, conditions };
+        let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic };
         Ok((scene, study, Seeds { size: self.size, edges }, missing))
     }
 }
@@ -177,6 +185,8 @@ mod tests {
                 Condition { kind: Kind::Fix([true, true, false]), faces: end(0.0) },
                 Condition { kind: Kind::Pressure(3.5), faces: end(120.0) },
             ],
+            method: Method::Explicit,
+            dynamic: Dynamic { density: 2700.0, duration: 0.25, gradual: true },
             ..Default::default()
         };
         assert_eq!(study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [8, 4]);
@@ -189,7 +199,7 @@ mod tests {
     fn shells_are_saved_without_breaking_old_files() {
         let (scene, mut study, seeds) = shaft();
         let old = Project::capture(&scene, &study, &seeds);
-        assert_eq!(old.format, 1);
+        assert_eq!(old.format, 2);
         assert!(!serde_json::to_string(&old).unwrap().contains("shell"));
 
         study.element = study::Element::S4R;
@@ -213,6 +223,7 @@ mod tests {
         assert_eq!(missing, 0);
         assert_eq!(scene2.cuts, scene.cuts);
         assert_eq!((study2.e, study2.nu, study2.element), (study.e, study.nu, study.element));
+        assert_eq!((study2.method, study2.dynamic), (study.method, study.dynamic));
         assert_eq!(study2.conditions, study.conditions);
         // 共用的邊可能記到相鄰的另一塊，切出的網格必須相同。
         let mesh = |s: &Scene, seeds: &Seeds| {
@@ -222,10 +233,22 @@ mod tests {
         assert!(mesh(&scene, &seeds) == mesh(&scene2, &seeds2));
     }
 
+    /// 格式 1 沒有動態分析的欄位，要讀成靜力分析。
+    #[test]
+    fn older_files_are_static() {
+        let (scene, study, seeds) = shaft();
+        let mut json = serde_json::to_value(Project::capture(&scene, &study, &seeds)).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields["format"] = 1.into();
+        assert!(fields.remove("method").is_some() && fields.remove("dynamic").is_some());
+        let old = Project::read(json.to_string().as_bytes()).unwrap();
+        assert_eq!((old.method, old.dynamic), (Method::Static, Dynamic::default()));
+    }
+
     #[test]
     fn bad_files_are_refused() {
         assert!(matches!(Project::read(b"ISO-10303-21;"), Err(Error::Content(_))));
-        assert!(matches!(Project::read(br#"{"format": 99, "new": true}"#), Err(Error::Newer)));
+        assert!(matches!(Project::read(br#"{"format": 999, "new": true}"#), Err(Error::Newer)));
     }
 
     #[test]

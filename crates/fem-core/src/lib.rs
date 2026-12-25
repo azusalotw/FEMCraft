@@ -1,8 +1,10 @@
 //! 有限元素核心。不碰幾何核心也不碰介面，可以單獨測試。
 //!
-//! 單位由使用者自行一致；本專案其他部分用 mm、N、MPa（與 Abaqus 常見用法相同）。
+//! 單位由使用者自行一致；本專案其他部分用 mm、N、MPa（與 Abaqus 常見用法相同），
+//! 動態分析的時間用秒時，密度必須是 公噸/mm³（鋼是 7.85e-9）。
 //! 應力與應變分量的順序和 Abaqus 相同：11、22、33、12、13、23，剪應變用工程剪應變。
 
+mod explicit;
 pub mod hex8;
 pub mod shell4;
 mod material;
@@ -11,6 +13,7 @@ mod shell;
 mod solve;
 mod system;
 
+pub use explicit::{Amplitude, Energy, Explicit, Frame, History, Progress};
 pub use hex8::ElementType;
 pub use material::Elastic;
 pub use mesh::{HEX_FACES, Mesh};
@@ -33,6 +36,14 @@ pub enum Error {
     NoNode(usize),
     #[error("方程式無法求解：模型的拘束可能不足，還能自由移動或轉動")]
     Singular,
+    #[error("動態分析的密度和分析時間都必須大於 0")]
+    Dynamic,
+    #[error("動態分析目前只支援固定，不支援指定不為 0 的位移")]
+    Prescribed,
+    #[error("計算發散：位移變成無限大")]
+    Diverged,
+    #[error("已停止計算")]
+    Stopped,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

@@ -172,3 +172,56 @@ fn analyse_a_plate_with_a_hole() {
     h.get_by_label_contains("計算完成");
     shot(&mut h, "plate-4-result");
 }
+
+/// 階梯軸：沿圓柱面切割、逐邊份數、存檔再開檔。
+#[test]
+fn analyse_a_stepped_shaft_and_save_it() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "階梯軸");
+    // 切割前先設條件：頂面加壓、底面固定。
+    select(&mut h, &[(740.0, 100.0)]);
+    click(&mut h, "加壓力");
+    let tilt = |h: &mut Window, dy: f32| drag(h, Pos2::new(330.0, 400.0), Pos2::new(330.0, 400.0 + dy));
+    tilt(&mut h, -234.0);
+    select(&mut h, &[(740.0, 633.0), (655.0, 633.0)]);
+    click(&mut h, "固定");
+    tilt(&mut h, 234.0);
+    // 沿階梯面、小圓柱面切，再切十字。
+    for (x, y, blocks) in [(665.0, 380.0, 2), (720.0, 250.0, 3)] {
+        select(&mut h, &[(x, y)]);
+        click(&mut h, "沿選取的面切割");
+        h.get_by_label(&format!("已切割，現在有 {blocks} 塊"));
+    }
+    click(&mut h, "在此切割");
+    click(&mut h, "Y");
+    click(&mut h, "在此切割");
+    h.get_by_label("已切割，現在有 12 塊");
+    h.get_by_label("壓力 10 MPa（4 個面）");
+    h.get_by_label("固定 XYZ（8 個面）");
+    // 大圓柱前方的直邊用預設的 4 份。
+    click(&mut h, "選邊指定份數");
+    click_at(&mut h, 678.0, 520.0);
+    h.get_by_label("已選 1 條邊");
+    click(&mut h, "設定");
+    h.get_by_label("1 條邊各切 4 份，請重新切網格");
+    shot(&mut h, "shaft-2-seeded");
+    click(&mut h, "切網格");
+    let meshed = h.get_by_label_contains("個元素").value().unwrap_or_default();
+    shot(&mut h, "shaft-3-mesh");
+
+    // 存檔後在新視窗開啟，要能得到同樣的網格並完成分析。
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("shaft.femcraft");
+    h.state_mut().save(&path);
+    h.run();
+    h.get_by_label_contains("已存到");
+    let mut h = window();
+    h.state_mut().open(&path);
+    h.run();
+    h.get_by_label("固定 XYZ（8 個面）");
+    click(&mut h, "切網格");
+    assert_eq!(h.get_by_label_contains("個元素").value().unwrap_or_default(), meshed);
+    solve(&mut h);
+    h.get_by_label_contains("計算完成");
+    shot(&mut h, "shaft-4-result");
+}

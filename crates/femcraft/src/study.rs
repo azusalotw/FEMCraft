@@ -3,12 +3,13 @@
 
 use fem_core::{Elastic, ElementType, Load, Model, P3, Result, Solution};
 use fem_mesh::HexMesh;
+use serde::{Deserialize, Serialize};
 use std::sync::mpsc::{Receiver, channel};
 
 /// (第幾塊, 第幾面)
 pub type FaceId = (usize, usize);
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Kind {
     /// 固定的方向。
     Fix([bool; 3]),
@@ -98,8 +99,8 @@ mod tests {
     #[test]
     fn total_force_is_spread_over_all_chosen_faces() {
         let plane = fem_geom::CutPlane::new([0.0, 6.0, 0.0], [0.0, 1.0, 0.0]).unwrap();
-        let parts = Solid::block([0.0; 3], [50.0, 20.0, 10.0]).unwrap().split(&plane).unwrap();
-        let mesh = fem_mesh::mesh(&parts.iter().collect::<Vec<_>>(), 5.0).unwrap();
+        let parts = Solid::block([0.0; 3], [50.0, 20.0, 10.0]).unwrap().split(&fem_geom::Cutter::Plane(plane)).unwrap();
+        let mesh = fem_mesh::mesh(&parts.iter().collect::<Vec<_>>(), &fem_mesh::Seeds::size(5.0)).unwrap();
         let ends = |x: f64| -> Vec<FaceId> {
             (0..2).flat_map(|p| (0..6).map(move |f| (p, f)))
                 .filter(|&(p, f)| mesh.face_nodes(p, f).iter().all(|&n| (mesh.mesh.nodes[n][0] - x).abs() < 1e-9)).collect()

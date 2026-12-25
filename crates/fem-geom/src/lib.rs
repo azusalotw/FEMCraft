@@ -73,6 +73,13 @@ impl CutPlane {
     }
 }
 
+/// 切割工具：無限平面，或某個實體的某個面（平面、圓柱面、圓錐面會自動延伸）。
+#[derive(Clone, Copy, Debug)]
+pub enum Cutter<'a> {
+    Plane(CutPlane),
+    Face(&'a Solid, usize),
+}
+
 /// 面的幾何種類，網格程式用它判斷能不能用規則網格。
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum FaceKind {
@@ -221,24 +228,48 @@ impl Solid {
         self.edge_samples(edge).windows(2).map(|w| distance(w[0], w[1])).sum()
     }
 
-    /// 把邊等弧長分成 `n` 段的 `n + 1` 個點。結果和曲線的參數化無關，
+    /// 邊上的點，`at` 是弧長比例（0 到 1，由小到大）。結果和曲線的參數化無關，
     /// 所以相鄰兩塊各自算同一條邊，也會得到同樣的點。
-    pub fn edge_points(&self, edge: usize, n: usize) -> Vec<P3> {
+    pub fn edge_points(&self, edge: usize, at: &[f64]) -> Vec<P3> {
         let samples = self.edge_samples(edge);
         let mut reached = vec![0.0];
         for w in samples.windows(2) {
             reached.push(reached[reached.len() - 1] + distance(w[0], w[1]));
         }
         let last = samples.len() - 1;
-        (0..=n).map(|i| {
-            if i == 0 || i == n {
-                return samples[if i == 0 { 0 } else { last }];
+        at.iter().map(|&t| {
+            if t <= 0.0 || t >= 1.0 {
+                return samples[if t <= 0.0 { 0 } else { last }];
             }
-            let want = reached[last] * i as f64 / n as f64;
+            let want = reached[last] * t;
             let k = reached.partition_point(|&r| r < want).clamp(1, last);
             let s = (k as f64 - (reached[k] - want) / (reached[k] - reached[k - 1])) / last as f64;
             self.edge_point(edge, s).unwrap_or(samples[k])
         }).collect()
+    }
+
+    /// 點是否在面上（含邊界），`tol` 是容許距離。
+    pub fn face_contains(&self, face: usize, point: P3, tol: f64) -> bool {
+        k::query::Query::of(&self.body).face_contains(face, v(point), tol)
+    }
+
+    /// 點到邊的距離。
+    pub fn edge_distance(&self, edge: usize, point: P3) -> Option<f64> {
+        k::query::Query::of(&self.body).edge_distance(edge, v(point), 1e-3)
+    }
+
+    /// 面內部的代表點，由大到小，最多 `most` 個；都在曲面上，而且不在邊界上。
+    pub fn face_samples(&self, mesh: &TriMesh, face: usize, most: usize) -> Vec<P3> {
+        let mut found: Vec<(f64, P3)> = mesh.triangles.iter().zip(&mesh.tri_face)
+            .filter(|&(_, &f)| f as usize == face)
+            .map(|(t, _)| {
+                let [p, q, r] = t.map(|i| mesh.positions[i as usize]);
+                let n = cross(sub(q, p), sub(r, p));
+                (dot(n, n), std::array::from_fn(|i| (p[i] + q[i] + r[i]) / 3.0))
+            }).collect();
+        found.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let points: Vec<P3> = found.into_iter().take(most).map(|f| f.1).collect();
+        if self.faces[face].kind == FaceKind::Plane { points } else { self.project(face, &points) }
     }
 
     /// 把點移到面所在的曲面上最近的位置；算不出來的點維持原位。
@@ -249,9 +280,13 @@ impl Solid {
         }
     }
 
-    /// 用平面切開。平面沒碰到實體時，回傳只有原實體的清單。
-    pub fn split(&self, plane: &CutPlane) -> Result<Vec<Solid>> {
-        let parts = k::split_body(&self.body, &k::SplitTool::Plane(plane.to_kernel())).map_err(kernel)?;
+    /// 切開。沒碰到實體時，回傳只有原實體的清單。
+    pub fn split(&self, cutter: &Cutter) -> Result<Vec<Solid>> {
+        let tool = match *cutter {
+            Cutter::Plane(plane) => k::SplitTool::Plane(plane.to_kernel()),
+            Cutter::Face(solid, face) => k::SplitTool::Face { body: &solid.body, face },
+        };
+        let parts = k::split_body(&self.body, &tool).map_err(kernel)?;
         if parts.len() == 1 {
             return Ok(vec![self.clone()]);
         }

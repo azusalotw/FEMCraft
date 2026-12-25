@@ -1,7 +1,8 @@
 //! 目前的模型：一組實體、各自的顯示網格、選取的面，以及切割的復原紀錄。
 
 use crate::{study::FaceId, viewport::{Drawing, Vertex}};
-use fem_geom::{CutPlane, FaceKind, P3, Ray, Result, Solid, TriMesh, distance};
+use fem_geom::{CutPlane, Cutter, Error, FaceKind, P3, Ray, Result, Solid, TriMesh, distance, read_step};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -21,10 +22,21 @@ pub struct Selection {
     pub normal: P3,
 }
 
+/// 一次切割。存檔時記錄步驟，開檔時重做一遍。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Cut {
+    Plane { origin: P3, normal: P3 },
+    /// 沿著這一點所在的面切割。記位置而不記編號，幾何核心改版後仍找得到。
+    Face { point: P3 },
+}
+
 #[derive(Default)]
 pub struct Scene {
     pub parts: Vec<Part>,
     pub selection: Vec<Selection>,
+    /// 原始 STEP 內容與切割步驟，合起來就是目前的模型。
+    pub step: String,
+    pub cuts: Vec<Cut>,
     undo: Vec<Vec<Part>>,
 }
 
@@ -34,20 +46,28 @@ const SELECTED: [u8; 3] = [255, 140, 40];
 const EDGE: [u8; 3] = [25, 28, 34];
 
 impl Scene {
-    pub fn load(&mut self, solids: Vec<Solid>) -> Result<()> {
-        let chord = 5e-4 * diagonal(&solids)?;
-        self.parts = solids.into_iter().map(|s| Part::new(s, chord)).collect::<Result<_>>()?;
-        self.undo.clear();
-        self.selection.clear();
-        Ok(())
+    /// 讀 STEP，回傳警告。失敗時模型維持原狀。
+    pub fn load(&mut self, step: &str) -> Result<Vec<String>> {
+        let read = read_step(step)?;
+        let chord = 5e-4 * diagonal(&read.solids)?;
+        let parts = read.solids.into_iter().map(|s| Part::new(s, chord)).collect::<Result<_>>()?;
+        *self = Self { parts, step: step.into(), ..Self::default() };
+        Ok(read.warnings)
     }
 
-    /// 用平面切開所有實體，回傳多出幾塊。失敗時模型維持原狀。
-    pub fn cut(&mut self, plane: &CutPlane) -> Result<usize> {
+    /// 切開所有實體，回傳多出幾塊。失敗時模型維持原狀。
+    pub fn cut(&mut self, cut: Cut) -> Result<usize> {
+        let cutter = match cut {
+            Cut::Plane { origin, normal } => Cutter::Plane(CutPlane::new(origin, normal)?),
+            Cut::Face { point } => {
+                let (part, face) = self.face_at(point).ok_or_else(|| Error::Kernel("找不到切割用的面".into()))?;
+                Cutter::Face(&self.parts[part].solid, face)
+            }
+        };
         let chord = 5e-4 * diagonal(self.parts.iter().map(|p| &p.solid))?;
         let mut parts = Vec::new();
         for p in &self.parts {
-            let pieces = p.solid.split(plane)?;
+            let pieces = p.solid.split(&cutter)?;
             if pieces.len() == 1 {
                 parts.push(p.clone());
             } else {
@@ -59,9 +79,50 @@ impl Scene {
         let added = parts.len() - self.parts.len();
         if added > 0 {
             self.undo.push(std::mem::replace(&mut self.parts, parts));
+            self.cuts.push(cut);
             self.selection.clear();
         }
         Ok(added)
+    }
+
+    fn tolerance(&self) -> f64 {
+        1e-6 * self.diagonal().max(1.0)
+    }
+
+    /// 這一點所在的面。
+    pub fn face_at(&self, point: P3) -> Option<FaceId> {
+        let tol = self.tolerance();
+        self.parts.iter().enumerate()
+            .find_map(|(i, p)| (0..p.solid.faces().len()).find(|&f| p.solid.face_contains(f, point, tol)).map(|f| (i, f)))
+    }
+
+    /// 這一點所在的邊。
+    pub fn edge_at(&self, point: P3) -> Option<(usize, usize)> {
+        let tol = 10.0 * self.tolerance();
+        self.parts.iter().enumerate().find_map(|(i, p)| {
+            (0..p.solid.edges().len()).find(|&e| p.solid.edge_distance(e, point).is_some_and(|d| d <= tol)).map(|e| (i, e))
+        })
+    }
+
+    /// 面內部的一點。
+    pub fn point_on(&self, (part, face): FaceId) -> Option<P3> {
+        let p = &self.parts[part];
+        p.solid.face_samples(&p.mesh, face, 1).first().copied()
+    }
+
+    /// 切割或復原之後，原本的面（以內部一點加上所屬的舊實體表示）現在是哪些面。
+    /// 一個面可能被切成幾塊，也可能由幾塊合回一塊。
+    pub fn successors(&self, old: &[Part], (part, face): FaceId) -> Vec<FaceId> {
+        let tol = self.tolerance();
+        let before = &old[part].solid;
+        let inside = before.face_samples(&old[part].mesh, face, 1);
+        self.parts.iter().enumerate().flat_map(|(i, p)| (0..p.solid.faces().len()).map(move |f| (i, f)))
+            .filter(|&(i, f)| {
+                let now = &self.parts[i];
+                now.solid.faces()[f].kind == before.faces()[face].kind
+                    && (inside.iter().any(|&q| now.solid.face_contains(f, q, tol))
+                        || now.solid.face_samples(&now.mesh, f, 1).iter().any(|&q| before.face_contains(face, q, tol)))
+            }).collect()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -71,6 +132,7 @@ impl Scene {
     pub fn undo(&mut self) {
         if let Some(parts) = self.undo.pop() {
             self.parts = parts;
+            self.cuts.pop();
             self.selection.clear();
         }
     }
@@ -104,10 +166,14 @@ impl Scene {
         }
     }
 
-    /// 只選了一個平面時，通過它的無限平面。
-    pub fn selected_plane(&self) -> Option<CutPlane> {
+    /// 只選了一個可以延伸的面（平面、圓柱面、圓錐面）時，沿它切割。
+    pub fn cut_along_selection(&self) -> Option<Cut> {
         let [s] = self.selection[..] else { return None };
-        (self.face_kind(s.id) == FaceKind::Plane).then(|| CutPlane::new(s.point, s.normal).ok()).flatten()
+        match self.face_kind(s.id) {
+            FaceKind::Plane => Some(Cut::Plane { origin: s.point, normal: s.normal }),
+            FaceKind::Cylinder | FaceKind::Cone => self.point_on(s.id).map(|point| Cut::Face { point }),
+            _ => None,
+        }
     }
 
     pub fn face_kind(&self, (part, face): FaceId) -> FaceKind {
@@ -136,7 +202,7 @@ impl Part {
         Ok(Self {
             mesh: Arc::new(solid.display_mesh(chord)?),
             volume: solid.volume()?,
-            meshable: fem_mesh::check(&solid).map(|_| ()),
+            meshable: fem_mesh::check(&solid),
             solid,
         })
     }

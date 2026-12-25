@@ -1,7 +1,7 @@
 //! 階段 0 驗收：SolidCraft 的核心讀 OpenCASCADE 寫出的 STEP，切開後和 OpenCASCADE 算的體積比較。
 //! tests/data/ 由 tools/occt-check 產生。
 
-use fem_geom::{CutPlane, Ray, Solid, read_step, shared_faces};
+use fem_geom::{CutPlane, Cutter, FaceKind, Ray, Solid, read_step, shared_faces};
 
 const DATA: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data");
 
@@ -28,7 +28,7 @@ fn volumes_match_opencascade_before_and_after_cutting() {
         let solid = load(name);
         close(solid.volume().unwrap(), n[0], name);
         let plane = CutPlane::new([n[1], n[2], n[3]], [n[4], n[5], n[6]]).unwrap();
-        let parts = solid.split(&plane).unwrap();
+        let parts = solid.split(&Cutter::Plane(plane)).unwrap();
         let (mut front, mut back) = (0.0, 0.0);
         for p in &parts {
             let [lo, hi] = p.bounds().unwrap();
@@ -55,7 +55,7 @@ fn neighbours_after_a_cut_share_exactly_one_matching_face() {
         ("plate_hole", [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], 2),
         ("h_beam", [100.0, 0.0, 0.0], [1.0, 0.0, 0.0], 1),
     ] {
-        let parts = load(name).split(&CutPlane::new(origin, normal).unwrap()).unwrap();
+        let parts = load(name).split(&Cutter::Plane(CutPlane::new(origin, normal).unwrap())).unwrap();
         assert_eq!(parts.len(), 2, "{name}");
         let shared = shared_faces(&parts[0], &parts[1], 1e-6);
         assert_eq!(shared.len(), faces, "{name}: {shared:?}");
@@ -66,7 +66,7 @@ fn neighbours_after_a_cut_share_exactly_one_matching_face() {
 fn cutting_a_plate_with_a_hole_into_quarters_keeps_every_interface() {
     let x = CutPlane::new([0.0; 3], [1.0, 0.0, 0.0]).unwrap();
     let y = CutPlane::new([0.0; 3], [0.0, 1.0, 0.0]).unwrap();
-    let quarters: Vec<Solid> = load("plate_hole").split(&x).unwrap().iter().flat_map(|p| p.split(&y).unwrap()).collect();
+    let quarters: Vec<Solid> = load("plate_hole").split(&Cutter::Plane(x)).unwrap().iter().flat_map(|p| p.split(&Cutter::Plane(y)).unwrap()).collect();
     assert_eq!(quarters.len(), 4);
     let mut interfaces = 0;
     for i in 0..4 {
@@ -81,7 +81,7 @@ fn cutting_a_plate_with_a_hole_into_quarters_keeps_every_interface() {
 #[test]
 fn a_plane_that_misses_leaves_the_solid_whole() {
     let beam = load("beam");
-    let parts = beam.split(&CutPlane::new([500.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap()).unwrap();
+    let parts = beam.split(&Cutter::Plane(CutPlane::new([500.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap())).unwrap();
     assert_eq!(parts.len(), 1);
     close(parts[0].volume().unwrap(), 20_000.0, "沒切到");
 }
@@ -107,4 +107,18 @@ fn a_ray_picks_the_nearest_face() {
 fn garbage_is_an_error_not_a_crash() {
     assert!(read_step("這不是 STEP").is_err());
     assert!(read_step("").is_err());
+}
+
+/// 階梯軸沿小直徑的圓柱面切開：得到貫穿的芯軸和外環。
+#[test]
+fn a_cylinder_face_cuts_beyond_its_own_extent() {
+    let shaft = load("shaft");
+    let small = (0..shaft.faces().len()).filter(|&f| shaft.faces()[f].kind == FaceKind::Cylinder)
+        .find(|&f| shaft.face_samples(&shaft.display_mesh(0.1).unwrap(), f, 1).iter().all(|p| p[0].hypot(p[1]) < 15.0)).unwrap();
+    let mut volumes: Vec<f64> = shaft.split(&Cutter::Face(&shaft, small)).unwrap().iter().map(|p| p.volume().unwrap()).collect();
+    volumes.sort_by(f64::total_cmp);
+    let pi = std::f64::consts::PI;
+    assert_eq!(volumes.len(), 2);
+    close(volumes[0], pi * (400.0 - 144.0) * 60.0, "外環");
+    close(volumes[1], pi * 144.0 * 120.0, "芯軸");
 }

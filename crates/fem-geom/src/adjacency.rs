@@ -41,23 +41,34 @@ fn match_edges(a: &Solid, ea: &[usize], b: &Solid, eb: &[usize], tol: f64) -> Op
     let mut free = eb.to_vec();
     let mut pairs = Vec::new();
     for &x in ea {
-        let at = free.iter().position(|&y| same_edge(a, x, b, y, tol))?;
+        let at = free.iter().position(|&y| same_edge(a, x, b, y, tol).is_some())?;
         pairs.push((x, free.swap_remove(at)));
     }
     Some(pairs)
 }
 
-/// 兩條邊是否重合，方向可以相反。
-pub fn same_edge(a: &Solid, x: usize, b: &Solid, y: usize, tol: f64) -> bool {
-    // 先比端點，絕大多數的邊在這裡就排除了。
+/// 兩條邊重合時，回傳方向是否相同。
+pub fn same_edge(a: &Solid, x: usize, b: &Solid, y: usize, tol: f64) -> Option<bool> {
     let ends = |s: &Solid, e: usize| s.edges()[e].vertices.map(|v| s.vertices()[v]);
     let ([p0, p1], [q0, q1]) = (ends(a, x), ends(b, y));
     let near = |p, q| distance(p, q) <= tol;
-    if !(near(p0, q0) && near(p1, q1) || near(p0, q1) && near(p1, q0)) {
-        return false;
+    // 先比端點，絕大多數的邊在這裡就排除了。
+    let (same, opposite) = (near(p0, q0) && near(p1, q1), near(p0, q1) && near(p1, q0));
+    if !same && !opposite {
+        return None;
     }
-    let sample = |s: &Solid, e: usize| -> Option<Vec<P3>> { (0..=4).map(|i| s.edge_point(e, f64::from(i) / 4.0)).collect() };
-    let (Some(p), Some(q)) = (sample(a, x), sample(b, y)) else { return false };
-    let near = |r: &mut dyn Iterator<Item = &P3>| p.iter().zip(r).all(|(m, n)| distance(*m, *n) <= tol);
-    near(&mut q.iter()) || near(&mut q.iter().rev())
+    if a.edges()[x].straight && b.edges()[y].straight {
+        return Some(same);
+    }
+    // 比弧長比例相同的點，因為兩邊的參數化可能不同。
+    let at = [0.25, 0.5, 0.75];
+    let (p, mut q) = (a.edge_points(x, &at), b.edge_points(y, &at));
+    // 弧長是用折線估計的，容許值要放寬到估計誤差以上。
+    let loose = tol.max(1e-5 * a.edge_length(x));
+    let matches = |q: &[P3]| p.iter().zip(q).all(|(m, n)| distance(*m, *n) <= loose);
+    if same && matches(&q) {
+        return Some(true);
+    }
+    q.reverse();
+    (opposite && matches(&q)).then_some(false)
 }

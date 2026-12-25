@@ -3,6 +3,7 @@
 mod app;
 mod camera;
 mod contour;
+mod file;
 mod fonts;
 mod scene;
 mod study;

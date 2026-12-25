@@ -1,0 +1,222 @@
+//! 專案檔（.femcraft）：JSON，內含原始 STEP、切割步驟與分析設定。
+//!
+//! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
+//! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
+
+use crate::{scene::{Cut, Scene}, study::{Condition, Kind, Study}};
+use fem_core::{ElementType, P3};
+use fem_mesh::Seeds;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// 格式改到舊版讀不懂時加一。
+const FORMAT: u32 = 1;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("{0}")]
+    Io(#[from] std::io::Error),
+    #[error("檔案內容不是 FEMCraft 專案，或已經損壞（{0}）")]
+    Content(#[from] serde_json::Error),
+    #[error("這個檔案由較新版的 FEMCraft 存出，請先更新程式")]
+    Newer,
+    #[error("無法重建模型：{0}")]
+    Geometry(#[from] fem_geom::Error),
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Project {
+    format: u32,
+    e: f64,
+    nu: f64,
+    element: Element,
+    conditions: Vec<SavedCondition>,
+    size: f64,
+    edges: Vec<SavedEdge>,
+    cuts: Vec<Cut>,
+    step: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum Element {
+    C3D8,
+    C3D8R,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedCondition {
+    kind: Kind,
+    /// 每個面內部的一點。
+    faces: Vec<P3>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedEdge {
+    middle: P3,
+    count: usize,
+}
+
+impl Project {
+    pub fn capture(scene: &Scene, study: &Study, seeds: &Seeds) -> Self {
+        Self {
+            format: FORMAT,
+            e: study.e,
+            nu: study.nu,
+            element: match study.element {
+                ElementType::C3D8 => Element::C3D8,
+                ElementType::C3D8R { .. } => Element::C3D8R,
+            },
+            conditions: study.conditions.iter().map(|c| SavedCondition {
+                kind: c.kind,
+                faces: c.faces.iter().filter_map(|&f| scene.point_on(f)).collect(),
+            }).collect(),
+            size: seeds.size,
+            edges: seeds.edges.iter().map(|(&(p, e), &count)| SavedEdge {
+                middle: scene.parts[p].solid.edge_points(e, &[0.5])[0],
+                count,
+            }).collect(),
+            cuts: scene.cuts.clone(),
+            step: scene.step.clone(),
+        }
+    }
+
+    pub fn read(bytes: &[u8]) -> Result<Self, Error> {
+        // 先只看版本，較新的格式才不會被說成損壞。
+        #[derive(Deserialize)]
+        struct Version {
+            format: u32,
+        }
+        if serde_json::from_slice::<Version>(bytes)?.format > FORMAT {
+            return Err(Error::Newer);
+        }
+        Ok(serde_json::from_slice(bytes)?)
+    }
+
+    /// 先寫到旁邊的暫存檔再換名，中途失敗也不會毀掉原本的檔案。
+    pub fn write(&self, path: &Path) -> Result<(), Error> {
+        let mut name = path.file_name().unwrap_or_default().to_owned();
+        name.push(".tmp");
+        let temporary = path.with_file_name(name);
+        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
+        Ok(std::fs::rename(&temporary, path)?)
+    }
+
+    /// 重建模型。最後一個值是找不到對應面或邊的設定數。
+    pub fn restore(&self) -> Result<(Scene, Study, Seeds, usize), Error> {
+        let mut scene = Scene::default();
+        scene.load(&self.step)?;
+        for &cut in &self.cuts {
+            scene.cut(cut)?;
+        }
+        let mut missing = 0;
+        let mut found = |id: Option<(usize, usize)>| {
+            missing += usize::from(id.is_none());
+            id
+        };
+        let conditions: Vec<Condition> = self.conditions.iter().map(|c| Condition {
+            kind: c.kind,
+            faces: c.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
+        }).filter(|c| !c.faces.is_empty()).collect();
+        let edges = self.edges.iter().filter_map(|e| found(scene.edge_at(e.middle)).map(|id| (id, e.count))).collect();
+        let element = match self.element {
+            Element::C3D8 => ElementType::C3D8,
+            Element::C3D8R => ElementType::C3D8R,
+        };
+        let study = Study { e: self.e, nu: self.nu, element, conditions };
+        Ok((scene, study, Seeds { size: self.size, edges }, missing))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shaft() -> (Scene, Study, Seeds) {
+        let mut scene = Scene::default();
+        scene.load(include_str!("../../fem-geom/tests/data/shaft.step")).unwrap();
+        // 小圓柱面上的一點，切出芯軸，再切階梯與十字。
+        scene.cut(Cut::Face { point: [12.0, 0.0, 90.0] }).unwrap();
+        for (origin, normal) in [([0.0, 0.0, 60.0], [0.0, 0.0, 1.0]), ([0.0; 3], [1.0, 0.0, 0.0]), ([0.0; 3], [0.0, 1.0, 0.0])] {
+            scene.cut(Cut::Plane { origin, normal }).unwrap();
+        }
+        assert_eq!(scene.parts.len(), 12);
+        let end = |z: f64| -> Vec<_> {
+            (0..12).flat_map(|p| (0..scene.parts[p].solid.faces().len()).map(move |f| (p, f)))
+                .filter(|&id| scene.point_on(id).is_some_and(|q| (q[2] - z).abs() < 1e-9)).collect()
+        };
+        let study = Study {
+            nu: 0.25,
+            element: ElementType::C3D8,
+            conditions: vec![
+                Condition { kind: Kind::Fix([true, true, false]), faces: end(0.0) },
+                Condition { kind: Kind::Pressure(3.5), faces: end(120.0) },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [8, 4]);
+        let seeds = Seeds { size: 4.0, edges: [((0, 0), 6), ((5, 2), 4)].into() };
+        (scene, study, seeds)
+    }
+
+    #[test]
+    fn a_saved_project_comes_back_the_same() {
+        let (scene, study, seeds) = shaft();
+        let path = std::env::temp_dir().join(format!("femcraft-{}.femcraft", std::process::id()));
+        Project::capture(&scene, &study, &seeds).write(&path).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let (scene2, study2, seeds2, missing) = Project::read(&bytes).unwrap().restore().unwrap();
+        assert_eq!(missing, 0);
+        assert_eq!(scene2.cuts, scene.cuts);
+        assert_eq!((study2.e, study2.nu, study2.element), (study.e, study.nu, study.element));
+        assert_eq!(study2.conditions, study.conditions);
+        // 共用的邊可能記到相鄰的另一塊，切出的網格必須相同。
+        let mesh = |s: &Scene, seeds: &Seeds| {
+            let m = fem_mesh::mesh(&s.parts.iter().map(|p| &p.solid).collect::<Vec<_>>(), seeds).unwrap();
+            (m.mesh.hexes, m.mesh.nodes)
+        };
+        assert!(mesh(&scene, &seeds) == mesh(&scene2, &seeds2));
+    }
+
+    #[test]
+    fn bad_files_are_refused() {
+        assert!(matches!(Project::read(b"ISO-10303-21;"), Err(Error::Content(_))));
+        assert!(matches!(Project::read(br#"{"format": 2, "new": true}"#), Err(Error::Newer)));
+    }
+
+    #[test]
+    fn conditions_follow_the_faces_through_cuts_and_undo() {
+        let mut scene = Scene::default();
+        scene.load(include_str!("../../fem-geom/tests/data/beam.step")).unwrap();
+        let top = scene.face_at([50.0, 10.0, 10.0]).unwrap();
+        let whole = scene.parts.clone();
+        scene.cut(Cut::Plane { origin: [30.0, 0.0, 0.0], normal: [1.0, 0.0, 0.0] }).unwrap();
+        let halves = scene.successors(&whole, top);
+        assert_eq!(halves.len(), 2);
+        assert!(halves.iter().all(|&f| (scene.point_on(f).unwrap()[2] - 10.0).abs() < 1e-9));
+        let cut = scene.parts.clone();
+        scene.undo();
+        assert_eq!(scene.successors(&cut, halves[1]), [top]);
+    }
+
+    /// 範例的底面本來就是圓盤和圓環兩個面，切割後都要保留條件。
+    #[test]
+    fn conditions_follow_a_disc_and_ring() {
+        let mut scene = Scene::default();
+        scene.load(include_str!("../../fem-geom/tests/data/shaft.step")).unwrap();
+        let mut faces = vec![scene.face_at([5.0, 3.0, 0.0]).unwrap(), scene.face_at([15.0, 3.0, 0.0]).unwrap()];
+        for (cut, count) in [
+            (Cut::Plane { origin: [0.0, 0.0, 60.0], normal: [0.0, 0.0, 1.0] }, 2),
+            (Cut::Face { point: [12.0, 0.0, 90.0] }, 2),
+            (Cut::Plane { origin: [0.0; 3], normal: [1.0, 0.0, 0.0] }, 4),
+            (Cut::Plane { origin: [0.0; 3], normal: [0.0, 1.0, 0.0] }, 8),
+        ] {
+            let old = scene.parts.clone();
+            scene.cut(cut).unwrap();
+            faces = faces.iter().flat_map(|&f| scene.successors(&old, f)).collect();
+            faces.sort_unstable();
+            faces.dedup();
+            assert_eq!(faces.len(), count, "{cut:?}");
+        }
+    }
+}

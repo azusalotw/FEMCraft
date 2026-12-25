@@ -3,16 +3,17 @@
 use crate::{
     camera::Camera,
     contour::{self, Field},
+    file::Project,
     fonts,
-    scene::{PALETTE, Scene},
+    scene::{Cut, PALETTE, Part, Scene},
     study::{self, Condition, Kind, Study},
     viewport::{self, Drawing},
 };
-use eframe::egui::{self, Align2, Button, Color32, CollapsingHeader, ComboBox, DragValue, FontId, Rect, RichText, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Button, Color32, CollapsingHeader, ComboBox, DragValue, FontId, Pos2, Rect, RichText, Sense, Ui, pos2, vec2};
 use fem_core::{ElementType, P3, Solution};
-use fem_geom::{CutPlane, FaceKind, read_step};
-use fem_mesh::HexMesh;
-use std::{path::Path, sync::{Arc, mpsc::{Receiver, TryRecvError}}};
+use fem_geom::{CutPlane, FaceKind};
+use fem_mesh::{HexMesh, Seeds};
+use std::{path::{Path, PathBuf}, sync::{Arc, mpsc::{Receiver, TryRecvError}}};
 
 const SAMPLES: &[(&str, &str)] = &[
     ("方樑", include_str!("../../fem-geom/tests/data/beam.step")),
@@ -27,6 +28,16 @@ enum View {
     Geometry,
     Mesh,
     Result,
+}
+
+/// 在畫面上點一下會選到什麼。
+#[derive(PartialEq)]
+enum Pick {
+    Face,
+    /// (塊, 邊)
+    Edge(Vec<(usize, usize)>),
+    /// 決定切割平面的頂點。
+    Vertex(Vec<P3>),
 }
 
 struct Results {
@@ -57,9 +68,13 @@ pub struct App {
     /// 切割平面垂直於哪個軸，以及位置（mm）。
     axis: usize,
     offset: f64,
-    /// 正在點頂點決定切割平面時，已經點的頂點。
-    points: Option<Vec<P3>>,
-    size: f64,
+    pick: Pick,
+    seeds: Seeds,
+    /// 要指定給選取邊的份數。
+    count: usize,
+    /// 專案檔的位置；還沒存過就沒有。
+    path: Option<PathBuf>,
+    name: String,
     fix: [bool; 3],
     pressure: f64,
     force: P3,
@@ -87,8 +102,11 @@ impl App {
             dirty: false,
             axis: 0,
             offset: 0.0,
-            points: None,
-            size: 5.0,
+            pick: Pick::Face,
+            seeds: Seeds::size(5.0),
+            count: 4,
+            path: None,
+            name: String::new(),
             fix: [true; 3],
             pressure: 10.0,
             force: [0.0, 0.0, -1000.0],
@@ -96,27 +114,46 @@ impl App {
         }
     }
 
+    /// 開 STEP 檔或專案檔。
     pub fn open(&mut self, path: &Path) {
-        // 舊的 STEP 檔可能含有非 UTF-8 的中文註解，不該因此整個讀不進來。
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-                self.load(&name, &String::from_utf8_lossy(&bytes));
+        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.message = format!("無法開啟 {}：{e}", path.display());
+                return;
             }
-            Err(e) => self.message = format!("無法開啟 {}：{e}", path.display()),
+        };
+        if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("femcraft")) {
+            match Project::read(&bytes).and_then(|p| p.restore()) {
+                Ok((scene, study, seeds, missing)) => {
+                    self.name = name;
+                    self.path = Some(path.into());
+                    self.scene = scene;
+                    self.study = study;
+                    self.model_replaced();
+                    self.seeds = seeds;
+                    self.message = format!("已開啟 {}", path.display());
+                    if missing > 0 {
+                        self.message += &format!("。注意：有 {missing} 項設定找不到對應的面或邊，請檢查");
+                    }
+                }
+                Err(e) => self.message = format!("無法開啟 {}：{e}", path.display()),
+            }
+        } else {
+            // 舊的 STEP 檔可能含有非 UTF-8 的中文註解，不該因此整個讀不進來。
+            self.import(&name, &String::from_utf8_lossy(&bytes));
         }
     }
 
-    fn load(&mut self, name: &str, step: &str) {
-        let loaded = read_step(step).and_then(|read| self.scene.load(read.solids).map(|()| read.warnings));
-        self.message = match loaded {
+    fn import(&mut self, name: &str, step: &str) {
+        self.message = match self.scene.load(step) {
             Ok(warnings) => {
-                self.geometry_changed();
-                if let Some(b) = self.scene.bounds() {
-                    self.camera.fit(b);
-                    self.offset = middle(b, self.axis);
-                    self.size = nice(self.scene.diagonal() / 40.0);
-                }
+                self.name = name.into();
+                self.path = None;
+                self.study.conditions.clear();
+                self.model_replaced();
+                self.seeds = Seeds::size(nice(self.scene.diagonal() / 40.0));
                 let mut text = format!("已讀入 {name}，共 {} 個實體", self.scene.parts.len());
                 if !warnings.is_empty() {
                     text += &format!("。注意：{}", warnings.join("；"));
@@ -127,15 +164,52 @@ impl App {
         };
     }
 
-    // 上游一改，下游就作廢：幾何 → 條件與網格 → 結果。
+    pub fn save(&mut self, path: &Path) {
+        self.message = match Project::capture(&self.scene, &self.study, &self.seeds).write(path) {
+            Ok(()) => {
+                self.path = Some(path.into());
+                format!("已存到 {}", path.display())
+            }
+            Err(e) => format!("存檔失敗：{e}"),
+        };
+    }
 
-    /// 切割後面的編號會變，設在面上的條件不再可靠，必須清掉。
+    fn save_as(&mut self) {
+        let chosen = rfd::FileDialog::new().add_filter("FEMCraft 專案", &["femcraft"])
+            .set_file_name(format!("{}.femcraft", self.name)).save_file();
+        if let Some(path) = chosen {
+            self.save(&path);
+        }
+    }
+
+    // 上游一改，下游就作廢：幾何 → 網格 → 結果。
+
+    fn model_replaced(&mut self) {
+        self.geometry_changed();
+        if let Some(b) = self.scene.bounds() {
+            self.camera.fit(b);
+            self.offset = middle(b, self.axis);
+        }
+    }
+
+    /// 邊的編號會變，指定的份數不再可靠，必須清掉。
     fn geometry_changed(&mut self) {
-        self.study.conditions.clear();
-        self.points = None;
+        self.seeds.edges.clear();
+        self.pick = Pick::Face;
         self.mesh = None;
         self.study_changed();
         self.show(View::Geometry);
+    }
+
+    /// 切割或復原後，把條件轉到新的面上。
+    fn carry_conditions(&mut self, old: &[Part]) {
+        for c in &mut self.study.conditions {
+            let mut faces: Vec<_> = c.faces.iter().flat_map(|&f| self.scene.successors(old, f)).collect();
+            faces.sort_unstable();
+            faces.dedup();
+            c.faces = faces;
+        }
+        self.study.conditions.retain(|c| !c.faces.is_empty());
     }
 
     fn study_changed(&mut self) {
@@ -151,13 +225,15 @@ impl App {
         self.dirty = true;
     }
 
-    fn cut(&mut self, plane: &CutPlane) {
-        let had = !self.study.conditions.is_empty();
-        self.message = match self.scene.cut(plane) {
-            Ok(0) => "這個平面沒有切到任何實體".into(),
+    fn cut(&mut self, cut: Cut) {
+        let old = self.scene.parts.clone();
+        let seeded = !self.seeds.edges.is_empty();
+        self.message = match self.scene.cut(cut) {
+            Ok(0) => "沒有切到任何實體".into(),
             Ok(_) => {
+                self.carry_conditions(&old);
                 self.geometry_changed();
-                let cleared = if had { "，拘束與載重已清除，請重新設定" } else { "" };
+                let cleared = if seeded { "，指定的邊份數已清除，請重新設定" } else { "" };
                 format!("已切割，現在有 {} 塊{cleared}", self.scene.parts.len())
             }
             Err(e) => format!("切割失敗，模型維持原狀：{e}"),
@@ -166,9 +242,9 @@ impl App {
 
     fn build_mesh(&mut self) {
         let solids: Vec<_> = self.scene.parts.iter().map(|p| &p.solid).collect();
-        self.message = match fem_mesh::mesh(&solids, self.size) {
+        self.message = match fem_mesh::mesh(&solids, &self.seeds) {
             Ok(m) => {
-                let text = format!("{} 個元素、{} 個節點，最差品質 {:.2}", m.mesh.hexes.len(), m.mesh.nodes.len(), m.worst_quality());
+                let text = format!("{} 個元素、{} 個節點，最差品質 {:.2}", m.mesh.hexes.len(), m.mesh.nodes.len(), m.worst().0);
                 self.boundary = m.mesh.boundary();
                 self.mesh = Some(m);
                 self.study_changed();
@@ -241,16 +317,28 @@ impl App {
 
     fn tools(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
+        let save_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         ui.horizontal(|ui| {
-            if ui.button("開啟 STEP…").clicked()
-                && let Some(path) = rfd::FileDialog::new().add_filter("STEP", &["step", "stp", "STEP", "STP"]).pick_file()
+            if ui.button("開啟…").on_hover_text("STEP 檔或 FEMCraft 專案").clicked()
+                && let Some(path) = rfd::FileDialog::new()
+                    .add_filter("STEP 或 FEMCraft 專案", &["step", "stp", "STEP", "STP", "femcraft"]).pick_file()
             {
                 self.open(&path);
+            }
+            let ready = !self.scene.parts.is_empty();
+            if ui.add_enabled(ready, Button::new("存檔")).clicked() || (ready && save_key) {
+                match self.path.clone() {
+                    Some(path) => self.save(&path),
+                    None => self.save_as(),
+                }
+            }
+            if ui.add_enabled(ready, Button::new("另存…")).clicked() {
+                self.save_as();
             }
             ui.menu_button("範例", |ui| {
                 for (name, step) in SAMPLES {
                     if ui.button(*name).clicked() {
-                        self.load(name, step);
+                        self.import(name, step);
                         ui.close();
                     }
                 }
@@ -284,26 +372,28 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if ui.button("在此切割").clicked() {
                 let unit: P3 = std::array::from_fn(|i| f64::from(i == self.axis));
-                if let Ok(plane) = CutPlane::new(unit.map(|u| u * self.offset), unit) {
-                    self.cut(&plane);
-                }
+                self.cut(Cut::Plane { origin: unit.map(|u| u * self.offset), normal: unit });
             }
-            if ui.selectable_label(self.points.is_some(), "點三個頂點切割").clicked() {
-                self.points = if self.points.is_some() { None } else { Some(Vec::new()) };
-                if self.points.is_some() {
+            let picking = matches!(self.pick, Pick::Vertex(_));
+            if ui.selectable_label(picking, "點三個頂點切割").clicked() {
+                self.pick = if picking { Pick::Face } else { Pick::Vertex(Vec::new()) };
+                if !picking {
                     self.show(View::Geometry);
                     self.message = "請在畫面上點三個頂點".into();
                 }
             }
-            let plane = self.scene.selected_plane();
-            if ui.add_enabled(plane.is_some(), Button::new("沿選取的平面切割"))
-                .on_disabled_hover_text("先在畫面上點一個平面").clicked()
-                && let Some(plane) = plane
+            let cut = self.scene.cut_along_selection();
+            if ui.add_enabled(cut.is_some(), Button::new("沿選取的面切割"))
+                .on_hover_text("把選取的平面、圓柱面或圓錐面延伸出去切割")
+                .on_disabled_hover_text("先在畫面上點一個平面、圓柱面或圓錐面").clicked()
+                && let Some(cut) = cut
             {
-                self.cut(&plane);
+                self.cut(cut);
             }
             if ui.add_enabled(self.scene.can_undo(), Button::new("復原切割")).clicked() {
+                let old = self.scene.parts.clone();
                 self.scene.undo();
+                self.carry_conditions(&old);
                 self.geometry_changed();
                 self.message = "已復原".into();
             }
@@ -323,7 +413,7 @@ impl App {
     fn mesh_tools(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             ui.label("元素大小");
-            ui.add(DragValue::new(&mut self.size).speed(0.1).range(1e-3..=1e6).suffix(" mm"));
+            ui.add(DragValue::new(&mut self.seeds.size).speed(0.1).range(1e-3..=1e6).suffix(" mm"));
         });
         ui.horizontal(|ui| {
             ui.label("元素");
@@ -334,6 +424,32 @@ impl App {
                 self.study_changed();
             }
         });
+        ui.horizontal(|ui| {
+            let picking = matches!(self.pick, Pick::Edge(_));
+            if ui.selectable_label(picking, "選邊指定份數").on_hover_text("對面平行的邊、相鄰塊共用的邊會跟著一樣").clicked() {
+                self.pick = if picking { Pick::Face } else { Pick::Edge(Vec::new()) };
+                if !picking {
+                    self.show(View::Geometry);
+                    self.message = "請在畫面上點一條邊（⌘ 或 Ctrl 可選多條）".into();
+                }
+            }
+            if let Pick::Edge(edges) = &mut self.pick {
+                let label = ui.label("份數").id;
+                ui.add(DragValue::new(&mut self.count).range(1..=1000)).labelled_by(label);
+                if ui.add_enabled(!edges.is_empty(), Button::new("設定")).clicked() {
+                    self.message = format!("{} 條邊各切 {} 份，請重新切網格", edges.len(), self.count);
+                    self.seeds.edges.extend(edges.drain(..).map(|e| (e, self.count)));
+                }
+            }
+        });
+        if !self.seeds.edges.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(format!("已指定 {} 條邊", self.seeds.edges.len()));
+                if ui.small_button("清除").clicked() {
+                    self.seeds.edges.clear();
+                }
+            });
+        }
         let ready = self.scene.parts.iter().all(|p| p.meshable.is_ok());
         if ui.add_enabled(ready, Button::new("切網格")).on_disabled_hover_text("上面標示的塊要先再切割").clicked() {
             self.build_mesh();
@@ -467,14 +583,16 @@ impl App {
         if response.clicked()
             && let Some(p) = response.interact_pointer_pos()
         {
-            if self.points.is_some() {
+            // 選的一律是幾何，所以在網格或結果畫面點選時先切回幾何。
+            self.show(View::Geometry);
+            let add = ui.input(|i| i.modifiers.command);
+            if matches!(self.pick, Pick::Vertex(_)) {
                 self.pick_vertex(p, &to_screen);
+            } else if matches!(self.pick, Pick::Edge(_)) {
+                self.pick_edge(p, &to_screen, add);
             } else {
-                // 選的一律是幾何面，所以在網格或結果畫面點選時先切回幾何。
-                self.show(View::Geometry);
                 let x = 2.0 * f64::from(p.x - rect.left()) / w - 1.0;
                 let y = 1.0 - 2.0 * f64::from(p.y - rect.top()) / h;
-                let add = ui.input(|i| i.modifiers.command);
                 self.scene.pick(&camera.ray(x, y, aspect), add);
                 self.message = self.describe_selection();
             }
@@ -483,12 +601,23 @@ impl App {
             self.redraw();
         }
         viewport::paint(ui.painter(), rect, self.drawing.clone(), camera.view_proj(aspect), camera.axes()[2]);
-        if let Some(points) = &self.points {
-            for v in self.scene.parts.iter().flat_map(|p| p.solid.vertices()) {
-                ui.painter().circle(to_screen(*v), 3.5, Color32::WHITE, (1.0, Color32::BLACK));
+        let accent = Color32::from_rgb(230, 80, 20);
+        match &self.pick {
+            Pick::Face => {}
+            Pick::Edge(edges) => {
+                let seeded = self.seeds.edges.keys().map(|e| (e, Color32::from_rgb(20, 130, 70)));
+                for (&(p, e), color) in seeded.chain(edges.iter().map(|e| (e, accent))) {
+                    let line = self.scene.parts[p].mesh.edges[e].iter().map(|&q| to_screen(q)).collect();
+                    ui.painter().line(line, (3.0, color));
+                }
             }
-            for v in points {
-                ui.painter().circle_filled(to_screen(*v), 6.0, Color32::from_rgb(230, 80, 20));
+            Pick::Vertex(points) => {
+                for v in self.scene.parts.iter().flat_map(|p| p.solid.vertices()) {
+                    ui.painter().circle(to_screen(*v), 3.5, Color32::WHITE, (1.0, Color32::BLACK));
+                }
+                for v in points {
+                    ui.painter().circle_filled(to_screen(*v), 6.0, accent);
+                }
             }
         }
         if self.view == View::Result
@@ -514,14 +643,14 @@ impl App {
         });
     }
 
-    fn pick_vertex(&mut self, at: egui::Pos2, to_screen: &impl Fn(P3) -> egui::Pos2) {
+    fn pick_vertex(&mut self, at: Pos2, to_screen: &impl Fn(P3) -> Pos2) {
         let camera = self.camera;
         // 重疊的頂點選靠近觀看者的。
         let depth = |p: P3| camera.project(p, 1.0)[2];
         let near = self.scene.parts.iter().flat_map(|p| p.solid.vertices()).copied()
             .map(|v| (to_screen(v).distance(at), v)).filter(|(d, _)| *d < 12.0)
             .min_by(|a, b| (a.0.round(), depth(a.1)).partial_cmp(&(b.0.round(), depth(b.1))).unwrap_or(std::cmp::Ordering::Equal));
-        let Some(points) = &mut self.points else { return };
+        let Pick::Vertex(points) = &mut self.pick else { return };
         let Some((_, v)) = near else {
             self.message = "這裡沒有頂點，請點白色圓點".into();
             return;
@@ -530,12 +659,42 @@ impl App {
         if let [a, b, c] = points[..] {
             points.clear();
             match CutPlane::through(a, b, c) {
-                Ok(plane) => self.cut(&plane),
+                Ok(CutPlane { origin, normal }) => self.cut(Cut::Plane { origin, normal }),
                 Err(_) => self.message = "這三點在同一條線上，請重新點三個頂點".into(),
             }
         } else {
             self.message = format!("已點 {} 個頂點，還要 {} 個", points.len(), 3 - points.len());
         }
+    }
+
+    fn pick_edge(&mut self, at: Pos2, to_screen: &impl Fn(P3) -> Pos2, add: bool) {
+        let camera = self.camera;
+        // 重疊的邊選靠近觀看者的。
+        let mut best: Option<(f32, f64, (usize, usize))> = None;
+        for (p, part) in self.scene.parts.iter().enumerate() {
+            for (e, line) in part.mesh.edges.iter().enumerate() {
+                for w in line.windows(2) {
+                    let (a, b) = (to_screen(w[0]), to_screen(w[1]));
+                    let t = ((at - a).dot(b - a) / (b - a).length_sq().max(1e-6)).clamp(0.0, 1.0);
+                    let d = (a + t * (b - a)).distance(at).round();
+                    let depth = camera.project(std::array::from_fn(|i| w[0][i] + f64::from(t) * (w[1][i] - w[0][i])), 1.0)[2];
+                    if d < 8.0 && best.is_none_or(|(d0, z0, _)| d < d0 || d == d0 && depth < z0) {
+                        best = Some((d, depth, (p, e)));
+                    }
+                }
+            }
+        }
+        let Pick::Edge(edges) = &mut self.pick else { return };
+        if !add {
+            edges.clear();
+        }
+        if let Some((.., id)) = best {
+            match edges.iter().position(|&e| e == id) {
+                Some(i) => { edges.remove(i); }
+                None => edges.push(id),
+            }
+        }
+        self.message = format!("已選 {} 條邊", edges.len());
     }
 
     fn describe_selection(&self) -> String {

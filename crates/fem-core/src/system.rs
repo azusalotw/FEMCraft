@@ -49,3 +49,57 @@ pub fn quad_weights(x: &[P3; 4]) -> [(P3, f64); 4] {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(v: &[f64]) -> Mat<f64> {
+        Mat::from_fn(v.len(), 1, |i, _| v[i])
+    }
+
+    /// 兩個串聯的彈簧，剛度 2 與 3，一端固定。
+    fn springs() -> Vec<Triplet<usize, usize, f64>> {
+        vec![Triplet::new(0, 0, 2.0), Triplet::new(0, 0, 3.0), Triplet::new(1, 0, -3.0), Triplet::new(1, 1, 3.0)]
+    }
+
+    #[test]
+    fn solve_uses_only_the_lower_triangle() {
+        let x = solve(2, springs(), &column(&[0.0, 6.0])).unwrap();
+        assert!((x[(0, 0)] - 3.0).abs() < 1e-12 && (x[(1, 0)] - 5.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn solve_refuses_a_structure_that_can_still_move() {
+        // 彈簧兩端都沒有固定。
+        let free = vec![Triplet::new(0, 0, 3.0), Triplet::new(1, 0, -3.0), Triplet::new(1, 1, 3.0)];
+        assert_eq!(solve(2, free, &column(&[1.0, 0.0])).unwrap_err(), Error::Singular);
+    }
+
+    #[test]
+    fn trustworthy_checks_the_residual_and_rigid_motion() {
+        let k = SparseColMat::try_new_from_triplets(2, 2, &springs()).unwrap();
+        let rhs = column(&[0.0, 6.0]);
+        assert!(trustworthy(&k, &column(&[3.0, 5.0]), &rhs));
+        assert!(trustworthy(&k, &column(&[0.0, 0.0]), &column(&[0.0, 0.0])));
+        assert!(!trustworthy(&k, &column(&[3.0, 5.1]), &rhs), "不滿足方程式");
+        assert!(!trustworthy(&k, &column(&[f64::NAN, 5.0]), &rhs));
+        // 滿足方程式，但位移幾乎全是剛體運動。
+        let free = SparseColMat::try_new_from_triplets(2, 2, &[Triplet::new(0, 0, 3.0), Triplet::new(1, 0, -3.0), Triplet::new(1, 1, 3.0)]).unwrap();
+        assert!(!trustworthy(&free, &column(&[1e9, 1e9]), &column(&[0.0, 0.0])));
+    }
+
+    #[test]
+    fn quad_weights_add_up_to_the_area() {
+        // 2×3 的長方形，法線朝 +z：每個節點分到四分之一。
+        let flat = quad_weights(&[[0.0, 0.0, 1.0], [2.0, 0.0, 1.0], [2.0, 3.0, 1.0], [0.0, 3.0, 1.0]]);
+        for (directed, area) in flat {
+            assert!((area - 1.5).abs() < 1e-12 && (directed[2] - 1.5).abs() < 1e-12);
+            assert!(directed[0].abs() < 1e-12 && directed[1].abs() < 1e-12);
+        }
+        // 梯形：總面積 3，靠長邊的節點分到比較多。
+        let tapered = quad_weights(&[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [2.0, 1.0, 0.0], [0.0, 1.0, 0.0]]);
+        assert!((tapered.iter().map(|w| w.1).sum::<f64>() - 3.0).abs() < 1e-12);
+        assert!(tapered[0].1 > tapered[3].1);
+    }
+}

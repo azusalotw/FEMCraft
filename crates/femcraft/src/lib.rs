@@ -10,6 +10,8 @@ mod nonlinear;
 mod scene;
 mod shell;
 mod study;
+#[cfg(test)]
+mod testing;
 mod viewport;
 
 pub use app::App;

@@ -93,3 +93,95 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{scene::Cut, testing::{BEAM, SHAFT, click, window}};
+    use eframe::egui::{ViewportEvent, ViewportId};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    const CUT: Cut = Cut::Plane { origin: [30.0, 0.0, 0.0], normal: [1.0, 0.0, 0.0] };
+
+    /// 載入方樑並切一刀，還沒存檔。
+    fn edited() -> Harness<'static, App> {
+        let mut h = window();
+        h.state_mut().import("方樑", BEAM);
+        h.state_mut().cut(CUT);
+        h.run();
+        h
+    }
+
+    fn unsaved(a: &App) -> bool {
+        a.content() != a.guard.saved
+    }
+
+    #[test]
+    fn content_is_empty_without_a_model() {
+        let mut h = window();
+        let a = h.state_mut();
+        a.study.e = 1.0;
+        assert!(a.content().is_empty());
+        a.import("方樑", BEAM);
+        assert!(Project::read(&a.content()).is_ok());
+    }
+
+    #[test]
+    fn mark_saved_forgets_changes() {
+        let mut h = edited();
+        assert!(unsaved(h.state()));
+        h.state_mut().mark_saved();
+        assert!(!unsaved(h.state()));
+        h.state_mut().study.nu = 0.1;
+        assert!(unsaved(h.state()), "設定改了也要存");
+    }
+
+    #[test]
+    fn replace_asks_only_with_changes() {
+        let mut h = edited();
+        let a = h.state_mut();
+        a.replace(Next::Sample("階梯軸", SHAFT));
+        assert!(a.guard.waiting.is_some() && a.name == "方樑");
+        a.guard.waiting = None;
+        a.mark_saved();
+        a.replace(Next::Sample("階梯軸", SHAFT));
+        assert!(a.guard.waiting.is_none() && a.name == "階梯軸");
+    }
+
+    #[test]
+    fn proceed_does_what_was_asked() {
+        let mut h = window();
+        let a = h.state_mut();
+        a.proceed(Next::Sample("方樑", BEAM), None);
+        assert_eq!(a.scene.parts.len(), 1);
+        a.proceed(Next::Open("沒有這個檔案.step".into()), None);
+        assert!(a.message.starts_with("無法開啟"));
+        a.proceed(Next::Close, None);
+        assert!(a.guard.closing);
+    }
+
+    #[test]
+    fn guard_window_offers_save_discard_and_cancel() {
+        let path = std::env::temp_dir().join(format!("femcraft-guard-{}.femcraft", std::process::id()));
+        for (button, name, saved) in [("取消", "方樑", false), ("不存檔", "階梯軸", false), ("先存檔", "階梯軸", true)] {
+            let mut h = edited();
+            h.state_mut().path = Some(path.clone());
+            h.state_mut().replace(Next::Sample("階梯軸", SHAFT));
+            h.run();
+            h.get_by_label("「方樑」有還沒存的修改");
+            click(&mut h, button);
+            assert_eq!((h.state().name.as_str(), path.exists()), (name, saved), "{button}");
+            assert!(h.state().guard.waiting.is_none());
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn guard_window_stops_closing_with_changes() {
+        let mut h = edited();
+        h.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.push(ViewportEvent::Close);
+        h.step();
+        assert!(h.output().viewport_output[&ViewportId::ROOT].commands.contains(&ViewportCommand::CancelClose));
+        assert!(matches!(h.state().guard.waiting, Some(Next::Close)));
+    }
+}

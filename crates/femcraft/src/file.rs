@@ -358,4 +358,56 @@ mod tests {
             assert_eq!(faces.len(), count, "{cut:?}");
         }
     }
+
+    fn beam() -> Project {
+        Project::capture(&crate::testing::scene(crate::testing::BEAM), &Study::default(), &Seeds::size(5.0))
+    }
+
+    #[test]
+    fn capture_picks_the_oldest_format_that_works() {
+        let mut scene = crate::testing::scene(crate::testing::BEAM);
+        let (mut study, seeds) = (Study::default(), Seeds::size(5.0));
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 2);
+        study.element = study::Element::S4R;
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 3);
+        scene.cut(Cut::EdgePoint { point: [50.0, 0.0, 0.0] }).unwrap();
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 4);
+        study.nonlinear.large = true;
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 5);
+    }
+
+    #[test]
+    fn read_tells_newer_files_from_damaged_ones() {
+        assert!(matches!(Project::read(br#"{"format": 999, "new": true}"#), Err(Error::Newer)));
+        for bad in ["", "不是 JSON", r#"{"format": 2}"#] {
+            assert!(matches!(Project::read(bad.as_bytes()), Err(Error::Content(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn write_leaves_no_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("femcraft-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("a.femcraft");
+        std::fs::write(&path, "舊內容").unwrap();
+        beam().write(&path).unwrap();
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert!(Project::read(&std::fs::read(&path).unwrap()).is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(beam().write(&path), Err(Error::Io(_))), "資料夾不存在");
+    }
+
+    #[test]
+    fn restore_counts_settings_that_no_longer_fit() {
+        let mut p = beam();
+        p.conditions = vec![
+            SavedCondition { kind: Kind::Pressure(1.0), faces: vec![[50.0, 10.0, 10.0], [0.0, 0.0, 999.0]] },
+            SavedCondition { kind: Kind::Pressure(2.0), faces: vec![[0.0, 0.0, 999.0]] },
+        ];
+        p.edges = vec![SavedEdge { middle: [50.0, 0.0, 0.0], count: 3 }, SavedEdge { middle: [50.0, 5.0, 5.0], count: 3 }];
+        let (_, study, seeds, missing) = p.restore().unwrap();
+        assert_eq!((study.conditions.len(), study.conditions[0].faces.len(), seeds.edges.len(), missing), (1, 1, 1, 3));
+        p.step = "壞掉".into();
+        assert!(matches!(p.restore(), Err(Error::Geometry(_))));
+    }
 }

@@ -459,3 +459,286 @@ fn add_pressure(x: &[P3; 8], face: usize, pressure: f64, force: &mut [P3; 8], ta
 fn sub(a: P3, b: P3) -> P3 {
     std::array::from_fn(|i| a[i] - b[i])
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Elastic, ElementType, Mesh};
+
+    const ELASTIC: Nonlinear = Nonlinear { hardening: None, large: false, increments: 1 };
+
+    /// 2×1×1 的桿，切成兩個元素，左端固定。E = 100，ν = 0。
+    fn bar() -> Model {
+        let mesh = Mesh::block([0.0; 3], [2.0, 1.0, 1.0], [2, 1, 1]);
+        let mut m = Model::new(mesh, Elastic::new(100.0, 0.0).unwrap(), ElementType::C3D8);
+        m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+        m
+    }
+
+    /// 右端受均勻拉力，總力 `force`（截面積是 1）。
+    fn pulled(force: f64) -> Model {
+        let mut m = bar();
+        m.loads.push(Load::Pressure { element: 1, face: 3, pressure: -force });
+        m
+    }
+
+    /// 均勻拉伸，應變 `e`。
+    fn stretched(m: &Model, e: f64) -> Vec<P3> {
+        m.mesh.nodes.iter().map(|p| [e * p[0], 0.0, 0.0]).collect()
+    }
+
+    fn rest(p: &Problem) -> State {
+        let n = p.model.mesh.nodes.len();
+        State {
+            load: 0.0,
+            displacement: vec![[0.0; 3]; n],
+            memory: p.hexes.iter().map(Hex8::fresh_memory).collect(),
+            internal: vec![[0.0; 3]; n],
+            external: vec![[0.0; 3]; n],
+            stress: vec![vec![[0.0; 6]; 8]; p.hexes.len()],
+            energy: Balance::default(),
+        }
+    }
+
+    fn sum_x(f: &[P3]) -> f64 {
+        f.iter().map(|v| v[0]).sum()
+    }
+
+    fn near(got: f64, want: f64) {
+        assert!((got - want).abs() < 1e-9, "得到 {got}，應為 {want}");
+    }
+
+    #[test]
+    fn solve_nonlinear_records_every_increment() {
+        let m = pulled(1.0);
+        let mut seen = Vec::new();
+        let path = m.solve_nonlinear(&Nonlinear { increments: 4, ..ELASTIC }, |t| {
+            seen.push(t);
+            true
+        }).unwrap();
+        assert_eq!(path.end, End::Complete);
+        assert_eq!(path.increments.iter().map(|i| i.load).collect::<Vec<_>>(), [0.0, 0.25, 0.5, 0.75, 1.0]);
+        for i in &path.increments {
+            near(i.displacement[2][0], 0.02 * i.load);
+            near(sum_x(&i.reaction), -i.load);
+        }
+        assert_eq!((seen[0].done, seen[0].target, seen[0].iteration), (0.0, 0.25, 1));
+        assert_eq!(seen.last().unwrap().target, 1.0);
+        assert_eq!(m.solve_nonlinear(&ELASTIC, |_| false).unwrap_err(), Error::Stopped);
+    }
+
+    #[test]
+    fn new_separates_pressure_that_follows_the_surface() {
+        let mut m = pulled(5.0);
+        m.loads.push(Load::Force { node: 2, force: [0.0, 3.0, 0.0] });
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        assert_eq!((p.count, p.hexes.len(), p.pattern.nrows()), (8 * 3, 2, 24));
+        near(sum_x(&p.dead), 5.0);
+        assert!(p.follower.iter().all(Vec::is_empty));
+
+        let large = Nonlinear { large: true, ..ELASTIC };
+        let p = Problem::new(&m, &large).unwrap();
+        near(sum_x(&p.dead), 0.0);
+        near(p.dead[2][1], 3.0);
+        assert_eq!(p.follower, [vec![], vec![(3, -5.0)]]);
+
+        // 全部固定時也要能建立。
+        m.fix(0..12, &[0, 1, 2]);
+        assert_eq!(Problem::new(&m, &ELASTIC).unwrap().pattern.nrows(), 1);
+    }
+
+    #[test]
+    fn attempt_balances_an_elastic_bar() {
+        let m = pulled(1.0);
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let from = rest(&p);
+        let mut total = 0;
+        let Attempt::Balanced(next, iterations) = p.attempt(&from, 0.5, None, &mut total, &mut |_| true).unwrap() else { panic!("應該平衡") };
+        near(next.displacement[2][0], 0.01);
+        assert_eq!((next.load, iterations), (0.5, 2));
+        // 上一段的位移拿來預測：線性問題一次就猜中。
+        let moved = next.displacement.clone();
+        let again = p.attempt(&next, 1.0, Some((&moved, 1.0)), &mut total, &mut |_| true).unwrap();
+        assert!(matches!(again, Attempt::Balanced(s, 1) if (s.displacement[2][0] - 0.02).abs() < 1e-9));
+        assert!(matches!(p.attempt(&from, 0.5, None, &mut total, &mut |_| false), Err(Error::Stopped)));
+    }
+
+    #[test]
+    fn attempt_notices_missing_supports_and_collapse() {
+        let mut m = pulled(1.0);
+        m.fixed.clear();
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        assert!(matches!(p.attempt(&rest(&p), 1.0, None, &mut 0, &mut |_| true), Err(Error::Singular)));
+        // 降伏應力 1、不硬化，拉力 2 不可能平衡。
+        let m = pulled(2.0);
+        let soft = Nonlinear { hardening: Some(Hardening::new(vec![[1.0, 0.0]]).unwrap()), ..ELASTIC };
+        let p = Problem::new(&m, &soft).unwrap();
+        assert!(matches!(p.attempt(&rest(&p), 1.0, None, &mut 0, &mut |_| true), Ok(Attempt::Failed)));
+    }
+
+    #[test]
+    fn assemble_gives_internal_and_external_forces() {
+        let m = pulled(4.0);
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let from = rest(&p);
+        let none = vec![[0.0; 3]; 12];
+        let all = p.assemble(&stretched(&m, 0.01), &none, 0.5, &from.memory).unwrap();
+        // 應力 1：左端的內力是 -1，右端是 +1，中間抵消。
+        let at = |x: f64, f: &[P3]| -> f64 { m.mesh.nodes_where(|p| p[0] == x).iter().map(|&n| f[n][0]).sum() };
+        near(at(0.0, &all.internal), -1.0);
+        near(at(1.0, &all.internal), 0.0);
+        near(at(2.0, &all.internal), 1.0);
+        near(at(2.0, &all.external), 2.0);
+        assert!(all.pull.iter().flatten().all(|&v| v == 0.0));
+        assert_eq!((all.elements.len(), all.values.len()), (2, 2 * LOWER));
+
+        // 還差的指定位移要換成力：整端再拉 0.01，和拉伸時的內力相同。
+        let gap: Vec<P3> = m.mesh.nodes.iter().map(|p| [0.01 * p[0], 0.0, 0.0]).collect();
+        let all = p.assemble(&none, &gap, 0.0, &from.memory).unwrap();
+        near(at(2.0, &all.pull), 1.0);
+    }
+
+    #[test]
+    fn assemble_follows_the_deformed_surface() {
+        let m = pulled(4.0);
+        let large = Nonlinear { large: true, ..ELASTIC };
+        let p = Problem::new(&m, &large).unwrap();
+        let from = rest(&p);
+        let none = vec![[0.0; 3]; 12];
+        // 截面變成 2 倍寬，合力也是 2 倍。
+        let wide: Vec<P3> = m.mesh.nodes.iter().map(|p| [0.0, p[1], 0.0]).collect();
+        near(sum_x(&p.assemble(&wide, &none, 1.0, &from.memory).unwrap().external), 8.0);
+        let inverted: Vec<P3> = m.mesh.nodes.iter().map(|p| [-2.0 * p[0], 0.0, 0.0]).collect();
+        assert!(p.assemble(&inverted, &none, 1.0, &from.memory).is_none());
+    }
+
+    #[test]
+    fn flow_is_measured_in_yield_strains() {
+        let m = pulled(1.0);
+        let settings = Nonlinear { hardening: Some(Hardening::new(vec![[1.0, 0.0]]).unwrap()), ..ELASTIC };
+        let p = Problem::new(&m, &settings).unwrap();
+        let from = rest(&p);
+        let none = vec![[0.0; 3]; 12];
+        let run = |e: f64| p.assemble(&stretched(&m, e), &none, 0.0, &from.memory).unwrap();
+        assert_eq!(p.flow(&from, &run(0.005)), 0.0, "還沒降伏");
+        let all = run(0.05);
+        let most = all.elements.iter().flat_map(|e| &e.memory).map(|m| m.equivalent).fold(0.0, f64::max);
+        assert!(most > 0.01);
+        near(p.flow(&from, &all), most * 3.0 * 50.0);
+
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        assert_eq!(p.flow(&from, &all), 0.0, "沒有塑性");
+    }
+
+    /// 組好的矩陣乘上位移，要等於內力。
+    #[test]
+    fn matrix_adds_up_the_elements() {
+        let m = pulled(1.0);
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let u: Vec<P3> = m.mesh.nodes.iter().map(|p| if p[0] == 0.0 { [0.0; 3] } else { [0.01 * p[0] * p[1], -0.02 * p[2], 0.01 * p[0]] }).collect();
+        let all = p.assemble(&u, &vec![[0.0; 3]; 12], 0.0, &rest(&p).memory).unwrap();
+        let k = p.matrix(&all.values).unwrap();
+        let mut ku = vec![0.0; p.count];
+        let mut x = vec![0.0; p.count];
+        for (id, u) in p.unknown.iter().zip(&u) {
+            (0..3).filter(|&a| id[a] != usize::MAX).for_each(|a| x[id[a]] = u[a]);
+        }
+        for t in k.triplet_iter() {
+            assert!(t.row >= t.col, "只存下三角");
+            ku[t.row] += t.val * x[t.col];
+            if t.row != t.col {
+                ku[t.col] += t.val * x[t.row];
+            }
+        }
+        for (id, f) in p.unknown.iter().zip(&all.internal) {
+            (0..3).filter(|&a| id[a] != usize::MAX).for_each(|a| near(ku[id[a]], f[a]));
+        }
+    }
+
+    #[test]
+    fn accept_accumulates_work_and_energy() {
+        let m = pulled(1.0);
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let from = rest(&p);
+        let none = vec![[0.0; 3]; 12];
+        let step = |from: &State, e: f64, load: f64| {
+            let u = stretched(&m, e);
+            let all = p.assemble(&u, &none, load, &from.memory).unwrap();
+            p.accept(from, load, u, all)
+        };
+        // 應力 1、應變 0.01、體積 2：能量 0.01；再拉一倍變成四倍。
+        let half = step(&from, 0.01, 0.5);
+        near(half.energy.work, 0.01);
+        near(half.energy.elastic, 0.01);
+        let full = step(&half, 0.02, 1.0);
+        near(full.energy.work, 0.04);
+        near(full.energy.elastic, 0.04);
+        assert_eq!((full.load, full.energy.plastic, full.memory.len(), full.stress.len()), (1.0, 0.0, 2, 2));
+    }
+
+    #[test]
+    fn record_averages_shared_nodes() {
+        let m = pulled(1.0);
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let mut s = rest(&p);
+        s.load = 0.7;
+        s.stress = vec![vec![[2.0; 6]; 8], vec![[4.0; 6]; 8]];
+        s.internal[0] = [-3.0, 1.0, 0.0];
+        s.external[0] = [1.0, 0.0, 0.0];
+        s.internal[2] = [9.0; 3];
+        let i = p.record(&s);
+        assert_eq!(i.load, 0.7);
+        for (node, want) in [(0, 2.0), (1, 3.0), (2, 4.0)] {
+            i.nodal_stress[node].iter().for_each(|&v| near(v, want));
+        }
+        assert_eq!(i.reaction[0], [-4.0, 1.0, 0.0]);
+        assert_eq!(i.reaction[2], [0.0; 3], "沒有拘束就沒有反力");
+        assert!(i.nodal_plastic.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn lower_covers_the_triangle_once() {
+        let all: Vec<_> = lower().collect();
+        assert_eq!(all.len(), LOWER);
+        assert_eq!((all[0], all[1], all[2], all[LOWER - 1]), ((0, 0), (1, 0), (1, 1), (23, 23)));
+        assert!(all.iter().all(|(r, c)| c <= r) && all.is_sorted());
+    }
+
+    #[test]
+    fn add_pressure_pushes_inwards_and_its_stiffness_is_the_derivative() {
+        let x: [P3; 8] = [[0.0, 0.0, 0.0], [1.1, 0.1, 0.0], [1.0, 1.2, 0.1], [-0.1, 0.9, 0.0], [0.0, 0.1, 1.0], [1.0, 0.0, 1.1], [1.2, 1.0, 0.9], [0.0, 1.0, 1.0]];
+        let run = |x: &[P3; 8], face: usize| {
+            let (mut f, mut k) = ([[0.0; 3]; 8], [[0.0; 24]; 24]);
+            add_pressure(x, face, 2.0, &mut f, &mut k);
+            (f, k)
+        };
+        // 正方體頂面：總力是壓力乘面積，往下。
+        let cube: [P3; 8] = crate::hex8::CORNERS.map(|c| c.map(|v| 0.5 * v));
+        let (f, _) = run(&cube, 1);
+        near(f.iter().map(|v| v[2]).sum(), -2.0);
+        assert!(f[..4].iter().flatten().all(|&v| v == 0.0), "底面不受力");
+        for face in 0..6 {
+            let (_, k) = run(&x, face);
+            let moved = |c: usize, d: f64| {
+                let mut x = x;
+                x[c / 3][c % 3] += d;
+                run(&x, face).0
+            };
+            let slope: Vec<[P3; 8]> = (0..24).map(|c| {
+                let (a, b) = (moved(c, 1e-5), moved(c, -1e-5));
+                std::array::from_fn(|i| std::array::from_fn(|d| (a[i][d] - b[i][d]) / 2e-5))
+            }).collect();
+            for r in 0..24 {
+                for c in 0..24 {
+                    let want = -0.5 * (slope[c][r / 3][r % 3] + slope[r][c / 3][c % 3]);
+                    assert!((k[r][c] - want).abs() < 1e-8, "{face} {r} {c}: {} {want}", k[r][c]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sub_subtracts_each_component() {
+        assert_eq!(sub([5.0, 7.0, 9.0], [1.0, 2.0, 3.0]), [4.0, 5.0, 6.0]);
+    }
+}

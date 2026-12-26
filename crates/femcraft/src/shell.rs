@@ -283,7 +283,8 @@ impl Work {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::study::Condition;
+    use crate::{study::Condition, testing::{click, panel}};
+    use egui_kittest::kittest::Queryable;
 
     /// 100×20×10 的樑，上表面當殼。
     fn beam() -> (Scene, ShellMesh, [FaceId; 3], Study) {
@@ -342,5 +343,157 @@ mod tests {
         assert_eq!(e, Error::EdgePressure(d));
         let (e, d) = fails(Kind::Force([1.0; 3]), &[top, right]);
         assert_eq!(e, Error::Mixed(d));
+    }
+
+    /// 上表面受力、左端固定的樑，已經算完。
+    fn solved() -> (Work, Study) {
+        let (scene, _, [top, left, _], mut study) = beam();
+        study.conditions = vec![
+            Condition { kind: Kind::Clamp([true; 3]), faces: vec![left] },
+            Condition { kind: Kind::Pressure(1.0), faces: vec![top] },
+        ];
+        let mut w = Work::default();
+        w.build(&[&scene.parts[0].solid], &study.shell, &Seeds::size(5.0)).unwrap();
+        w.solve(&study, &egui::Context::default()).unwrap();
+        while w.results.is_none() {
+            if let Some(text) = w.receive(scene.diagonal()) {
+                assert!(text.starts_with("計算完成，最大位移 "), "{text}");
+            }
+            std::thread::yield_now();
+        }
+        (w, study)
+    }
+
+    #[test]
+    fn default_is_an_outer_surface() {
+        assert_eq!(Shell::default(), Shell { thickness: 1.0, outer: true, faces: Vec::new() });
+    }
+
+    #[test]
+    fn ready_needs_faces_without_problems() {
+        let (scene, _, _, study) = beam();
+        assert!(!Shell::default().ready(&scene));
+        assert!(study.shell.ready(&scene) && study.shell.problems(&scene).next().is_none());
+        let shaft = crate::testing::scene(crate::testing::SHAFT);
+        // 階梯面是有孔的圓環。
+        let ring = shaft.face_at([15.0, 3.0, 60.0]).unwrap();
+        let shell = Shell { faces: vec![ring], ..Shell::default() };
+        assert!(!shell.ready(&shaft));
+        assert_eq!(shell.problems(&shaft).collect::<Vec<_>>(), [(ring, fem_mesh::FaceProblem::Hole)]);
+    }
+
+    #[test]
+    fn tools_assign_faces_and_measure_thickness() {
+        let (mut scene, _, [top, ..], _) = beam();
+        scene.pick(&fem_geom::Ray { origin: [50.0, 10.0, 99.0], direction: [0.0, 0.0, -1.0] }, false);
+        let mut h = panel([800.0, 600.0], |ui, (shell, scene, faces, section): &mut (Shell, Scene, bool, bool)| {
+            match shell.tools(ui, scene) {
+                Some(Changed::Faces) => *faces = true,
+                Some(Changed::Section) => *section = true,
+                None => {}
+            }
+        }, (Shell::default(), scene, false, false));
+        h.run();
+        click(&mut h, "設為殼面");
+        let (shell, scene, faces, section) = h.state();
+        assert!((shell.thickness - 10.0).abs() < 1e-4 && shell.faces == [top] && scene.selection.is_empty());
+        assert!(*faces && !section);
+        h.get_by_label("已指定 1 個殼面");
+        click(&mut h, "中面");
+        assert!(!h.state().0.outer && h.state().3);
+        click(&mut h, "清除殼面");
+        assert!(h.state().0.faces.is_empty());
+    }
+
+    #[test]
+    fn length_of_a_vector() {
+        assert_eq!(length(&[2.0, 3.0, 6.0]), 7.0);
+    }
+
+    #[test]
+    fn build_reports_the_mesh_and_errors() {
+        let (scene, _, _, study) = beam();
+        let mut w = Work::default();
+        let text = w.build(&[&scene.parts[0].solid], &study.shell, &Seeds::size(5.0)).unwrap();
+        assert_eq!(text, "80 個元素、105 個節點，最差品質 1.00");
+        assert!(w.build(&[&scene.parts[0].solid], &Shell::default(), &Seeds::size(5.0)).is_err());
+        assert!(w.mesh.is_some(), "失敗時留著原本的網格");
+    }
+
+    #[test]
+    fn solve_and_receive_in_the_background() {
+        let (w, mut study) = solved();
+        assert!(w.solving.is_none());
+        let mut fresh = Work { mesh: w.mesh, ..Work::default() };
+        assert_eq!(fresh.receive(1.0), None, "沒有在算");
+        study.conditions[0].kind = Kind::Pressure(1.0);
+        assert!(matches!(fresh.solve(&study, &egui::Context::default()), Err(Error::EdgePressure(_))));
+        // 背景計算意外結束，以及算不出來。
+        let (send, receive) = channel();
+        fresh.solving = Some(receive);
+        assert_eq!(fresh.receive(1.0), None, "還沒算完");
+        drop(send);
+        assert_eq!(fresh.receive(1.0).as_deref(), Some(study::STOPPED));
+        let (send, receive) = channel();
+        fresh.solving = Some(receive);
+        send.send(Err(fem_core::Error::Singular)).unwrap();
+        assert_eq!(fresh.receive(1.0), Some(fem_core::Error::Singular.to_string()));
+        assert!(fresh.solving.is_none() && fresh.results.is_none());
+    }
+
+    #[test]
+    fn forget_results_keeps_the_mesh() {
+        let (mut w, _) = solved();
+        w.solving = Some(channel().1);
+        w.forget_results();
+        assert!(w.results.is_none() && w.solving.is_none() && w.mesh.is_some());
+    }
+
+    #[test]
+    fn update_recomputes_values_and_range() {
+        let (mut w, _) = solved();
+        let (r, mesh) = (w.results.as_mut().unwrap(), w.mesh.as_ref().unwrap());
+        // 往下壓時，上表面受拉、下表面受壓。
+        r.field = Field::Stress(0);
+        for (side, sign) in [(1, 1.0), (0, -1.0)] {
+            r.side = side;
+            r.update(mesh);
+            let e = (0..r.values.len()).max_by(|&a, &b| r.values[a][0].abs().total_cmp(&r.values[b][0].abs())).unwrap();
+            assert!(sign * r.values[e][0] > 0.0);
+        }
+        r.field = Field::Displacement;
+        r.update(mesh);
+        assert!(r.range[0] == 0.0 && r.range[1] > 0.0);
+        r.field = Field::Mises;
+        r.update(mesh);
+        assert!(r.values.as_flattened().iter().all(|v| (r.range[0]..=r.range[1]).contains(v)));
+        r.field = Field::Plastic;
+        r.update(mesh);
+        assert_eq!(r.range, [0.0; 2]);
+    }
+
+    #[test]
+    fn result_tools_switch_sides() {
+        let (w, _) = solved();
+        let mut h = panel([800.0, 600.0], |ui, (w, redraw): &mut (Work, bool)| *redraw |= w.result_tools(ui), (w, false));
+        h.run();
+        assert!(!h.state().1);
+        click(&mut h, "內側 SNEG");
+        assert_eq!((h.state().0.results.as_ref().unwrap().side, h.state().1), (0, true));
+        let empty = &mut h.state_mut().0;
+        empty.forget_results();
+        h.run();
+        assert!(h.query_by_label("應力位置").is_none());
+    }
+
+    #[test]
+    fn draw_shows_the_mesh_or_the_deformed_result() {
+        assert!(Work::default().draw(true).surface.is_empty());
+        let (w, _) = solved();
+        let (mesh, result) = (w.draw(false), w.draw(true));
+        assert_eq!((mesh.surface.len(), result.surface.len()), (80 * 6, 80 * 6));
+        assert!(mesh.surface.iter().all(|v| v.value < 0.0 && v.position[2] == 10.0));
+        assert!(result.surface.iter().all(|v| (0.0..=1.0).contains(&v.value)));
+        assert!(result.surface.iter().any(|v| v.position[2] < 9.0), "往下彎，而且有放大");
     }
 }

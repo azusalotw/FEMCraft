@@ -125,3 +125,142 @@ impl App {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{BEAM, click, panel, window};
+    use eframe::egui::{Shape, pos2};
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    const FROM: P3 = [30.0, 0.0, 10.0];
+    const TO: P3 = [60.0, 20.0, 10.0];
+
+    fn beam() -> App {
+        let mut app = window().into_state();
+        app.import("方樑", BEAM);
+        app
+    }
+
+    /// 上表面已經畫了一條線。
+    fn marked() -> App {
+        let mut app = beam();
+        app.cut(Cut::FaceLine { from: FROM, to: TO });
+        app
+    }
+
+    /// 由上往下看，1 mm 是 5 點。
+    fn above(p: P3) -> Pos2 {
+        pos2(5.0 * p[0] as f32, 5.0 * p[1] as f32)
+    }
+
+    fn tools(app: App) -> Harness<'static, App> {
+        let mut h = panel([400.0, 300.0], |ui, a: &mut App| a.partition_tools(ui), app);
+        h.run();
+        h
+    }
+
+    #[test]
+    fn partition_tools_add_a_point_at_the_middle() {
+        let mut app = beam();
+        let edge = app.scene.edge_at([50.0, 0.0, 10.0]).unwrap();
+        app.pick = Pick::Split(Some(edge), 0.2);
+        let mut h = tools(app);
+        h.get_by_label("全長 100");
+        click(&mut h, "中點");
+        assert!(h.state().pick == Pick::Split(Some(edge), 0.5));
+        click(&mut h, "加點");
+        assert_eq!(h.state().scene.points().collect::<Vec<_>>(), [[50.0, 0.0, 10.0]]);
+        assert!(h.query_by_label("加點").is_none());
+    }
+
+    #[test]
+    fn mode_buttons_switch_on_and_off() {
+        let mut h = tools(beam());
+        click(&mut h, "點切線");
+        assert!(h.state().pick == Pick::Split(None, 0.5) && h.state().message == "請在畫面上點一條邊");
+        click(&mut h, "線切面");
+        assert!(h.state().pick == Pick::Line(Vec::new()));
+        click(&mut h, "線切面");
+        assert!(h.state().pick == Pick::Face);
+        click(&mut h, "沿線切體");
+        assert!(h.state().pick == Pick::Face, "還沒有線");
+        let mut h = tools(marked());
+        click(&mut h, "沿線切體");
+        assert!(h.state().pick == Pick::Along);
+    }
+
+    #[test]
+    fn points_changed_drops_the_mesh_but_keeps_seeds() {
+        let mut a = beam();
+        a.seeds.size = 5.0;
+        a.build_mesh();
+        a.seeds.edges.insert((0, 0), 3);
+        a.pick = Pick::Split(Some((0, 0)), 0.2);
+        a.points_changed();
+        assert!(a.mesh.is_none() && a.view == View::Geometry);
+        assert!(a.seeds.edges.len() == 1 && a.pick == Pick::Split(None, 0.5));
+    }
+
+    #[test]
+    fn lines_are_the_drawn_ones() {
+        assert_eq!(beam().lines().count(), 0);
+        let a = marked();
+        let found: Vec<_> = a.lines().collect();
+        assert_eq!(found.len(), 1);
+        let ((p, e), plane) = found[0];
+        assert!(a.scene.parts[p].solid.edge_distance(e, [45.0, 10.0, 10.0]).unwrap() < 1e-6);
+        assert!(plane.normal[2].abs() < 1e-9, "垂直於上表面");
+    }
+
+    #[test]
+    fn pick_for_partition_finds_edges_and_lines() {
+        let mut a = beam();
+        a.pick = Pick::Split(None, 0.5);
+        a.pick_for_partition(pos2(250.0, 50.0), &above);
+        assert_eq!(a.message, "這裡沒有邊");
+        a.pick_for_partition(pos2(202.0, 0.0), &above);
+        let Pick::Split(Some((p, e)), at) = a.pick else { panic!("應該選到邊") };
+        // 取到全長的 5%。
+        assert!((a.scene.parts[p].solid.edge_points(e, &[at])[0][0] - 40.0).abs() < 1e-9);
+
+        let mut a = marked();
+        a.pick = Pick::Along;
+        a.pick_for_partition(pos2(250.0, 0.0), &above);
+        assert_eq!(a.message, "請點藍色的線");
+        a.pick_for_partition(pos2(225.0, 50.0), &above);
+        assert_eq!(a.scene.parts.len(), 2);
+    }
+
+    #[test]
+    fn draw_line_waits_for_the_second_point() {
+        let mut a = beam();
+        a.pick = Pick::Line(vec![FROM]);
+        a.draw_line();
+        assert_eq!((a.message.as_str(), a.scene.cuts.len()), ("請點線的終點", 0));
+        a.pick = Pick::Line(vec![FROM, TO]);
+        a.draw_line();
+        assert_eq!(a.scene.cuts, [Cut::FaceLine { from: FROM, to: TO }]);
+    }
+
+    #[test]
+    fn paint_partition_marks_lines_and_points() {
+        let count = |a: &App| {
+            let mut output = eframe::egui::Context::default().run_ui(Default::default(), |ui| a.paint_partition(ui.painter(), &above, Color32::RED));
+            output.textures_delta.clear();
+            let shapes: Vec<_> = output.shapes.into_iter().map(|s| s.shape).collect();
+            let circles = shapes.iter().filter(|s| matches!(s, Shape::Circle(_))).count();
+            (shapes.len() - circles, circles)
+        };
+        let mut a = marked();
+        assert_eq!(count(&a), (0, 0));
+        a.pick = Pick::Along;
+        assert_eq!(count(&a).1, 0);
+        assert!(count(&a).0 > 0);
+        a.cut(Cut::EdgePoint { point: [80.0, 0.0, 10.0] });
+        a.pick = Pick::Split(None, 0.5);
+        assert_eq!(count(&a), (0, 1), "已經加的點");
+        a.pick = Pick::Split(Some((0, 0)), 0.5);
+        assert!(count(&a).0 > 0 && count(&a).1 == 2);
+    }
+}

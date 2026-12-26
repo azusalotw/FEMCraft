@@ -282,3 +282,252 @@ impl Shell4 {
 fn apply(b: &Strain, u: &[f64; 24]) -> [f64; 8] {
     b.map(|row| row.iter().zip(u).map(|(b, u)| b * u).sum())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 不是長方形、但共面的四邊形，法線朝 +z。
+    const FLAT: [P3; 4] = [[0.0, 0.0, 0.0], [2.0, 0.1, 0.0], [2.2, 1.5, 0.0], [-0.1, 1.2, 0.0]];
+    /// 四個節點不共面。
+    const WARPED: [P3; 4] = [[0.0, 0.0, 0.1], [2.0, 0.1, -0.1], [2.2, 1.5, 0.1], [-0.1, 1.2, -0.1]];
+    const SECTION: Section = Section { thickness: 0.5, middle: 0.0 };
+
+    fn material() -> Elastic {
+        Elastic::new(200.0, 0.25).unwrap()
+    }
+
+    fn element(x: &[P3; 4]) -> Shell4 {
+        Shell4::new(x, SECTION, HOURGLASS).unwrap()
+    }
+
+    /// 由節點位置決定位移與轉角。
+    fn field(x: &[P3; 4], at: impl Fn(P3) -> [f64; 6]) -> [f64; 24] {
+        let u = x.map(at);
+        std::array::from_fn(|r| u[r / 6][r % 6])
+    }
+
+    fn wiggle() -> [f64; 24] {
+        std::array::from_fn(|i| (i as f64 * 1.7 + 0.4).sin())
+    }
+
+    fn close(got: &[f64], want: &[f64], tol: f64) {
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() <= tol), "得到 {got:?}，應為 {want:?}");
+    }
+
+    #[test]
+    fn vector_helpers() {
+        let (a, b) = ([1.0, 2.0, 3.0], [4.0, -5.0, 6.0]);
+        assert_eq!(dot(a, b), 12.0);
+        assert_eq!(cross(a, b), [27.0, 6.0, -13.0]);
+        assert_eq!(sub(a, b), [-3.0, 7.0, -3.0]);
+        assert_eq!(unit([0.0, 3.0, 4.0]), Some([0.0, 0.6, 0.8]));
+        assert_eq!((unit([0.0; 3]), unit([f64::NAN; 3])), (None, None));
+    }
+
+    #[test]
+    fn frame_new_follows_the_abaqus_convention() {
+        let f = Frame::new(&FLAT).unwrap();
+        for (axis, want) in f.axes.iter().zip([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]) {
+            close(axis, &want, 1e-15);
+        }
+        close(&f.height, &[0.0; 4], 1e-15);
+        // 面垂直於 X 時，1 方向改用 Z。
+        let upright = Frame::new(&FLAT.map(|[a, b, _]| [0.0, a, b])).unwrap();
+        close(&upright.axes[0], &[0.0, 0.0, 1.0], 1e-15);
+        close(&upright.axes[2], &[1.0, 0.0, 0.0], 1e-15);
+        assert!(Frame::new(&[[1.0; 3]; 4]).is_none(), "四點重合");
+    }
+
+    /// 剛體運動換到局部座標後，投影點的位移要符合剛性連接。
+    #[test]
+    fn frame_global_links_nodes_to_the_mean_plane() {
+        let f = Frame::new(&WARPED).unwrap();
+        let u = wiggle();
+        for i in 0..4 {
+            let local = |axis: usize, start: usize| (0..3).map(|a| f.axes[axis][a] * u[6 * i + start + a]).sum::<f64>();
+            for d in 0..6 {
+                let mut c = [[0.0; 6]; 4];
+                c[i][d] = 1.0;
+                let got: f64 = f.global(&c).iter().zip(&u).map(|(c, u)| c * u).sum();
+                let h = f.height[i];
+                assert!(h.abs() > 0.05);
+                let want = match d {
+                    0 => local(0, 0) - h * local(1, 3),
+                    1 => local(1, 0) + h * local(0, 3),
+                    2 => local(2, 0),
+                    _ => local(d - 3, 3),
+                };
+                assert!((got - want).abs() < 1e-14, "{i} {d}: {got} {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn frame_jacobian_of_a_rectangle() {
+        let f = Frame::new(&[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 3.0, 0.0], [0.0, 3.0, 0.0]]).unwrap();
+        for p in [[0.0, 0.0], [0.7, -0.3]] {
+            close(f.jacobian(p).as_flattened(), &[2.0, 0.0, 0.0, 1.5], 1e-15);
+        }
+    }
+
+    /// 常應變、常曲率與常剪應變都要精確。
+    #[test]
+    fn frame_strain_is_exact_for_constant_states() {
+        let f = Frame::new(&FLAT).unwrap();
+        let cases: [(fn(P3) -> [f64; 6], [f64; 8]); 4] = [
+            (|[x, y, _]| [0.1 * x + 0.2 * y, 0.3 * x - 0.4 * y, 0.0, 0.0, 0.0, 0.0], [0.1, -0.4, 0.5, 0.0, 0.0, 0.0, 0.0, 0.0]),
+            (|_| [0.0, 0.0, 0.0, 0.0, 0.3, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.3, 0.0]),
+            (|[x, y, _]| [0.0, 0.0, 0.2 * x + 0.1 * y, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.2, 0.1]),
+            // 剛體轉動：撓度的斜率和轉角抵消。
+            (|[x, y, _]| [0.0, 0.0, 0.2 * x + 0.1 * y, 0.1, -0.2, 0.0], [0.0; 8]),
+        ];
+        for (u, want) in cases {
+            for p in [[0.0, 0.0], [0.5, -0.6]] {
+                let (b, det) = f.strain(p).unwrap();
+                assert!(det > 0.0);
+                close(&apply(&b, &field(&FLAT, u)), &want, 1e-14);
+            }
+        }
+        // 曲率：θy = 0.3 x、θx = -0.2 y。
+        let (b, _) = f.strain([0.5, -0.6]).unwrap();
+        let bent = apply(&b, &field(&FLAT, |[x, y, _]| [0.0, 0.0, 0.0, -0.2 * y, 0.3 * x, 0.0]));
+        close(&bent[3..6], &[0.3, 0.2, 0.0], 1e-14);
+    }
+
+    /// 面內剛體轉動時，節點轉角等於實際轉動，所以沒有差值。
+    #[test]
+    fn frame_drilling_measures_the_extra_rotation() {
+        let f = Frame::new(&FLAT).unwrap();
+        let times = |u: [f64; 24]| f.drilling().map(|row| row.iter().zip(&u).map(|(c, u)| c * u).sum::<f64>());
+        close(&times(field(&FLAT, |[x, y, _]| [-0.1 * y, 0.1 * x, 0.0, 0.0, 0.0, 0.1])), &[0.0; 5], 1e-15);
+        close(&times(field(&FLAT, |_| [0.0, 0.0, 0.0, 0.0, 0.0, 0.1])), &[0.1, 0.0, 0.0, 0.0, 0.0], 1e-15);
+        let mut one = [0.0; 24];
+        one[5] = 1.0;
+        close(&times(one), &[0.25, 0.75, -0.25, -0.25, -0.25], 1e-15);
+    }
+
+    #[test]
+    fn shape_is_one_at_its_own_node_and_sums_to_one() {
+        for (i, c) in CORNERS.into_iter().enumerate() {
+            close(&shape(c), &std::array::from_fn::<_, 4, _>(|j| f64::from(i == j)), 1e-15);
+        }
+        assert!((shape([0.3, -0.7]).iter().sum::<f64>() - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn shape_derivative_matches_finite_differences() {
+        for (a, [dx, dy]) in [[1e-5, 0.0], [0.0, 1e-5]].into_iter().enumerate() {
+            let (plus, minus) = (shape([0.3 + dx, -0.7 + dy]), shape([0.3 - dx, -0.7 - dy]));
+            for (i, d) in shape_derivative([0.3, -0.7]).iter().enumerate() {
+                assert!((d[a] - (plus[i] - minus[i]) / 2e-5).abs() < 1e-9);
+            }
+        }
+    }
+
+    #[test]
+    fn quality_drops_with_distortion() {
+        assert_eq!(quality(&[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 3.0, 0.0], [0.0, 3.0, 0.0]]), 1.0);
+        let q = quality(&FLAT);
+        assert!(q > 0.5 && q < 1.0);
+        // 凹進去的角。
+        assert!(quality(&[[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 4.0, 0.0]]) < 0.0);
+        assert_eq!(quality(&[[0.0; 3]; 4]), 0.0);
+    }
+
+    #[test]
+    fn new_measures_area_and_refuses_bad_shapes() {
+        let want = crate::system::quad_weights(&FLAT).iter().map(|w| w.1).sum::<f64>();
+        let el = element(&FLAT);
+        assert!((el.area - want).abs() < 1e-12);
+        assert!((el.varying.iter().map(|v| v.1).sum::<f64>() - want).abs() < 1e-12);
+        let concave = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 4.0, 0.0]];
+        assert!(Shell4::new(&concave, SECTION, HOURGLASS).is_none());
+    }
+
+    /// 網格面離中面 e 時，中面應變 = 網格面應變 + e × 曲率。
+    #[test]
+    fn new_moves_strain_to_the_middle_surface() {
+        let u = field(&FLAT, |[x, _, _]| [0.0, 0.0, 0.0, 0.0, 0.3 * x, 0.0]);
+        let offset = Shell4::new(&FLAT, Section { thickness: 0.5, middle: -0.5 }, HOURGLASS).unwrap();
+        close(&apply(&element(&FLAT).centre, &u)[..3], &[0.0; 3], 1e-14);
+        close(&apply(&offset.centre, &u)[..3], &[-0.25 * 0.3, 0.0, 0.0], 1e-14);
+    }
+
+    /// E = 200、ν = 0.25、厚度 0.5：E' = 213.33、G = 80。
+    #[test]
+    fn resultant_matches_hand_calculation() {
+        let el = element(&FLAT);
+        let c = 200.0 / 0.9375;
+        let one = |i: usize| el.resultant(&material(), std::array::from_fn(|j| f64::from(i == j)));
+        close(&one(0), &[0.5 * c, 0.125 * c, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-12);
+        close(&one(2), &[0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-12);
+        let inertia = 0.125 / 12.0;
+        close(&one(4), &[0.0, 0.0, 0.0, 0.25 * c * inertia, c * inertia, 0.0, 0.0, 0.0], 1e-12);
+        close(&one(6), &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 5.0 / 6.0 * 40.0, 0.0], 1e-12);
+    }
+
+    #[test]
+    fn terms_weigh_the_centre_and_the_hourglass_points() {
+        let el = element(&FLAT);
+        let w: Vec<f64> = el.terms().map(|t| t.1).collect();
+        assert_eq!((w.len(), w[0]), (5, el.area));
+        assert!((w[1..].iter().sum::<f64>() - HOURGLASS * el.area).abs() < 1e-12);
+    }
+
+    #[test]
+    fn drilling_stiffness_scales_with_the_membrane() {
+        let el = element(&FLAT);
+        let c = 80.0 * 0.5 * el.area;
+        close(&el.drilling_stiffness(&material()), &[c, 2.5e-4 * c, 2.5e-4 * c, 2.5e-4 * c, 2.5e-4 * c], 1e-12);
+    }
+
+    #[test]
+    fn stiffness_is_symmetric_and_ignores_rigid_motion() {
+        for x in [FLAT, WARPED] {
+            let k = element(&x).stiffness(&material());
+            assert!((0..24).all(|r| (0..24).all(|c| (k[r][c] - k[c][r]).abs() < 1e-10)));
+            let (t, w) = ([0.1, 0.2, 0.3], [0.03, -0.02, 0.05]);
+            let rigid = field(&x, |p| {
+                let turned = cross(w, p);
+                [t[0] + turned[0], t[1] + turned[1], t[2] + turned[2], w[0], w[1], w[2]]
+            });
+            for row in &k {
+                assert!(row.iter().zip(&rigid).map(|(k, u)| k * u).sum::<f64>().abs() < 1e-11);
+            }
+        }
+    }
+
+    #[test]
+    fn stresses_on_both_sides_of_a_bent_plate() {
+        let el = element(&FLAT);
+        // 拉伸 0.01，加上曲率 0.02：正面應變 0.015，背面 0.005。
+        let u = field(&FLAT, |[x, _, _]| [0.01 * x, 0.0, 0.0, 0.0, 0.02 * x, 0.0]);
+        let [back, front] = el.stresses(&material(), &u);
+        close(&back, &material().plane_stress([0.005, 0.0, 0.0]), 1e-12);
+        close(&front, &material().plane_stress([0.015, 0.0, 0.0]), 1e-12);
+    }
+
+    /// 人工能量加上中心點的真實能量，等於用剛度算的總能量。
+    #[test]
+    fn artificial_energy_is_the_rest_of_the_total() {
+        let el = element(&WARPED);
+        let u = wiggle();
+        let k = el.stiffness(&material());
+        let total: f64 = 0.5 * (0..24).map(|r| u[r] * (0..24).map(|c| k[r][c] * u[c]).sum::<f64>()).sum::<f64>();
+        let e = apply(&el.centre, &u);
+        let real: f64 = 0.5 * el.area * e.iter().zip(el.resultant(&material(), e)).map(|(e, s)| e * s).sum::<f64>();
+        let artificial = el.artificial_energy(&material(), &u);
+        assert!(artificial > 0.0 && (artificial + real - total).abs() < 1e-10 * total);
+        let uniform = field(&FLAT, |[x, _, _]| [0.01 * x, 0.0, 0.0, 0.0, 0.0, 0.0]);
+        assert!(element(&FLAT).artificial_energy(&material(), &uniform) < 1e-25);
+    }
+
+    #[test]
+    fn apply_multiplies_the_rows() {
+        let mut b: Strain = [[0.0; 24]; 8];
+        (b[0][0], b[0][23], b[7][1]) = (2.0, 1.0, -1.0);
+        let u = std::array::from_fn(|i| i as f64);
+        assert_eq!(apply(&b, &u), [23.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0]);
+    }
+}

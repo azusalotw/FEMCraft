@@ -210,3 +210,149 @@ impl Model {
         Solution { displacement, reaction, stress, nodal_stress, strain_energy, hourglass_energy }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 4×1×1 的桿，切成兩個元素。ν = 0，E = 100。
+    fn bar() -> Model {
+        let mesh = Mesh::block([0.0; 3], [4.0, 1.0, 1.0], [2, 1, 1]);
+        Model::new(mesh, Elastic::new(100.0, 0.0).unwrap(), ElementType::C3D8)
+    }
+
+    fn total(f: &[P3]) -> P3 {
+        std::array::from_fn(|a| f.iter().map(|v| v[a]).sum())
+    }
+
+    fn close(got: P3, want: P3) {
+        assert!((0..3).all(|a| (got[a] - want[a]).abs() < 1e-9), "得到 {got:?}，應為 {want:?}");
+    }
+
+    #[test]
+    fn mises_of_simple_states() {
+        assert_eq!(mises(&[-7.0, 0.0, 0.0, 0.0, 0.0, 0.0]), 7.0);
+        assert_eq!(mises(&[5.0, 5.0, 5.0, 0.0, 0.0, 0.0]), 0.0);
+        for i in 3..6 {
+            let mut s = [0.0; 6];
+            s[i] = 2.0;
+            assert!((mises(&s) - 2.0 * 3f64.sqrt()).abs() < 1e-12, "純剪");
+        }
+    }
+
+    #[test]
+    fn new_starts_without_loads_or_supports() {
+        let m = bar();
+        assert!(m.loads.is_empty() && m.fixed.is_empty());
+        assert_eq!((m.element, m.mesh.hexes.len()), (ElementType::C3D8, 2));
+    }
+
+    #[test]
+    fn face_area_of_side_and_end() {
+        assert!((bar().face_area((0, 5)) - 1.0).abs() < 1e-12);
+        assert!((bar().face_area((0, 1)) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn fix_adds_only_the_given_directions() {
+        let mut m = bar();
+        m.fix([3, 5], &[0, 2]);
+        assert_eq!(m.fixed.keys().copied().collect::<Vec<_>>(), [(3, 0), (3, 2), (5, 0), (5, 2)]);
+        assert!(m.fixed.values().all(|&v| v == 0.0));
+    }
+
+    /// 右端拉開 0.04：應變 0.01，應力 1，每單位截面的反力也是 1。
+    #[test]
+    fn solve_with_a_prescribed_displacement() {
+        let mut m = bar();
+        m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+        let right = m.mesh.nodes_where(|p| p[0] == 4.0);
+        m.fixed.extend(right.iter().map(|&n| ((n, 0), 0.04)));
+        let s = m.solve().unwrap();
+        for (x, u) in m.mesh.nodes.iter().zip(&s.displacement) {
+            close(*u, [0.01 * x[0], 0.0, 0.0]);
+        }
+        assert!((right.iter().map(|&n| s.reaction[n][0]).sum::<f64>() - 1.0).abs() < 1e-9);
+        assert!((s.strain_energy - 0.5 * 0.04).abs() < 1e-9);
+    }
+
+    #[test]
+    fn solve_reports_missing_supports() {
+        let mut m = bar();
+        m.loads.push(Load::Force { node: 0, force: [1.0, 0.0, 0.0] });
+        assert_eq!(m.solve().unwrap_err(), Error::Singular);
+    }
+
+    #[test]
+    fn unknowns_skip_supports_and_unused_nodes() {
+        let mut m = bar();
+        m.mesh.nodes.push([9.0; 3]);
+        m.fix([0], &[1]);
+        let (id, count) = m.unknowns();
+        assert_eq!(count, 12 * 3 - 1);
+        assert_eq!(id[0], [0, usize::MAX, 1]);
+        assert_eq!(id[1], [2, 3, 4]);
+        assert_eq!(id[12], [usize::MAX; 3]);
+    }
+
+    #[test]
+    fn check_nodes_finds_the_missing_one() {
+        assert_eq!(bar().check_nodes(12), Ok(()));
+        let mut m = bar();
+        m.fix([40], &[0]);
+        assert_eq!(m.check_nodes(12), Err(Error::NoNode(40)));
+        let mut m = bar();
+        m.loads.push(Load::Force { node: 50, force: [0.0; 3] });
+        assert_eq!(m.check_nodes(12), Err(Error::NoNode(50)));
+        assert!(matches!(bar().check_nodes(3), Err(Error::NoNode(_))), "元素用到的節點");
+    }
+
+    #[test]
+    fn elements_names_the_distorted_one() {
+        assert_eq!(bar().elements().unwrap().len(), 2);
+        let mut m = bar();
+        m.mesh.hexes[1].rotate_left(4);
+        assert_eq!(m.elements().err(), Some(Error::Distorted(1)));
+    }
+
+    #[test]
+    fn load_vector_keeps_the_total_force() {
+        let sum = |load: Load| {
+            let mut m = bar();
+            m.loads.push(load);
+            total(&m.load_vector(&m.elements().unwrap()))
+        };
+        close(sum(Load::Force { node: 4, force: [1.0, 2.0, 3.0] }), [1.0, 2.0, 3.0]);
+        // 頂面面積 2，壓力往下推。
+        close(sum(Load::Pressure { element: 0, face: 1, pressure: 5.0 }), [0.0, 0.0, -10.0]);
+        close(sum(Load::Traction { element: 0, face: 1, traction: [1.0, 2.0, 3.0] }), [2.0, 4.0, 6.0]);
+        close(sum(Load::Body { force: [0.0, 0.0, -3.0] }), [0.0, 0.0, -12.0]);
+    }
+
+    #[test]
+    fn face_weights_name_the_nodes_of_the_face() {
+        let m = bar();
+        let w = m.face_weights(1, 3);
+        assert_eq!(w.map(|w| w.0), m.mesh.face_nodes((1, 3)));
+        for (node, directed, area) in w {
+            assert_eq!(m.mesh.nodes[node][0], 4.0);
+            close(directed, [0.25, 0.0, 0.0]);
+            assert!((area - 0.25).abs() < 1e-12);
+        }
+    }
+
+    /// 給定均勻拉伸的位移，不經過求解，直接檢查整理出來的結果。
+    #[test]
+    fn recover_turns_displacement_into_results() {
+        let mut m = bar();
+        m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0]);
+        let u: Vec<P3> = m.mesh.nodes.iter().map(|p| [0.01 * p[0], 0.0, 0.0]).collect();
+        let s = m.recover(&m.elements().unwrap(), u.clone(), &vec![[0.0; 3]; u.len()]);
+        assert_eq!(s.displacement, u);
+        close(total(&s.reaction), [-1.0, 0.0, 0.0]);
+        assert_eq!(s.stress.iter().map(Vec::len).collect::<Vec<_>>(), [8, 8]);
+        assert!(s.nodal_stress.iter().all(|v| (v[0] - 1.0).abs() < 1e-12), "共用的節點要取平均，不是相加");
+        assert!((s.strain_energy - 0.02).abs() < 1e-12);
+        assert_eq!(s.hourglass_energy, 0.0);
+    }
+}

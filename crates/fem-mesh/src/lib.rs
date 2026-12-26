@@ -13,6 +13,8 @@ mod grid;
 mod seeds;
 mod shape;
 mod surface;
+#[cfg(test)]
+mod testing;
 
 pub use shape::{Unmeshable, check};
 pub use surface::{FaceId, FaceProblem, ShellMesh, check_face, shell_mesh};
@@ -159,4 +161,78 @@ fn merge_nodes(nodes: &mut Vec<P3>, tol: f64) -> Vec<usize> {
     }).collect();
     *nodes = kept;
     new_id
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use testing::{brick, cut, face_at};
+
+    fn halves() -> Vec<Solid> {
+        cut(&[brick()], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0])
+    }
+
+    fn run(parts: &[Solid], size: f64) -> Result<HexMesh, Error> {
+        mesh(&parts.iter().collect::<Vec<_>>(), &Seeds::size(size))
+    }
+
+    #[test]
+    fn face_nodes_are_unique_and_on_the_face() {
+        let m = run(&[brick()], 1.0).unwrap();
+        let nodes = m.face_nodes(0, face_at(&brick(), [4.0, 1.0, 0.5]));
+        assert_eq!(nodes.len(), 3 * 2);
+        assert!(nodes.is_sorted_by(|a, b| a < b) && nodes.iter().all(|&n| m.mesh.nodes[n][0] == 4.0));
+    }
+
+    #[test]
+    fn worst_names_the_most_distorted_element() {
+        let mut m = run(&[brick()], 1.0).unwrap();
+        assert!((m.worst().0 - 1.0).abs() < 1e-9);
+        let top = m.mesh.hexes[7][6];
+        m.mesh.nodes[top][0] += 0.3;
+        let (quality, e) = m.worst();
+        assert!(quality < 0.97 && m.mesh.hexes[e].contains(&top));
+        assert_eq!(HexMesh::default().worst(), (f64::INFINITY, 0));
+    }
+
+    #[test]
+    fn seeds_size_has_no_other_wishes() {
+        let s = Seeds::size(2.5);
+        assert!(s.size == 2.5 && s.edges.is_empty() && s.points.is_empty());
+    }
+
+    #[test]
+    fn mesh_joins_parts_and_refuses_bad_input() {
+        let m = run(&halves(), 1.0).unwrap();
+        assert_eq!((m.mesh.hexes.len(), m.mesh.nodes.len()), (8, 5 * 3 * 2));
+        assert_eq!((m.element_part[0], m.element_part[7], m.faces.len()), (0, 1, 2));
+        assert!([0.0, -1.0, f64::NAN].iter().all(|&s| matches!(run(&[brick()], s), Err(Error::Size))));
+        assert!(matches!(run(&[brick(), testing::plate_hole()], 1.0), Err(Error::Unmeshable(v)) if v[0].0 == 1));
+        let small = Solid::block([4.0, 0.0, 0.0], [5.0, 1.0, 1.0]).unwrap();
+        assert!(matches!(run(&[brick(), small], 1.0), Err(Error::PartialContact(0, 1))));
+    }
+
+    #[test]
+    fn build_limits_the_element_count() {
+        let b = brick();
+        let shape = || [shape::classify(&b).ok().unwrap()];
+        assert_eq!(build(&[&b], &shape(), &Seeds::size(0.5)).unwrap().mesh.hexes.len(), 8 * 4 * 2);
+        assert!(matches!(build(&[&b], &shape(), &Seeds::size(1e-3)), Err(Error::TooMany(8_000_000_000))));
+    }
+
+    #[test]
+    fn tolerance_grows_with_the_part() {
+        let small = Solid::block([0.0; 3], [0.1; 3]).unwrap();
+        assert_eq!(tolerance(&small), 1e-6, "小零件有下限");
+        let long = Solid::block([0.0; 3], [300.0, 400.0, 0.1]).unwrap();
+        assert!((tolerance(&long) / 5e-4 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn merge_nodes_joins_only_close_points() {
+        // 第 0、2 點差距在容許值內，但落在不同的格子。
+        let mut nodes = vec![[0.0; 3], [1.0, 0.0, 0.0], [-1e-4, 1e-4, 0.0], [1.0, 2e-3, 0.0]];
+        assert_eq!(merge_nodes(&mut nodes, 1e-3), [0, 1, 0, 2]);
+        assert_eq!(nodes, [[0.0; 3], [1.0, 0.0, 0.0], [1.0, 2e-3, 0.0]]);
+    }
 }

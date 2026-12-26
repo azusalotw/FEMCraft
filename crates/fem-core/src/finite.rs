@@ -383,4 +383,134 @@ mod tests {
             }
         }
     }
+
+    const TILTED: M3 = [[1.2, 0.1, -0.2], [0.3, 0.9, 0.1], [0.0, -0.1, 1.1]];
+    const SYMMETRIC: M3 = [[4.0, 1.0, -0.5], [1.0, 3.0, 0.7], [-0.5, 0.7, 2.0]];
+
+    fn same(got: &M3, want: &M3) {
+        for (g, w) in got.iter().flatten().zip(want.iter().flatten()) {
+            assert!((g - w).abs() < 1e-12, "得到 {got:?}，應為 {want:?}");
+        }
+    }
+
+    fn times(a: &M3, b: &M3) -> M3 {
+        std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
+    }
+
+    fn identity() -> M3 {
+        std::array::from_fn(|i| std::array::from_fn(|j| f64::from(i == j)))
+    }
+
+    #[test]
+    fn fresh_memory_has_one_entry_per_point() {
+        for (kind, count) in KINDS.into_iter().zip([8, 1]) {
+            assert_eq!(Hex8::new(kind, &X, 1.0).unwrap().fresh_memory(), vec![Memory::default(); count]);
+        }
+    }
+
+    #[test]
+    fn evaluate_has_no_answer_for_an_inverted_element() {
+        let el = Hex8::new(ElementType::C3D8, &X, steel().shear()).unwrap();
+        // 上下壓到翻面。
+        let u = X.map(|p| [0.0, 0.0, -2.0 * p[2]]);
+        assert!(el.evaluate(&steel(), None, true, &u, &el.fresh_memory()).is_none());
+        assert!(el.evaluate(&steel(), None, false, &u, &el.fresh_memory()).is_some(), "小變形不看目前的形狀");
+    }
+
+    #[test]
+    fn hourglass_ratio_is_the_elastic_share_of_strain() {
+        let h = Hardening::new(vec![[250.0, 0.0]]).unwrap();
+        assert_eq!(hourglass_ratio(&steel(), None, 1.0), 1.0);
+        assert_eq!(hourglass_ratio(&steel(), Some(&h), 0.0), 1.0);
+        let yields = 250.0 / (3.0 * steel().shear());
+        assert!((hourglass_ratio(&steel(), Some(&h), yields) - 0.5).abs() < 1e-12);
+        assert_eq!(hourglass_ratio(&steel(), Some(&h), 10.0), 0.05, "下限");
+    }
+
+    /// 和線性元素的一個積分點比較：同樣的梯度、應力與材料剛度，要得到同樣的力與剛度。
+    #[test]
+    fn add_material_assembles_force_and_stiffness() {
+        let m = steel();
+        let el = Hex8::new(ElementType::C3D8R { hourglass: 0.0 }, &X, m.shear()).unwrap();
+        let u = wiggle(1e-3);
+        let d: [Voigt; 6] = std::array::from_fn(|i| m.stress(&std::array::from_fn(|j| f64::from(i == j))));
+        let mut out = Evaluated { force: [[0.0; 3]; 8], tangent: [[0.0; 24]; 24], memory: Vec::new(), stress: Vec::new(), elastic: 0.0, hourglass: 0.0, dissipated: 0.0 };
+        add_material(&mut out, &el.points[0].grad, el.points[0].weight, &el.stresses(&m, &u)[0], &d);
+        let (force, _) = el.force(&m, &u, &[[0.0; 3]; 8], 0.0);
+        for (g, w) in out.force.iter().flatten().zip(force.iter().flatten()) {
+            assert!((g - w).abs() < 1e-9);
+        }
+        for (g, w) in out.tangent.iter().flatten().zip(el.stiffness(&m).iter().flatten()) {
+            assert!((g - w).abs() < 1e-6);
+        }
+    }
+
+    /// 純剪應力 τ 的能量密度是 τ²/2G，單軸應力的偏量部分是 σ²/6G。
+    #[test]
+    fn deviatoric_energy_of_simple_states() {
+        let g = steel().shear();
+        let close = |got: f64, want: f64| assert!((got / want - 1.0).abs() < 1e-12);
+        close(deviatoric_energy(&steel(), &[0.0, 0.0, 0.0, 0.0, 90.0, 0.0]), 8100.0 / (2.0 * g));
+        close(deviatoric_energy(&steel(), &[60.0, -30.0, -30.0, 0.0, 0.0, 0.0]), 8100.0 / (6.0 * g));
+    }
+
+    #[test]
+    fn add_outer_accumulates_the_outer_product() {
+        let mut d = [[1.0; 6]; 6];
+        add_outer(&mut d, 2.0, &[1.0, 0.0, 3.0, 0.0, 0.0, 0.0], &[0.0, 5.0, 0.0, 0.0, 0.0, 7.0]);
+        assert_eq!(d[0], [1.0, 11.0, 1.0, 1.0, 1.0, 15.0]);
+        assert_eq!(d[1], [1.0; 6]);
+        assert_eq!(d[2], [1.0, 31.0, 1.0, 1.0, 1.0, 43.0]);
+    }
+
+    #[test]
+    fn product_is_the_symmetric_dyad() {
+        assert_eq!(product(&[1.0, 2.0, 3.0], &[4.0, 5.0, 6.0]), [8.0, 20.0, 36.0, 13.0, 18.0, 27.0]);
+    }
+
+    #[test]
+    fn symmetric_unpacks_components() {
+        assert_eq!(symmetric(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 10.0), [[11.0, 4.0, 5.0], [4.0, 12.0, 6.0], [5.0, 6.0, 13.0]]);
+    }
+
+    /// 分解成主軸與主值再組回來，要得到原本的矩陣。
+    #[test]
+    fn compose_undoes_eigen() {
+        let (values, axes) = eigen(&SYMMETRIC);
+        same(&symmetric(&compose(&axes, values), 0.0), &SYMMETRIC);
+    }
+
+    #[test]
+    fn congruence_is_f_s_f_transposed() {
+        let transposed = std::array::from_fn(|i| std::array::from_fn(|j| TILTED[j][i]));
+        same(&congruence(&TILTED, &SYMMETRIC), &times(&times(&TILTED, &SYMMETRIC), &transposed));
+    }
+
+    #[test]
+    fn invert_gives_the_inverse_and_determinant() {
+        let (inverse, det) = invert(&TILTED).unwrap();
+        same(&times(&TILTED, &inverse), &identity());
+        assert!((det - (1.2 * (0.99 + 0.01) - 0.1 * 0.33 + 0.2 * 0.03)).abs() < 1e-12);
+        assert!(invert(&[[-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]).is_none(), "翻面");
+        assert!(invert(&[[f64::NAN; 3]; 3]).is_none());
+    }
+
+    #[test]
+    fn eigen_finds_orthonormal_axes() {
+        let (values, axes) = eigen(&SYMMETRIC);
+        assert!((values.iter().sum::<f64>() - 9.0).abs() < 1e-12, "跡不變");
+        for i in 0..3 {
+            for j in 0..3 {
+                let dot: f64 = (0..3).map(|k| axes[i][k] * axes[j][k]).sum();
+                assert!((dot - f64::from(i == j)).abs() < 1e-12);
+            }
+            for r in 0..3 {
+                let mv: f64 = (0..3).map(|k| SYMMETRIC[r][k] * axes[i][k]).sum();
+                assert!((mv - values[i] * axes[i][r]).abs() < 1e-12);
+            }
+        }
+        // 主值相同、已經是對角矩陣，以及 NaN 都要能結束。
+        assert_eq!(eigen(&identity()), ([1.0; 3], identity()));
+        assert!(eigen(&[[f64::NAN; 3]; 3]).0[0].is_nan());
+    }
 }

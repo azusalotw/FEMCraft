@@ -233,3 +233,131 @@ impl ShellModel {
         })).collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 4×1 的板，切成兩個正面朝上的元素。E = 100，ν = 0，厚度 0.5。
+    fn plate() -> ShellModel {
+        let nodes = (0..2).flat_map(|j| (0..3).map(move |i| [2.0 * f64::from(i), f64::from(j), 0.0])).collect();
+        let mesh = QuadMesh { nodes, quads: vec![[0, 1, 4, 3], [1, 2, 5, 4]] };
+        ShellModel::new(mesh, Elastic::new(100.0, 0.0).unwrap(), Section { thickness: 0.5, middle: 0.0 })
+    }
+
+    fn total(m: &ShellModel) -> [f64; 6] {
+        let f = m.load_vector();
+        std::array::from_fn(|d| f.iter().map(|v| v[d]).sum())
+    }
+
+    fn close(got: &[f64], want: &[f64]) {
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "得到 {got:?}，應為 {want:?}");
+    }
+
+    #[test]
+    fn corners_follow_the_node_order() {
+        assert_eq!(plate().mesh.corners(1), [[2.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 1.0, 0.0], [2.0, 1.0, 0.0]]);
+    }
+
+    #[test]
+    fn area_of_one_element() {
+        assert!((plate().mesh.area(0) - 2.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn nodes_where_returns_matching_ids() {
+        assert_eq!(plate().mesh.nodes_where(|p| p[0] == 4.0), [2, 5]);
+    }
+
+    #[test]
+    fn new_uses_the_default_hourglass_stiffness() {
+        let m = plate();
+        assert_eq!(m.hourglass, HOURGLASS);
+        assert!(m.loads.is_empty() && m.fixed.is_empty());
+    }
+
+    #[test]
+    fn fix_adds_only_the_given_freedoms() {
+        let mut m = plate();
+        m.fix([1], &[2, 4]);
+        assert_eq!(m.fixed, BTreeMap::from([((1, 2), 0.0), ((1, 4), 0.0)]));
+    }
+
+    /// 右端拉 2：應力 2 / (1 × 0.5) = 4，伸長 4 / 100 × 4 = 0.16。
+    #[test]
+    fn solve_a_plate_in_tension() {
+        let mut m = plate();
+        m.fix([0, 3], &[0, 1, 2, 3, 4, 5]);
+        m.loads.push(ShellLoad::Edge { nodes: [2, 5], traction: [2.0, 0.0, 0.0] });
+        let s = m.solve().unwrap();
+        close(&s.displacement[5], &[0.16, 0.0, 0.0]);
+        s.stress.iter().flatten().for_each(|v| close(v, &[4.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        assert!((s.reaction[0][0] + s.reaction[3][0] + 2.0).abs() < 1e-9);
+
+        m.section.thickness = 0.0;
+        assert_eq!(m.solve().unwrap_err(), Error::Thickness);
+    }
+
+    #[test]
+    fn element_names_the_distorted_one() {
+        let mut m = plate();
+        assert!((m.element(1).unwrap().frame.axes[2][2] - 1.0).abs() < 1e-12);
+        m.mesh.quads[1] = [1, 2, 4, 5];
+        assert_eq!(m.element(1).err(), Some(Error::Distorted(1)));
+    }
+
+    #[test]
+    fn check_nodes_finds_the_missing_one() {
+        assert_eq!(plate().check_nodes(6), Ok(()));
+        assert_eq!(plate().check_nodes(5), Err(Error::NoNode(5)));
+        let mut m = plate();
+        m.fix([10], &[0]);
+        assert_eq!(m.check_nodes(6), Err(Error::NoNode(10)));
+        for load in [ShellLoad::Node { node: 11, force: [0.0; 3], moment: [0.0; 3] }, ShellLoad::Edge { nodes: [0, 11], traction: [0.0; 3] }] {
+            let mut m = plate();
+            m.loads.push(load);
+            assert_eq!(m.check_nodes(6), Err(Error::NoNode(11)));
+        }
+    }
+
+    #[test]
+    fn load_vector_keeps_the_total() {
+        let sum = |load| {
+            let mut m = plate();
+            m.loads.push(load);
+            total(&m)
+        };
+        close(&sum(ShellLoad::Node { node: 2, force: [1.0, 2.0, 3.0], moment: [4.0, 5.0, 6.0] }), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        // 壓在正面上，往法線的反方向推。
+        close(&sum(ShellLoad::Pressure { element: 0, pressure: 3.0 }), &[0.0, 0.0, -6.0, 0.0, 0.0, 0.0]);
+        close(&sum(ShellLoad::Traction { element: 0, traction: [1.0, 0.0, 2.0] }), &[2.0, 0.0, 4.0, 0.0, 0.0, 0.0]);
+        close(&sum(ShellLoad::Edge { nodes: [0, 1], traction: [0.0, 5.0, 0.0] }), &[0.0, 10.0, 0.0, 0.0, 0.0, 0.0]);
+    }
+
+    /// 給定均勻拉伸的位移，不經過求解，直接檢查整理出來的結果。
+    #[test]
+    fn recover_turns_displacement_into_results() {
+        let mut m = plate();
+        m.fix([0, 3], &[0]);
+        let u: Vec<[f64; 6]> = m.mesh.nodes.iter().map(|p| [0.01 * p[0], 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+        let s = m.recover(&u, &[[0.0; 6]; 6]).unwrap();
+        close(&s.displacement[2], &[0.04, 0.0, 0.0]);
+        assert!(s.rotation.iter().flatten().all(|&r| r == 0.0));
+        s.corner_stress.iter().flatten().flatten().for_each(|v| close(v, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
+        close(&[s.reaction[0][0], s.reaction[3][0], s.reaction[2][0]], &[-0.25, -0.25, 0.0]);
+        close(&[s.strain_energy, s.artificial_energy], &[0.5 * 0.01 * 2.0, 0.0]);
+    }
+
+    #[test]
+    fn average_stops_at_a_fold() {
+        let m = plate();
+        let stress = [[[1.0; 6]; 2], [[3.0; 6]; 2]];
+        let flat = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        let same = m.average(&stress, &[flat, flat]);
+        // 第 0 個元素的角依序是節點 0、1、4、3，中間兩個和鄰居共用。
+        assert_eq!(same[0].map(|c| c[1][0]), [1.0, 2.0, 2.0, 1.0]);
+        let upright = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
+        let fold = m.average(&stress, &[flat, upright]);
+        assert_eq!((fold[0].map(|c| c[0][0]), fold[1].map(|c| c[0][0])), ([1.0; 4], [3.0; 4]));
+    }
+}

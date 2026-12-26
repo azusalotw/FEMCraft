@@ -29,3 +29,24 @@ pub fn install(ctx: &Context) {
     }
     ctx.set_fonts(fonts);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 有字型的電腦上中文要顯示得出來；沒有時只是少了字，不能當掉。
+    #[test]
+    fn install_adds_a_chinese_font_when_there_is_one() {
+        let ctx = Context::default();
+        install(&ctx);
+        // 新字型從下一個畫面開始生效。
+        ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        let found = CANDIDATES.iter().any(|c| std::path::Path::new(c.0).exists());
+        ctx.fonts(|f| {
+            assert_eq!(f.definitions().font_data.contains_key("cjk"), found);
+            for family in [FontFamily::Proportional, FontFamily::Monospace] {
+                assert_eq!(f.definitions().families[&family].last().is_some_and(|n| n == "cjk"), found);
+            }
+        });
+    }
+}

@@ -282,3 +282,244 @@ fn hourglass_vectors(x: &[P3; 8], mean: &Gradient) -> [[f64; 8]; 4] {
         std::array::from_fn(|i| (h[i] - (0..3).map(|a| hx[a] * mean[i][a]).sum::<f64>()) / 8.0)
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 不是長方體的元素。
+    const X: [P3; 8] = [[0.0, 0.0, 0.0], [1.1, 0.1, 0.0], [1.0, 1.2, 0.1], [-0.1, 0.9, 0.0], [0.0, 0.1, 1.0], [1.0, 0.0, 1.1], [1.2, 1.0, 0.9], [0.0, 1.0, 1.0]];
+    const KINDS: [ElementType; 2] = [ElementType::C3D8, ElementType::C3D8R];
+
+    fn material() -> Elastic {
+        Elastic::new(200.0, 0.25).unwrap()
+    }
+
+    fn element(kind: ElementType) -> Hex8 {
+        Hex8::new(kind, &X, material().shear()).unwrap()
+    }
+
+    /// 2×3×4 的長方體。
+    fn brick() -> [P3; 8] {
+        CORNERS.map(|c| [c[0] + 1.0, 1.5 * (c[1] + 1.0), 2.0 * (c[2] + 1.0)])
+    }
+
+    fn wiggle() -> [P3; 8] {
+        std::array::from_fn(|i| std::array::from_fn(|a| ((3 * i + a) as f64 * 1.7 + 0.4).sin()))
+    }
+
+    /// 位移 u = 梯度 · x，應變處處相同。
+    fn linear(x: &[P3; 8]) -> ([P3; 8], Voigt) {
+        const G: [P3; 3] = [[0.01, 0.02, -0.01], [0.03, -0.02, 0.04], [0.02, 0.01, 0.03]];
+        let u = x.map(|p| G.map(|row| (0..3).map(|a| row[a] * p[a]).sum()));
+        (u, [G[0][0], G[1][1], G[2][2], G[0][1] + G[1][0], G[0][2] + G[2][0], G[1][2] + G[2][1]])
+    }
+
+    fn close(got: &[f64], want: &[f64], tol: f64) {
+        assert_eq!(got.len(), want.len());
+        for (g, w) in got.iter().zip(want) {
+            assert!((g - w).abs() <= tol, "得到 {got:?}，應為 {want:?}");
+        }
+    }
+
+    #[test]
+    fn shape_is_one_at_its_own_node_and_sums_to_one() {
+        for (i, c) in CORNERS.into_iter().enumerate() {
+            close(&shape(c), &std::array::from_fn::<_, 8, _>(|j| f64::from(i == j)), 1e-15);
+        }
+        assert!((shape([0.3, -0.7, 0.2]).iter().sum::<f64>() - 1.0).abs() < 1e-15);
+    }
+
+    #[test]
+    fn shape_derivative_matches_finite_differences() {
+        let p = [0.3, -0.7, 0.2];
+        for a in 0..3 {
+            let at = |d: f64| {
+                let mut p = p;
+                p[a] += d;
+                shape(p)
+            };
+            let (plus, minus) = (at(1e-5), at(-1e-5));
+            for (i, d) in shape_derivative(p).iter().enumerate() {
+                assert!((d[a] - (plus[i] - minus[i]) / 2e-5).abs() < 1e-9);
+            }
+        }
+    }
+
+    /// 2×2×2 高斯積分在每個方向要能精確積分三次式。
+    #[test]
+    fn gauss_points_integrate_cubics() {
+        for a in 0..3 {
+            let sum = |power: i32| gauss_points().iter().map(|p| p[a].powi(power)).sum::<f64>();
+            close(&[sum(0), sum(1), sum(2), sum(3)], &[8.0, 0.0, 8.0 / 3.0, 0.0], 1e-14);
+        }
+    }
+
+    #[test]
+    fn gradient_recovers_a_linear_field() {
+        let (d, det) = gradient(&brick(), [0.2, -0.4, 0.6]).unwrap();
+        assert!((det - 1.0 * 1.5 * 2.0).abs() < 1e-12);
+        assert!((d[0][0] + shape_derivative([0.2, -0.4, 0.6])[0][0].abs()).abs() < 1e-12, "x 方向半長是 1");
+        let (d, _) = gradient(&X, [0.2, -0.4, 0.6]).unwrap();
+        for a in 0..3 {
+            for b in 0..3 {
+                let got: f64 = (0..8).map(|i| X[i][a] * d[i][b]).sum();
+                assert!((got - f64::from(a == b)).abs() < 1e-12);
+            }
+        }
+        let mut turned = X;
+        turned.rotate_left(4);
+        assert!(gradient(&turned, [0.0; 3]).is_none(), "翻面的元素沒有答案");
+    }
+
+    #[test]
+    fn corner_jacobian_is_the_edge_triple_product() {
+        for c in 0..8 {
+            assert!((corner_jacobian(&brick(), c, false) - 24.0).abs() < 1e-12);
+            assert!((corner_jacobian(&brick(), c, true) - 1.0).abs() < 1e-12);
+        }
+        // 邊長為 0 時不能除以 0。
+        assert_eq!(corner_jacobian(&[[0.0; 3]; 8], 0, true), 0.0);
+    }
+
+    #[test]
+    fn quality_drops_with_distortion() {
+        assert!((quality(&brick()) - 1.0).abs() < 1e-12);
+        let q = quality(&X);
+        assert!(q > 0.0 && q < 1.0);
+        let mut flat = brick();
+        flat[4] = [0.0, 0.0, -1.0];
+        assert!(quality(&flat) < 0.0, "有一個角翻面");
+    }
+
+    #[test]
+    fn signed_volume_tells_the_node_order() {
+        assert!((signed_volume(&brick()) - 24.0).abs() < 1e-12);
+        let mut turned = brick();
+        turned.rotate_left(4);
+        assert!((signed_volume(&turned) + 24.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn point_b_matrix_agrees_with_strain() {
+        let u = wiggle();
+        for kind in KINDS {
+            for p in &element(kind).points {
+                let mut e = [0.0; 6];
+                for (i, u) in u.iter().enumerate() {
+                    let b = p.b(i);
+                    (0..6).for_each(|r| e[r] += (0..3).map(|a| b[r][a] * u[a]).sum::<f64>());
+                }
+                close(&p.strain(&u), &e, 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn point_strain_is_exact_for_linear_displacement() {
+        let (u, want) = linear(&X);
+        for kind in KINDS {
+            element(kind).points.iter().for_each(|p| close(&p.strain(&u), &want, 1e-14));
+        }
+    }
+
+    #[test]
+    fn new_picks_the_integration_rule_and_refuses_bad_shapes() {
+        let (full, reduced) = (element(ElementType::C3D8), element(ElementType::C3D8R));
+        assert_eq!((full.points.len(), full.hourglass.is_none()), (8, true));
+        assert_eq!((reduced.points.len(), reduced.hourglass.is_some()), (1, true));
+        let mut turned = X;
+        turned.rotate_left(4);
+        assert!(KINDS.iter().all(|&k| Hex8::new(k, &turned, 1.0).is_none()));
+    }
+
+    #[test]
+    fn stiffness_is_symmetric_and_gives_the_same_force() {
+        let u = wiggle();
+        for kind in KINDS {
+            let el = element(kind);
+            let k = el.stiffness(&material());
+            let (f, _) = el.force(&material(), &u, &[[0.0; 3]; 8], 0.0);
+            for r in 0..24 {
+                assert!((0..24).all(|c| (k[r][c] - k[c][r]).abs() < 1e-10));
+                let ku: f64 = (0..24).map(|c| k[r][c] * u[c / 3][c % 3]).sum();
+                assert!((ku - f[r / 3][r % 3]).abs() < 1e-10, "{kind:?}");
+            }
+        }
+    }
+
+    /// 均勻膨脹時，體積黏性是均勻的拉力，消耗的功率是 黏性 × 體積應變率² × 體積。
+    #[test]
+    fn force_includes_bulk_viscosity() {
+        let v = X.map(|p| p.map(|c| 0.1 * c));
+        for kind in KINDS {
+            let el = element(kind);
+            let (f, power) = el.force(&material(), &[[0.0; 3]; 8], &v, 2.0);
+            assert!((power - 2.0 * 0.3 * 0.3 * el.volume()).abs() < 1e-12);
+            let work: f64 = f.iter().flatten().zip(v.iter().flatten()).map(|(f, v)| f * v).sum();
+            assert!((work - power).abs() < 1e-12);
+            assert!(f.iter().all(|f| f.iter().any(|c| c.abs() > 1e-3)));
+        }
+    }
+
+    #[test]
+    fn stresses_are_uniform_for_linear_displacement() {
+        let (u, strain) = linear(&X);
+        for (kind, count) in KINDS.into_iter().zip([8, 1]) {
+            let s = element(kind).stresses(&material(), &u);
+            assert_eq!(s.len(), count);
+            s.iter().for_each(|s| close(s, &material().stress(&strain), 1e-11));
+        }
+    }
+
+    #[test]
+    fn to_nodes_extrapolates_linearly() {
+        let field = |p: P3| [p[0], 2.0 * p[1], 3.0 * p[2], 1.0, p[0] - p[1], 0.0];
+        let nodes = element(ElementType::C3D8).to_nodes(&gauss_points().map(field));
+        nodes.iter().zip(CORNERS).for_each(|(n, c)| close(n, &field(c), 1e-13));
+        // C3D8R 只有一個值，每個節點都一樣。
+        assert_eq!(element(ElementType::C3D8R).to_nodes(&[[7.0; 6]]), [[7.0; 6]; 8]);
+    }
+
+    #[test]
+    fn node_volumes_share_the_element_volume() {
+        let el = Hex8::new(ElementType::C3D8R, &brick(), 1.0).unwrap();
+        close(&el.node_volumes(&brick()), &[3.0; 8], 1e-12);
+        let el = element(ElementType::C3D8);
+        assert!((el.node_volumes(&X).iter().sum::<f64>() - el.volume()).abs() < 1e-12);
+    }
+
+    #[test]
+    fn volume_of_a_brick() {
+        for kind in KINDS {
+            assert!((Hex8::new(kind, &brick(), 1.0).unwrap().volume() - 24.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn hourglass_energy_ignores_uniform_strain() {
+        let el = element(ElementType::C3D8R);
+        assert!(el.hourglass_energy(&linear(&X).0).abs() < 1e-20);
+        // 沙漏能量加上中心點的應變能，等於節點力作的功的一半。
+        let u = wiggle();
+        let (f, _) = el.force(&material(), &u, &[[0.0; 3]; 8], 0.0);
+        let total: f64 = 0.5 * f.iter().flatten().zip(u.iter().flatten()).map(|(f, u)| f * u).sum::<f64>();
+        let strain = el.points[0].strain(&u);
+        let centre: f64 = 0.5 * el.volume() * strain.iter().zip(material().stress(&strain)).map(|(e, s)| e * s).sum::<f64>();
+        assert!(el.hourglass_energy(&u) > 0.0);
+        assert!((el.hourglass_energy(&u) + centre - total).abs() < 1e-10 * total);
+        assert_eq!(element(ElementType::C3D8).hourglass_energy(&u), 0.0);
+    }
+
+    #[test]
+    fn hourglass_vectors_are_orthogonal_to_linear_fields() {
+        let el = element(ElementType::C3D8R);
+        for g in hourglass_vectors(&X, &el.points[0].grad) {
+            assert!(g.iter().sum::<f64>().abs() < 1e-14, "平移");
+            for a in 0..3 {
+                assert!((0..8).map(|i| g[i] * X[i][a]).sum::<f64>().abs() < 1e-14, "線性變形");
+            }
+            assert!(g.iter().any(|v| v.abs() > 0.1));
+        }
+    }
+}

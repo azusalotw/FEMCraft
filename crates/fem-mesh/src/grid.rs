@@ -231,3 +231,185 @@ pub fn shortest_side(mesh: &Mesh) -> f64 {
     const SIDES: [[usize; 2]; 12] = [[0, 1], [1, 2], [2, 3], [3, 0], [4, 5], [5, 6], [6, 7], [7, 4], [0, 4], [1, 5], [2, 6], [3, 7]];
     mesh.hexes.iter().flat_map(|h| SIDES.map(|[a, b]| distance(mesh.nodes[h[a]], mesh.nodes[h[b]]))).fold(f64::INFINITY, f64::min)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Seeds, seeds::divide, shape::classify, testing::{brick, edge_at, face_at, quarter, wedge}};
+    use fem_core::hex8::signed_volume;
+
+    fn divided(s: &Solid, size: f64) -> (Shape, Divisions) {
+        let shape = classify(s).ok().unwrap();
+        let d = divide(&[s], std::slice::from_ref(&shape), &Seeds::size(size)).remove(0);
+        (shape, d)
+    }
+
+    /// 三個區塊合起來的網格。
+    fn meshed(s: &Solid, blocks: Vec<Lattice>) -> HexMesh {
+        let mut out = HexMesh { faces: vec![vec![Vec::new(); s.faces().len()]], ..Default::default() };
+        blocks.into_iter().for_each(|b| append(&mut out, 0, b));
+        out
+    }
+
+    fn volume(m: &HexMesh) -> f64 {
+        m.mesh.hexes.iter().map(|h| signed_volume(&h.map(|i| m.mesh.nodes[i]))).sum()
+    }
+
+    fn close(got: P3, want: P3) {
+        assert!(distance(got, want) < 1e-9, "得到 {got:?}，應為 {want:?}");
+    }
+
+    #[test]
+    fn lattice_id_counts_x_first() {
+        let n = [2, 3, 1];
+        assert_eq!([[0, 0, 0], [2, 0, 0], [0, 1, 0], [0, 0, 1], [2, 3, 1]].map(|at| Lattice::id(n, at)), [0, 2, 3, 12, 23]);
+    }
+
+    /// 六個面都取自同一個三線性函數時，內部也要還原出這個函數。
+    #[test]
+    fn lattice_fill_reproduces_a_trilinear_map() {
+        let map = |p: P3| [2.0 * p[0] + 0.3 * p[1] * p[2], p[1] - 0.2 * p[0], 3.0 * p[2] + 0.1 * p[0] * p[1] * p[2]];
+        let t = [vec![0.0, 0.3, 1.0], vec![0.0, 0.5, 0.8, 1.0], vec![0.0, 0.6, 1.0]];
+        let sheets: [[Sheet; 2]; 3] = std::array::from_fn(|axis| [0.0, 1.0].map(|side| {
+            let [b, c] = others(axis);
+            t[b].iter().map(|&u| t[c].iter().map(|&v| {
+                let mut p = [side; 3];
+                (p[b], p[c]) = (u, v);
+                map(p)
+            }).collect()).collect()
+        }));
+        let l = Lattice::fill(&sheets, &t, [[Some(1), None]; 3]);
+        assert_eq!((l.n, l.points.len(), l.faces[2]), ([2, 3, 2], 36, [Some(1), None]));
+        for k in 0..3 {
+            for j in 0..4 {
+                for i in 0..3 {
+                    close(l.points[Lattice::id(l.n, [i, j, k])], map([t[0][i], t[1][j], t[2][k]]));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn combine_is_a_weighted_sum() {
+        assert_eq!(combine(&[(0.5, [2.0, 4.0, 6.0]), (-1.0, [1.0, 0.0, 1.0])]), [0.0, 2.0, 2.0]);
+        assert_eq!(combine(&[]), [0.0; 3]);
+    }
+
+    #[test]
+    fn sheet_keeps_the_edges_and_fills_the_inside() {
+        let t = [0.0, 0.25, 1.0];
+        let line = |from: P3, to: P3| -> Vec<P3> { t.iter().map(|&s| combine(&[(1.0 - s, from), (s, to)])).collect() };
+        let [a, b, c, d] = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 2.0, 1.0], [0.0, 2.0, 0.0]];
+        let s = sheet(None, [&line(a, b), &line(d, c)], [&line(a, d), &line(b, c)], &t, &t);
+        close(s[0][0], a);
+        close(s[2][0], b);
+        close(s[2][2], c);
+        close(s[0][2], d);
+        close(s[1][1], [1.0, 0.5, 0.0625]);
+    }
+
+    #[test]
+    fn sheet_projects_onto_curved_faces() {
+        let q = quarter();
+        let (_, d) = divided(&q, 8.0);
+        let face = (0..q.faces().len()).find(|&f| q.faces()[f].kind == FaceKind::Cylinder).unwrap();
+        let ring = &q.faces()[face].loops[0];
+        let p: Vec<Vec<P3>> = ring.iter().map(|&e| curve(&q, &d, e)).collect();
+        let back = |v: &Vec<P3>| v.iter().rev().copied().collect::<Vec<_>>();
+        let (c, e) = (back(&p[2]), back(&p[3]));
+        let (tu, tv) = (even(c.len() - 1), even(e.len() - 1));
+        let s = sheet(Some((&q, face)), [&p[0], &c], [&e, &p[1]], &tu, &tv);
+        assert!(tu.len() > 2 && tv.len() > 2);
+        assert!(s.iter().flatten().all(|p| (p[0].hypot(p[1]) - 20.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn curve_reverses_with_the_direction() {
+        let b = brick();
+        let (_, d) = divided(&b, 1.0);
+        let edge = edge_at(&b, [2.0, 0.0, 0.0]);
+        let mut there = curve(&b, &d, OrientedEdge { edge, forward: true });
+        let back = curve(&b, &d, OrientedEdge { edge, forward: false });
+        assert_eq!(there.len(), 5);
+        close(there[0], b.vertices()[b.edges()[edge].vertices[0]]);
+        there.reverse();
+        assert_eq!(there, back);
+    }
+
+    #[test]
+    fn average_of_opposite_edges() {
+        let b = brick();
+        let shape = classify(&b).ok().unwrap();
+        // 只在一條邊上加點，那條邊分成 1 + 2 份，對邊照著分成相等的 3 份。
+        let seeds = Seeds { points: vec![[1.0, 0.0, 0.0]], ..Seeds::size(2.0) };
+        let d = divide(&[&b], &[shape], &seeds).remove(0);
+        let start = |edge: usize| OrientedEdge { edge, forward: b.vertices()[b.edges()[edge].vertices[0]][0] == 0.0 };
+        let (one, two) = (start(edge_at(&b, [2.0, 0.0, 0.0])), start(edge_at(&b, [2.0, 2.0, 0.0])));
+        assert_eq!(average(&d, &[one]), [0.0, 0.25, 0.625, 1.0]);
+        for (got, want) in average(&d, &[one, two]).into_iter().zip([0.0, 7.0 / 24.0, 31.0 / 48.0, 1.0]) {
+            assert!((got - want).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn blocks_depend_on_the_shape() {
+        for (s, count) in [(brick(), 1), (wedge(), 3)] {
+            let (shape, d) = divided(&s, 1.0);
+            assert_eq!(blocks(&s, &shape, &d).len(), count);
+        }
+    }
+
+    #[test]
+    fn block_fills_the_solid() {
+        let b = brick();
+        let (shape, d) = divided(&b, 0.5);
+        let Shape::Block(found) = &shape else { panic!("應該是長方體") };
+        let l = block(&b, found, &d);
+        assert!(l.faces.iter().flatten().all(Option::is_some));
+        let m = meshed(&b, vec![l]);
+        assert_eq!(m.mesh.hexes.len(), 8 * 4 * 2);
+        assert!((volume(&m) - 8.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn prism_fills_the_solid() {
+        let w = wedge();
+        let (shape, d) = divided(&w, 1.0);
+        let Shape::Prism(found) = &shape else { panic!("應該是柱體") };
+        let blocks = prism(&w, found, &d);
+        assert!(blocks.iter().all(|b| b.faces.iter().flatten().flatten().count() == 4), "內側的兩個面不貼著幾何");
+        let m = meshed(&w, blocks);
+        assert!((volume(&m) - 6.0).abs() < 1e-9);
+        assert!(m.worst().0 > 0.2);
+    }
+
+    #[test]
+    fn even_and_mean() {
+        assert_eq!(even(4), [0.0, 0.25, 0.5, 0.75, 1.0]);
+        close(mean([[0.0, 0.0, 3.0], [3.0, 0.0, 0.0], [0.0, 6.0, 0.0]].into_iter()), [1.0, 2.0, 1.0]);
+    }
+
+    /// 貼在幾何面上的元素面，節點真的要在那個面上。
+    #[test]
+    fn append_links_element_faces_to_the_geometry() {
+        let b = brick();
+        let (shape, d) = divided(&b, 1.0);
+        let mut m = meshed(&b, blocks(&b, &shape, &d));
+        let top = face_at(&b, [2.0, 1.0, 1.0]);
+        assert_eq!(m.faces[0][top].len(), 8);
+        for (f, on) in m.faces[0].iter().enumerate() {
+            assert!(on.iter().flat_map(|&e| m.mesh.face_nodes(e)).all(|n| b.face_contains(f, m.mesh.nodes[n], 1e-6)));
+        }
+        // 再加一塊，編號要接在後面。
+        m.faces.push(vec![Vec::new(); 6]);
+        append(&mut m, 1, blocks(&b, &shape, &d).remove(0));
+        assert_eq!((m.element_part[7], m.element_part[8]), (0, 1));
+        assert!(m.mesh.hexes[8].iter().all(|&n| n >= m.mesh.nodes.len() / 2));
+        assert!(m.faces[1][top].iter().all(|f| f.0 >= 8));
+    }
+
+    #[test]
+    fn shortest_side_of_a_mesh() {
+        assert!((shortest_side(&Mesh::block([0.0; 3], [4.0, 2.0, 1.0], [2, 2, 5])) - 0.2).abs() < 1e-12);
+    }
+}

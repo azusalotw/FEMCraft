@@ -72,3 +72,93 @@ pub fn same_edge(a: &Solid, x: usize, b: &Solid, y: usize, tol: f64) -> Option<b
     q.reverse();
     (opposite && matches(&q)).then_some(false)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CutPlane, Cutter, FaceKind, read_step};
+
+    /// 兩塊在 x = 1 相接；`wide` 是第二塊的寬度。
+    fn pair(wide: f64) -> [Solid; 2] {
+        [Solid::block([0.0; 3], [1.0; 3]).unwrap(), Solid::block([1.0, 0.0, 0.0], [3.0, wide, 1.0]).unwrap()]
+    }
+
+    fn face_at(s: &Solid, p: P3) -> usize {
+        (0..s.faces().len()).find(|&f| s.face_contains(f, p, 1e-6)).unwrap()
+    }
+
+    fn edge_at(s: &Solid, p: P3) -> usize {
+        (0..s.edges().len()).find(|&e| s.edge_distance(e, p).is_some_and(|d| d < 1e-6)).unwrap()
+    }
+
+    #[test]
+    fn shared_faces_need_the_same_boundary() {
+        let [a, b] = pair(1.0);
+        let found = shared_faces(&a, &b, 1e-6);
+        assert_eq!(found.len(), 1);
+        assert_eq!((found[0].face_a, found[0].face_b), (face_at(&a, [1.0, 0.5, 0.5]), face_at(&b, [1.0, 0.5, 0.5])));
+        assert_eq!(found[0].edges.len(), 4);
+        let [a, b] = pair(2.0);
+        assert!(shared_faces(&a, &b, 1e-6).is_empty(), "只有部分接觸");
+    }
+
+    /// 曲面的邊界相同不保證面相同，所以圓柱面不算。
+    #[test]
+    fn shared_faces_are_only_planes() {
+        let shaft = read_step(include_str!("../tests/data/shaft.step")).unwrap().solids.remove(0);
+        assert!(shaft.faces().iter().any(|f| f.kind == FaceKind::Cylinder));
+        let found = shared_faces(&shaft, &shaft, 1e-6);
+        assert!(!found.is_empty() && found.iter().all(|s| shaft.faces()[s.face_a].kind == FaceKind::Plane));
+    }
+
+    #[test]
+    fn edge_ids_lists_the_boundary() {
+        let [a, _] = pair(1.0);
+        let mut ids = edge_ids(&a.faces()[0]);
+        assert_eq!(ids.len(), 4);
+        ids.sort_unstable();
+        ids.dedup();
+        assert!(ids.len() == 4 && ids.iter().all(|&e| a.edge_faces(e).contains(&0)));
+    }
+
+    #[test]
+    fn match_edges_pairs_each_edge_once() {
+        let [a, b] = pair(1.0);
+        let on = |s: &Solid, p: P3| edge_ids(&s.faces()[face_at(s, p)]);
+        let (ea, eb) = (on(&a, [1.0, 0.5, 0.5]), on(&b, [1.0, 0.5, 0.5]));
+        let pairs = match_edges(&a, &ea, &b, &eb, 1e-6).unwrap();
+        assert_eq!(pairs.iter().map(|p| p.0).collect::<Vec<_>>(), ea);
+        assert!(pairs.iter().all(|&(x, y)| same_edge(&a, x, &b, y, 1e-6).is_some()));
+        assert!(match_edges(&a, &ea, &b, &on(&b, [3.0, 0.5, 0.5]), 1e-6).is_none());
+    }
+
+    #[test]
+    fn same_edge_reports_the_direction() {
+        let [a, b] = pair(1.0);
+        let (x, y) = (edge_at(&a, [1.0, 0.0, 0.5]), edge_at(&b, [1.0, 0.0, 0.5]));
+        let start = |s: &Solid, e: usize| s.vertices()[s.edges()[e].vertices[0]];
+        assert_eq!(same_edge(&a, x, &b, y, 1e-6), Some(distance(start(&a, x), start(&b, y)) < 1e-6));
+        assert_eq!(same_edge(&a, x, &a, x, 1e-6), Some(true));
+        assert_eq!(same_edge(&a, x, &b, edge_at(&b, [1.0, 1.0, 0.5]), 1e-6), None);
+    }
+
+    /// 圓切成兩半後，兩條弧的端點相同，但不是同一條邊；弦也不是弧。
+    #[test]
+    fn same_edge_compares_the_inside_of_curves() {
+        let shaft = read_step(include_str!("../tests/data/shaft.step")).unwrap().solids.remove(0);
+        let halves = shaft.split(&Cutter::Plane(CutPlane::new([0.0; 3], [1.0, 0.0, 0.0]).unwrap())).unwrap();
+        let bottom = |s: &Solid, straight: bool| -> Vec<usize> {
+            (0..s.edges().len()).filter(|&e| {
+                s.edges()[e].straight == straight && s.edge_points(e, &[0.0, 0.5, 1.0]).iter().all(|p| p[2].abs() < 1e-9)
+                    && s.edge_points(e, &[0.0, 1.0]).iter().all(|p| (p[0].hypot(p[1]) - 20.0).abs() < 1e-6)
+            }).collect()
+        };
+        let (arcs, others) = (bottom(&halves[0], false), bottom(&halves[1], false));
+        assert!(!arcs.is_empty() && !others.is_empty());
+        for &x in &arcs {
+            assert_eq!(same_edge(&halves[0], x, &halves[0], x, 1e-6), Some(true));
+            assert!(others.iter().all(|&y| same_edge(&halves[0], x, &halves[1], y, 1e-6).is_none()));
+            assert!(bottom(&halves[1], true).iter().all(|&y| same_edge(&halves[0], x, &halves[1], y, 1e-6).is_none()));
+        }
+    }
+}

@@ -314,3 +314,236 @@ fn merged_bounds<'a>(solids: impl IntoIterator<Item = &'a Solid>) -> Result<Opti
 fn diagonal<'a>(solids: impl IntoIterator<Item = &'a Solid>) -> Result<f64> {
     Ok(merged_bounds(solids)?.map_or(1.0, |[lo, hi]| distance(lo, hi)))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{BEAM, SHAFT, face, scene};
+
+    const TOP: P3 = [50.0, 10.0, 10.0];
+    const DOWN: P3 = [0.0, 0.0, -1.0];
+
+    fn x(at: f64) -> Cut {
+        Cut::Plane { origin: [at, 0.0, 0.0], normal: [1.0, 0.0, 0.0] }
+    }
+
+    fn close(got: P3, want: P3) {
+        assert!(distance(got, want) < 1e-6, "得到 {got:?}，應為 {want:?}");
+    }
+
+    #[test]
+    fn load_replaces_the_model_only_on_success() {
+        let mut s = scene(BEAM);
+        s.cut(x(30.0)).unwrap();
+        assert!(s.load("壞掉").is_err());
+        assert_eq!((s.parts.len(), s.cuts.len()), (2, 1), "失敗時維持原狀");
+        assert!(s.load(SHAFT).unwrap().is_empty());
+        assert_eq!((s.parts.len(), s.cuts.len(), s.can_undo()), (1, 0, false));
+        assert_eq!(s.step, SHAFT);
+    }
+
+    #[test]
+    fn cut_records_only_what_changed() {
+        let mut s = scene(BEAM);
+        s.pick(&Ray { origin: [50.0, 10.0, 99.0], direction: DOWN }, false);
+        assert!(!s.cut(x(500.0)).unwrap());
+        assert_eq!((s.cuts.len(), s.selection.len()), (0, 1));
+        assert!(s.cut(x(30.0)).unwrap());
+        assert_eq!((s.parts.len(), s.cuts.len(), s.selection.len()), (2, 1, 0));
+        assert!(s.cut(Cut::Plane { origin: [0.0; 3], normal: [0.0; 3] }).is_err());
+        assert_eq!(s.cuts.len(), 1);
+    }
+
+    #[test]
+    fn split_cuts_every_part() {
+        let mut s = scene(BEAM);
+        s.cut(x(30.0)).unwrap();
+        let parts = s.split(Cut::Plane { origin: [0.0, 5.0, 0.0], normal: [0.0, 1.0, 0.0] }).unwrap();
+        assert_eq!((parts.len(), s.parts.len()), (4, 2));
+        // 只碰到其中一塊時，另一塊不動。
+        assert_eq!(s.split(x(60.0)).unwrap().len(), 3);
+        assert!(s.split(Cut::Face { point: [1.0, 1.0, 1.0] }).is_err(), "不在面上");
+        assert_eq!(s.split(Cut::EdgePoint { point: TOP }).unwrap().len(), 2, "不是切體的步驟");
+    }
+
+    #[test]
+    fn check_edge_point_wants_a_new_point_on_an_edge() {
+        let mut s = scene(BEAM);
+        assert!(s.check_edge_point([40.0, 0.0, 0.0]).is_ok());
+        assert!(s.check_edge_point(TOP).is_err());
+        assert!(s.check_edge_point([0.0; 3]).is_err(), "已經是頂點");
+        s.cut(Cut::EdgePoint { point: [40.0, 0.0, 0.0] }).unwrap();
+        assert!(s.check_edge_point([40.0, 0.0, 0.0]).is_err());
+    }
+
+    #[test]
+    fn draw_line_marks_one_face() {
+        let s = scene(BEAM);
+        let (from, to) = ([30.0, 0.0, 10.0], [60.0, 20.0, 10.0]);
+        let parts = s.draw_line(from, to).unwrap();
+        assert_eq!((parts.len(), parts[0].solid.faces().len(), parts[0].lines.len()), (1, 7, 1));
+        assert!(s.draw_line(from, from).is_err(), "太近");
+        assert!(s.draw_line(from, [60.0, 0.0, 10.0]).is_err(), "沿著原有的邊");
+        assert!(s.draw_line(from, [60.0, 20.0, 0.0]).is_err(), "不在同一個面上");
+    }
+
+    /// 曲面上沒有平面法線，要由弦或顯示網格決定線的方向。
+    #[test]
+    fn draw_line_works_on_a_cylinder() {
+        let mut s = scene(SHAFT);
+        s.cut(x(0.0)).unwrap();
+        s.cut(Cut::Plane { origin: [0.0; 3], normal: [0.0, 1.0, 0.0] }).unwrap();
+        // 上緣到下緣的直線，以及兩側之間的弧。
+        let c = 20.0 * 0.5f64.sqrt();
+        for (from, to) in [([c, c, 0.0], [c, c, 60.0]), ([20.0, 0.0, 30.0], [0.0, 20.0, 30.0])] {
+            let before: usize = s.parts.iter().map(|p| p.solid.faces().len()).sum();
+            let after: usize = s.draw_line(from, to).unwrap().iter().map(|p| p.solid.faces().len()).sum();
+            assert_eq!(after, before + 1, "{from:?}");
+        }
+    }
+
+    #[test]
+    fn points_are_the_edge_points_only() {
+        let mut s = scene(BEAM);
+        s.cut(x(30.0)).unwrap();
+        s.cut(Cut::EdgePoint { point: [40.0, 0.0, 0.0] }).unwrap();
+        assert_eq!(s.points().collect::<Vec<_>>(), [[40.0, 0.0, 0.0]]);
+    }
+
+    #[test]
+    fn tolerance_and_diagonal_follow_the_size() {
+        let s = scene(BEAM);
+        let d = (100.0f64.powi(2) + 20.0f64.powi(2) + 10.0f64.powi(2)).sqrt();
+        assert!((s.diagonal() - d).abs() < 1e-6 && (s.tolerance() - 1e-6 * d).abs() < 1e-12);
+        assert_eq!((Scene::default().diagonal(), Scene::default().tolerance()), (1.0, 1e-6));
+    }
+
+    #[test]
+    fn face_at_and_edge_at_find_by_position() {
+        let mut s = scene(BEAM);
+        s.cut(x(30.0)).unwrap();
+        let (part, f) = face(&s, [80.0, 10.0, 10.0]);
+        assert!(s.parts[part].solid.face_contains(f, [31.0, 1.0, 10.0], 1e-6));
+        assert!(s.face_at([50.0, 10.0, 5.0]).is_none(), "在實體內部");
+        let (part, e) = s.edge_at([80.0, 0.0, 0.0]).unwrap();
+        assert!((s.parts[part].solid.edge_length(e) - 70.0).abs() < 1e-6);
+        assert!(s.edge_at(TOP).is_none());
+    }
+
+    #[test]
+    fn thickness_at_measures_to_the_other_side() {
+        let s = scene(BEAM);
+        for (at, want) in [(TOP, 10.0), ([50.0, 0.0, 5.0], 20.0), ([0.0, 10.0, 5.0], 100.0)] {
+            assert!((s.thickness_at(face(&s, at)).unwrap() - want).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn point_on_lies_on_the_face() {
+        let s = scene(BEAM);
+        let id = face(&s, TOP);
+        let p = s.point_on(id).unwrap();
+        assert!(p[2] == 10.0 && s.face_at(p) == Some(id));
+    }
+
+    #[test]
+    fn successors_leave_other_faces_alone() {
+        let mut s = scene(BEAM);
+        let old = s.parts.clone();
+        let (top, left) = (face(&s, TOP), face(&s, [0.0, 10.0, 5.0]));
+        s.cut(x(30.0)).unwrap();
+        assert_eq!(s.successors(&old, top).len(), 2);
+        assert_eq!(s.successors(&old, left), [face(&s, [0.0, 10.0, 5.0])]);
+    }
+
+    #[test]
+    fn undo_goes_back_one_step() {
+        let mut s = scene(BEAM);
+        assert!(!s.can_undo());
+        s.undo();
+        assert_eq!(s.parts.len(), 1, "沒有可以復原的也不能當掉");
+        s.cut(x(30.0)).unwrap();
+        s.cut(x(60.0)).unwrap();
+        s.undo();
+        assert_eq!((s.parts.len(), s.cuts.as_slice(), s.can_undo()), (2, [x(30.0)].as_slice(), true));
+        s.undo();
+        assert!(s.parts.len() == 1 && !s.can_undo());
+    }
+
+    #[test]
+    fn bounds_cover_all_parts() {
+        let mut s = scene(BEAM);
+        s.cut(x(30.0)).unwrap();
+        let [lo, hi] = s.bounds().unwrap();
+        close(lo, [0.0; 3]);
+        close(hi, [100.0, 20.0, 10.0]);
+        assert!(Scene::default().bounds().is_none());
+    }
+
+    #[test]
+    fn pick_selects_toggles_and_clears() {
+        let mut s = scene(BEAM);
+        let down = Ray { origin: [50.0, 10.0, 99.0], direction: DOWN };
+        let side = Ray { origin: [50.0, -9.0, 5.0], direction: [0.0, 1.0, 0.0] };
+        s.pick(&down, false);
+        assert_eq!(s.selection.len(), 1);
+        assert_eq!((s.selection[0].id, s.selection[0].normal), (face(&s, TOP), [0.0, 0.0, 1.0]));
+        close(s.selection[0].point, TOP);
+        s.pick(&side, true);
+        assert_eq!(s.selection.len(), 2);
+        s.pick(&down, true);
+        assert_eq!(s.selection.iter().map(|s| s.id).collect::<Vec<_>>(), [face(&s, [50.0, 0.0, 5.0])]);
+        s.pick(&Ray { origin: [500.0, 0.0, 99.0], direction: DOWN }, false);
+        assert!(s.selection.is_empty(), "點空白處取消選取");
+    }
+
+    #[test]
+    fn cut_along_selection_needs_one_extendable_face() {
+        let mut s = scene(SHAFT);
+        assert_eq!(s.cut_along_selection(), None);
+        s.pick(&Ray { origin: [15.0, 3.0, 99.0], direction: DOWN }, false);
+        let Some(Cut::Plane { origin, normal }) = s.cut_along_selection() else { panic!("階梯面是平面") };
+        close(origin, [15.0, 3.0, 60.0]);
+        close(normal, [0.0, 0.0, 1.0]);
+        s.pick(&Ray { origin: [99.0, 0.0, 90.0], direction: [-1.0, 0.0, 0.0] }, false);
+        assert!(matches!(s.cut_along_selection(), Some(Cut::Face { point }) if (point[0].hypot(point[1]) - 12.0).abs() < 1e-6));
+        s.pick(&Ray { origin: [15.0, 3.0, 99.0], direction: DOWN }, true);
+        assert_eq!(s.cut_along_selection(), None, "選了兩個面");
+    }
+
+    #[test]
+    fn face_kind_of_planes_and_cylinders() {
+        let s = scene(SHAFT);
+        assert_eq!(s.face_kind(face(&s, [1.0, 1.0, 0.0])), FaceKind::Plane);
+        assert_eq!(s.face_kind(face(&s, [12.0, 16.0, 30.0])), FaceKind::Cylinder);
+    }
+
+    #[test]
+    fn drawing_colours_selected_and_shell_faces() {
+        let mut s = scene(BEAM);
+        s.pick(&Ray { origin: [50.0, 10.0, 99.0], direction: DOWN }, false);
+        let d = s.drawing(&[face(&s, TOP), face(&s, [50.0, 0.0, 5.0])]);
+        assert_eq!((d.surface.len(), d.lines.len()), (12 * 3, 12 * 2));
+        let count = |c: [u8; 3]| d.surface.iter().filter(|v| v.color[..3] == c).count();
+        assert_eq!([SELECTED, SHELL, PALETTE[0]].map(count), [6, 6, 24], "選取的顏色優先");
+    }
+
+    #[test]
+    fn part_new_collects_what_the_interface_needs() {
+        let p = Part::new(Solid::block([0.0; 3], [2.0, 3.0, 4.0]).unwrap(), 0.1).unwrap();
+        assert!((p.volume - 24.0).abs() < 1e-6 && p.meshable.is_ok() && p.lines.is_empty());
+        assert_eq!(p.mesh.edges.len(), 12);
+        assert!(scene(SHAFT).parts[0].meshable.is_err());
+    }
+
+    #[test]
+    fn merged_bounds_and_diagonal_of_several_solids() {
+        let solids = [Solid::block([0.0; 3], [1.0; 3]).unwrap(), Solid::block([2.0, -1.0, 0.0], [3.0, 0.0, 6.0]).unwrap()];
+        let [lo, hi] = merged_bounds(&solids).unwrap().unwrap();
+        close(lo, [0.0, -1.0, 0.0]);
+        close(hi, [3.0, 1.0, 6.0]);
+        assert!((diagonal(&solids).unwrap() - 7.0).abs() < 1e-6);
+        assert!(merged_bounds([]).unwrap().is_none());
+        assert_eq!(diagonal([]).unwrap(), 1.0);
+    }
+}

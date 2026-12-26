@@ -117,7 +117,7 @@ pub fn progress(done: f64, left: Duration) -> String {
     format!("計算中… {:.0}%，大約還要 {left}", 100.0 * done)
 }
 
-/// 播放動態結果的時間列。
+/// 播放各個時刻或各段載重的時間列。
 #[derive(Default)]
 pub struct Player {
     /// 正在播放時，已經播到第幾秒。
@@ -151,7 +151,7 @@ impl Player {
                 *shown += 1;
                 self.playing = None;
             }
-            ui.label(format!("t = {:.4} ms", 1e3 * states[*shown].time));
+            ui.label(&states[*shown].title);
             ui.spacing_mut().slider_width = (ui.available_width() - 8.0).max(50.0);
             let slider = ui.add(Slider::new(shown, 0..=last).show_value(false));
             slider.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Slider, true, "時刻"));

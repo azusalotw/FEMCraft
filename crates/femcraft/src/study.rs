@@ -1,8 +1,8 @@
 //! 分析設定：材料、元素、拘束、載重。條件設在幾何面上，求解前才轉到網格，
 //! 所以重切網格不必重新設定。
 
-use crate::{dynamic::{Dynamic, Method}, shell::Shell};
-use fem_core::{Elastic, ElementType, Explicit, History, Load, Model, P3, Result, Solution};
+use crate::{dynamic::{Dynamic, Method}, nonlinear::Nonlinear, shell::Shell};
+use fem_core::{Elastic, ElementType, Explicit, History, Load, Model, P3, Path, Result, Solution, Trial};
 use fem_mesh::HexMesh;
 use serde::{Deserialize, Serialize};
 use std::{sync::mpsc::{Receiver, channel}, time::{Duration, Instant}};
@@ -64,6 +64,8 @@ pub struct Study {
     pub shell: Shell,
     pub conditions: Vec<Condition>,
     pub method: Method,
+    /// 只用在靜力分析。
+    pub nonlinear: Nonlinear,
     pub dynamic: Dynamic,
 }
 
@@ -77,12 +79,22 @@ impl Default for Study {
             shell: Shell::default(),
             conditions: Vec::new(),
             method: Method::default(),
+            nonlinear: Nonlinear::default(),
             dynamic: Dynamic::default(),
         }
     }
 }
 
 impl Study {
+    /// 實體模型要用哪一種求解器。
+    pub fn analysis(&self) -> Result<Analysis> {
+        Ok(match self.method {
+            Method::Explicit => Analysis::Explicit(self.dynamic.settings()),
+            Method::Static if self.nonlinear.active() => Analysis::Nonlinear(self.nonlinear.settings()?),
+            Method::Static => Analysis::Linear,
+        })
+    }
+
     /// 實體模型。
     pub fn model(&self, mesh: &HexMesh, element: ElementType) -> Result<Model> {
         let mut m = Model::new(mesh.mesh.clone(), Elastic::new(self.e, self.nu)?, element);
@@ -109,28 +121,42 @@ impl Study {
     }
 }
 
+pub enum Analysis {
+    Linear,
+    Nonlinear(fem_core::Nonlinear),
+    Explicit(Explicit),
+}
+
 /// 背景計算沒有回傳就結束時的說明。
 pub const STOPPED: &str = "計算中途停止，可能是記憶體不足。請加大元素再試";
 
 pub enum Outcome {
     Static(Solution),
+    Nonlinear(Path),
     Explicit(History),
 }
 
 pub enum Update {
     /// 完成的比例，以及估計還要多久。只有 explicit 會回報。
     Progress(f64, Duration),
+    /// 非線性分析的進度。
+    Loading(Trial),
     Done(Result<Outcome>),
 }
 
-/// 在背景求解，介面才不會卡住。有 `explicit` 時做動態分析，否則做靜力分析。
-/// 每次有新消息就呼叫 `wake`。丟掉接收端，動態分析就會停止。
-pub fn solve(model: Model, explicit: Option<Explicit>, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Update> {
+/// 在背景求解，介面才不會卡住。每次有新消息就呼叫 `wake`。
+/// 丟掉接收端，非線性與動態分析就會停止。
+pub fn solve(model: Model, analysis: Analysis, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Update> {
     let (send, receive) = channel();
     std::thread::spawn(move || {
-        let answer = match explicit {
-            None => model.solve().map(Outcome::Static),
-            Some(settings) => {
+        let answer = match analysis {
+            Analysis::Linear => model.solve().map(Outcome::Static),
+            Analysis::Nonlinear(settings) => model.solve_nonlinear(&settings, |trial| {
+                let wanted = send.send(Update::Loading(trial)).is_ok();
+                wake();
+                wanted
+            }).map(Outcome::Nonlinear),
+            Analysis::Explicit(settings) => {
                 let start = Instant::now();
                 model.solve_explicit(&settings, |p| {
                     let done = p.step as f64 / p.steps as f64;

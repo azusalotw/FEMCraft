@@ -3,7 +3,7 @@
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
-use crate::{dynamic::{Dynamic, Method}, scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
+use crate::{dynamic::{Dynamic, Method}, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
@@ -13,7 +13,8 @@ use std::path::Path;
 /// 2：加入動態分析，舊版會把它當成靜力分析。
 /// 3：加入殼元素。沒用到殼的檔案仍存成 2，只支援 2 的版本也能開。
 /// 4：切割步驟加入邊上的點與面上的線。沒用到時仍存成 2 或 3。
-const FORMAT: u32 = 4;
+/// 5：加入塑性與大變形，舊版會把它們忽略掉。沒用到時仍存成 2 到 4。
+const FORMAT: u32 = 5;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -39,6 +40,8 @@ pub struct Project {
     method: Method,
     #[serde(default)]
     dynamic: Dynamic,
+    #[serde(default)]
+    nonlinear: Nonlinear,
     conditions: Vec<SavedCondition>,
     size: f64,
     edges: Vec<SavedEdge>,
@@ -81,7 +84,7 @@ impl Project {
             || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
         let uses_lines = scene.cuts.iter().any(|c| matches!(c, Cut::EdgePoint { .. } | Cut::FaceLine { .. }));
         Self {
-            format: if uses_lines { FORMAT } else if uses_shell { 3 } else { 2 },
+            format: if study.nonlinear.active() { FORMAT } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
@@ -96,6 +99,7 @@ impl Project {
             }),
             method: study.method,
             dynamic: study.dynamic,
+            nonlinear: study.nonlinear.clone(),
             conditions: study.conditions.iter().map(|c| SavedCondition {
                 kind: c.kind,
                 faces: points(&c.faces),
@@ -158,7 +162,7 @@ impl Project {
             outer: s.outer,
             faces: s.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
         });
-        let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic };
+        let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic, nonlinear: self.nonlinear.clone() };
         Ok((scene, study, Seeds { size: self.size, edges, points: Vec::new() }, missing))
     }
 }
@@ -189,6 +193,7 @@ mod tests {
             ],
             method: Method::Explicit,
             dynamic: Dynamic { density: 2700.0, duration: 0.25, gradual: true },
+            nonlinear: Nonlinear { plastic: true, table: vec![[110.0, 0.0], [150.0, 0.05], [160.0, 0.2]], large: true, increments: 7 },
             ..Default::default()
         };
         assert_eq!(study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [8, 4]);
@@ -200,6 +205,7 @@ mod tests {
     #[test]
     fn shells_are_saved_without_breaking_old_files() {
         let (scene, mut study, seeds) = shaft();
+        study.nonlinear = Nonlinear::default();
         let old = Project::capture(&scene, &study, &seeds);
         assert_eq!(old.format, 2);
         assert!(!serde_json::to_string(&old).unwrap().contains("shell"));
@@ -226,6 +232,7 @@ mod tests {
         assert_eq!(scene2.cuts, scene.cuts);
         assert_eq!((study2.e, study2.nu, study2.element), (study.e, study.nu, study.element));
         assert_eq!((study2.method, study2.dynamic), (study.method, study.dynamic));
+        assert_eq!(study2.nonlinear, study.nonlinear);
         assert_eq!(study2.conditions, study.conditions);
         // 共用的邊可能記到相鄰的另一塊，切出的網格必須相同。
         let mesh = |s: &Scene, seeds: &Seeds| {
@@ -235,16 +242,26 @@ mod tests {
         assert!(mesh(&scene, &seeds) == mesh(&scene2, &seeds2));
     }
 
-    /// 格式 1 沒有動態分析的欄位，要讀成靜力分析。
+    /// 格式 1 沒有動態分析和非線性的欄位，要讀成線性靜力分析。
     #[test]
     fn older_files_are_static() {
         let (scene, study, seeds) = shaft();
         let mut json = serde_json::to_value(Project::capture(&scene, &study, &seeds)).unwrap();
         let fields = json.as_object_mut().unwrap();
         fields["format"] = 1.into();
-        assert!(fields.remove("method").is_some() && fields.remove("dynamic").is_some());
+        assert!(fields.remove("method").is_some() && fields.remove("dynamic").is_some() && fields.remove("nonlinear").is_some());
         let old = Project::read(json.to_string().as_bytes()).unwrap();
         assert_eq!((old.method, old.dynamic), (Method::Static, Dynamic::default()));
+        assert_eq!(old.nonlinear, Nonlinear::default());
+    }
+
+    /// 只有用到塑性或大變形時，舊版才會算錯，才需要擋下舊版。
+    #[test]
+    fn linear_projects_stay_readable_by_older_versions() {
+        let (scene, mut study, seeds) = shaft();
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
+        study.nonlinear = Nonlinear::default();
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 2);
     }
 
     /// 點、線、沿線切體都要能存檔重做；條件跟著面走，復原也一樣。

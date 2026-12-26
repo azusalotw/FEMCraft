@@ -165,6 +165,8 @@ impl Results {
         self.values = match self.field {
             Field::Mises => self.solution.corner_stress.iter().map(|e| e.map(|c| mises(&c[side]))).collect(),
             Field::Stress(i) => self.solution.corner_stress.iter().map(|e| e.map(|c| c[side][i])).collect(),
+            // 殼目前沒有塑性，選單裡也沒有這一項。
+            Field::Plastic => vec![[0.0; 4]; mesh.mesh.quads.len()],
             Field::Displacement => mesh.mesh.quads.iter().map(|q| q.map(|n| length(&self.solution.displacement[n]))).collect(),
         };
         self.range = contour::range(self.values.as_flattened());

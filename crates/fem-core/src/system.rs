@@ -13,7 +13,7 @@ pub fn solve(n: usize, triplets: Vec<Triplet<usize, usize, f64>>, rhs: &Mat<f64>
 }
 
 /// 殘差要小，而且以剛度對角線衡量，剛體運動造成的假位移不能蓋過實際變形。
-fn trustworthy(k: &SparseColMat<usize, f64>, x: &Mat<f64>, rhs: &Mat<f64>) -> bool {
+pub fn trustworthy(k: &SparseColMat<usize, f64>, x: &Mat<f64>, rhs: &Mat<f64>) -> bool {
     let n = x.nrows();
     let (mut ax, mut diagonal) = (vec![0.0; n], vec![0.0; n]);
     for t in k.triplet_iter() {

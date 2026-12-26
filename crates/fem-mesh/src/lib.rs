@@ -55,11 +55,13 @@ pub struct Seeds {
     pub size: f64,
     /// 指定 (塊, 邊) 切幾份。和它平行、對應的邊會跟著一樣。
     pub edges: BTreeMap<(usize, usize), usize>,
+    /// 邊上的點，這些位置一定要有節點。
+    pub points: Vec<P3>,
 }
 
 impl Seeds {
     pub fn size(size: f64) -> Self {
-        Self { size, edges: BTreeMap::new() }
+        Self { size, edges: BTreeMap::new(), points: Vec::new() }
     }
 }
 

@@ -122,3 +122,27 @@ fn stress_concentration_of_a_plate_in_tension() {
     // 應力在元素中心，離孔邊半個元素，會偏低。
     assert!(peak / pull < kt && peak / pull > 0.88 * kt, "{} 應略小於 {kt}", peak / pull);
 }
+
+/// 邊上的點、面上的線：節點要落在點上，相鄰的面仍然共用節點。
+#[test]
+fn points_and_lines_shape_the_shell_mesh() {
+    let beam = load("beam");
+    let up = |parts: &[Solid]| faces(parts, |p, _| (p[2] - 10.0).abs() < 1e-9);
+    let top = up(std::slice::from_ref(&beam))[0].1;
+    let plane = CutPlane::through([30.0, 0.0, 10.0], [60.0, 20.0, 10.0], [30.0, 0.0, 0.0]).unwrap();
+    let parts = [beam.split_face(top, plane).unwrap()];
+    let halves = up(&parts);
+    assert_eq!(halves.len(), 2);
+    let mut seeds = Seeds::size(4.0);
+    // 對邊的點位置不同，也有一點在線上。
+    seeds.points = vec![[13.0, 0.0, 10.0], [21.0, 20.0, 10.0], [45.0, 10.0, 10.0]];
+    let m = shell_mesh(&[&parts[0]], &halves, &seeds).unwrap();
+    near(area(&m), 2000.0, 1e-9);
+    assert!(m.worst().0 > 0.3, "{}", m.worst().0);
+    for p in seeds.points.iter().chain(&[[30.0, 0.0, 10.0], [60.0, 20.0, 10.0]]) {
+        assert!(m.mesh.nodes.iter().any(|q| fem_geom::distance(*q, *p) < 1e-6), "{p:?}");
+    }
+    // 線上的節點由兩個面共用。
+    let shared = m.face_nodes(halves[0]).into_iter().filter(|n| m.face_nodes(halves[1]).contains(n)).count();
+    assert!(shared > 5, "{shared}");
+}

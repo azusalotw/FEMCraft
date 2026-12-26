@@ -1,10 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 fn main() -> eframe::Result {
-    let options = eframe::NativeOptions {
+    #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
+    let mut options = eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default().with_title("FEMCraft").with_inner_size([1280.0, 800.0]),
         ..Default::default()
     };
+    // 內建選單的「結束」（⌘Q）會直接終止程式，來不及提醒存檔。拿掉選單，改由視窗處理 ⌘Q。
+    #[cfg(target_os = "macos")]
+    {
+        use winit::platform::macos::EventLoopBuilderExtMacOS;
+        options.event_loop_builder = Some(Box::new(|builder| {
+            builder.with_default_menu(false);
+        }));
+    }
     // 可以在命令列直接給 STEP 檔。
     let file = std::env::args_os().nth(1);
     eframe::run_native("FEMCraft", options, Box::new(move |cc| {

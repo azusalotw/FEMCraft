@@ -12,7 +12,8 @@ use std::path::Path;
 /// 格式改到舊版讀不懂時加一。
 /// 2：加入動態分析，舊版會把它當成靜力分析。
 /// 3：加入殼元素。沒用到殼的檔案仍存成 2，只支援 2 的版本也能開。
-const FORMAT: u32 = 3;
+/// 4：切割步驟加入邊上的點與面上的線。沒用到時仍存成 2 或 3。
+const FORMAT: u32 = 4;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -78,8 +79,9 @@ impl Project {
         let points = |faces: &[_]| faces.iter().filter_map(|&f| scene.point_on(f)).collect();
         let uses_shell = study.element == study::Element::S4R || !study.shell.faces.is_empty()
             || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
+        let uses_lines = scene.cuts.iter().any(|c| matches!(c, Cut::EdgePoint { .. } | Cut::FaceLine { .. }));
         Self {
-            format: if uses_shell { FORMAT } else { 2 },
+            format: if uses_lines { FORMAT } else if uses_shell { 3 } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
@@ -157,7 +159,7 @@ impl Project {
             faces: s.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
         });
         let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic };
-        Ok((scene, study, Seeds { size: self.size, edges }, missing))
+        Ok((scene, study, Seeds { size: self.size, edges, points: Vec::new() }, missing))
     }
 }
 
@@ -190,7 +192,7 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [8, 4]);
-        let seeds = Seeds { size: 4.0, edges: [((0, 0), 6), ((5, 2), 4)].into() };
+        let seeds = Seeds { edges: [((0, 0), 6), ((5, 2), 4)].into(), ..Seeds::size(4.0) };
         (scene, study, seeds)
     }
 
@@ -243,6 +245,59 @@ mod tests {
         assert!(fields.remove("method").is_some() && fields.remove("dynamic").is_some());
         let old = Project::read(json.to_string().as_bytes()).unwrap();
         assert_eq!((old.method, old.dynamic), (Method::Static, Dynamic::default()));
+    }
+
+    /// 點、線、沿線切體都要能存檔重做；條件跟著面走，復原也一樣。
+    #[test]
+    fn points_and_lines_are_saved_and_undone() {
+        let mut scene = Scene::default();
+        scene.load(include_str!("../../fem-geom/tests/data/beam.step")).unwrap();
+        let top = scene.face_at([50.0, 10.0, 10.0]).unwrap();
+        let whole = scene.parts.clone();
+        let (from, to) = ([30.0, 0.0, 10.0], [60.0, 20.0, 10.0]);
+        assert!(scene.cut(Cut::EdgePoint { point: [50.0, 10.0, 10.0] }).is_err(), "不在邊上");
+        assert!(scene.cut(Cut::EdgePoint { point: from }).unwrap());
+        assert!(scene.cut(Cut::EdgePoint { point: from }).is_err(), "重複的點");
+        assert!(scene.cut(Cut::EdgePoint { point: to }).unwrap());
+        assert!(scene.cut(Cut::FaceLine { from: [0.0, 0.0, 10.0], to: [100.0, 0.0, 10.0] }).is_err(), "沿著原有的邊");
+        assert!(scene.cut(Cut::FaceLine { from, to }).unwrap());
+        assert_eq!(scene.parts[0].solid.faces().len(), 7);
+        assert_eq!(scene.successors(&whole, top).len(), 2);
+
+        let bytes = serde_json::to_vec(&Project::capture(&scene, &Study::default(), &Seeds::size(5.0))).unwrap();
+        let project = Project::read(&bytes).unwrap();
+        assert_eq!(project.format, 4);
+        let (again, _, _, missing) = project.restore().unwrap();
+        assert_eq!((missing, &again.cuts), (0, &scene.cuts));
+        assert_eq!(again.points().collect::<Vec<_>>(), [from, to]);
+
+        let line = (0..scene.parts[0].solid.edges().len()).find_map(|e| scene.parts[0].solid.line_plane(e)).unwrap();
+        assert!(scene.cut(Cut::Plane { origin: line.origin, normal: line.normal }).unwrap());
+        assert_eq!(scene.parts.len(), 2);
+        assert!(scene.parts.iter().all(|p| p.meshable.is_ok()));
+        for _ in 0..4 {
+            scene.undo();
+        }
+        assert_eq!((scene.points().count(), scene.parts[0].solid.faces().len(), scene.can_undo()), (0, 6, false));
+    }
+
+    /// 圓柱面上也能畫線：沿軸向和沿圓周各一條。
+    #[test]
+    fn lines_on_a_cylinder() {
+        let mut scene = Scene::default();
+        scene.load(include_str!("../../fem-geom/tests/data/shaft.step")).unwrap();
+        for normal in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+            scene.cut(Cut::Plane { origin: [0.0; 3], normal }).unwrap();
+        }
+        let count = |s: &Scene| s.parts.iter().map(|p| p.solid.faces().len()).sum::<usize>();
+        let before = count(&scene);
+        // 大圓柱半徑由頂點量出，不寫死。
+        let r = scene.parts.iter().flat_map(|p| p.solid.vertices()).map(|v| v[0].hypot(v[1])).fold(0.0, f64::max);
+        let d = r / 2f64.sqrt();
+        scene.cut(Cut::FaceLine { from: [r, 0.0, 20.0], to: [0.0, r, 20.0] }).unwrap();
+        assert_eq!(count(&scene), before + 1);
+        scene.cut(Cut::FaceLine { from: [d, d, 0.0], to: [d, d, 20.0] }).unwrap();
+        assert_eq!(count(&scene), before + 2);
     }
 
     #[test]

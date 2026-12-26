@@ -96,6 +96,16 @@ pub fn curve(solid: &Solid, d: &Divisions, e: OrientedEdge) -> Vec<P3> {
     p
 }
 
+/// 幾條相對的邊的平均參數。共用的面在兩塊各算一次，只能用那個面自己的邊，結果才會一樣。
+pub fn average(d: &Divisions, edges: &[OrientedEdge]) -> Vec<f64> {
+    let mut t = d.positions(edges[0]);
+    for e in &edges[1..] {
+        t.iter_mut().zip(d.positions(*e)).for_each(|(a, b)| *a += b);
+    }
+    t.iter_mut().for_each(|a| *a /= edges.len() as f64);
+    t
+}
+
 pub fn blocks(solid: &Solid, shape: &Shape, d: &Divisions) -> Vec<Lattice> {
     match shape {
         Shape::Block(b) => vec![block(solid, b, d)],
@@ -107,17 +117,19 @@ pub fn blocks(solid: &Solid, shape: &Shape, d: &Divisions) -> Vec<Lattice> {
 const SIDE: [[usize; 2]; 3] = [[5, 3], [2, 4], [0, 1]];
 
 fn block(solid: &Solid, b: &Block, d: &Divisions) -> Lattice {
-    let t: [Vec<f64>; 3] = std::array::from_fn(|a| d.positions(b.edges[a][0]));
+    let t: [Vec<f64>; 3] = std::array::from_fn(|a| average(d, &b.edges[a]));
     let edges = b.edges.map(|axis| axis.map(|e| curve(solid, d, e)));
     let faces = SIDE.map(|s| s.map(|f| b.faces[f]));
     let sheets = std::array::from_fn(|axis| std::array::from_fn(|side| {
         let [u, v] = others(axis);
         // 沿 `along` 的邊：兩個位元是另外兩軸由小到大各在哪一側。
-        let edge = |along: usize, other: usize, s: usize| {
+        let at = |along: usize, other: usize, s: usize| {
             let bit = |ax: usize, s: usize| if others(along)[0] == ax { s } else { 2 * s };
-            edges[along][bit(axis, side) + bit(other, s)].as_slice()
+            bit(axis, side) + bit(other, s)
         };
-        sheet(Some((solid, faces[axis][side])), [edge(u, v, 0), edge(u, v, 1)], [edge(v, u, 0), edge(v, u, 1)], &t[u], &t[v])
+        let edge = |along: usize, other: usize, s: usize| edges[along][at(along, other, s)].as_slice();
+        let t = |along: usize, other: usize| average(d, &[0, 1].map(|s| b.edges[along][at(along, other, s)]));
+        sheet(Some((solid, faces[axis][side])), [edge(u, v, 0), edge(u, v, 1)], [edge(v, u, 0), edge(v, u, 1)], &t(u, v), &t(v, u))
     }));
     Lattice::fill(&sheets, &t, faces.map(|f| f.map(Some)))
 }
@@ -136,12 +148,13 @@ fn prism(solid: &Solid, p: &Prism, d: &Divisions) -> Vec<Lattice> {
     let n = p.bottom.len();
     let prev = |i: usize| (i + n - 1) % n;
     let next = |i: usize| (i + 1) % n;
-    let tw = d.positions(p.sides[0]);
+    let tw = average(d, &p.sides);
     let k_top = tw.len() - 1;
     let upright: Vec<Vec<P3>> = p.sides.iter().map(|&e| curve(solid, d, e)).collect();
     let sides: Vec<Sheet> = (0..n).map(|i| {
         let (b, t) = (curve(solid, d, p.bottom[i]), curve(solid, d, p.top[i]));
-        sheet(Some((solid, p.side_faces[i])), [&b, &t], [&upright[i], &upright[next(i)]], &d.positions(p.bottom[i]), &tw)
+        sheet(Some((solid, p.side_faces[i])), [&b, &t], [&upright[i], &upright[next(i)]],
+            &average(d, &[p.bottom[i], p.top[i]]), &average(d, &[p.sides[i], p.sides[next(i)]]))
     }).collect();
     let middle: Vec<usize> = (0..n).map(|i| d.halves(p.bottom[i])[0]).collect();
 

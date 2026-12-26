@@ -21,6 +21,10 @@ pub enum Error {
     NoSolid,
     #[error("平面的法線長度不能是 0")]
     ZeroNormal,
+    #[error("{0}")]
+    Input(&'static str),
+    #[error("這條線延伸後會切到面的其他地方，請先切割實體，讓這個面沒有孔或凹角")]
+    ExtraLine,
     #[error("幾何核心拒絕了這個操作：{0}")]
     Kernel(String),
 }
@@ -251,6 +255,81 @@ impl Solid {
     /// 點是否在面上（含邊界），`tol` 是容許距離。
     pub fn face_contains(&self, face: usize, point: P3, tol: f64) -> bool {
         k::query::Query::of(&self.body).face_contains(face, v(point), tol)
+    }
+
+    /// 點在邊上的弧長比例（0 到 1）；離邊超過 `tol` 時沒有答案。
+    pub fn edge_fraction(&self, edge: usize, point: P3, tol: f64) -> Option<f64> {
+        if self.edge_distance(edge, point)? > tol {
+            return None;
+        }
+        // 在折線上找最近的一段，再換算成弧長比例。
+        let (mut total, mut best) = (0.0, (f64::INFINITY, 0.0));
+        for w in self.edge_samples(edge).windows(2) {
+            let (along, to) = (sub(w[1], w[0]), sub(point, w[0]));
+            let len = dot(along, along).sqrt();
+            let t = (dot(to, along) / (len * len)).clamp(0.0, 1.0);
+            let d = distance(point, std::array::from_fn(|i| w[0][i] + t * along[i]));
+            if d < best.0 {
+                best = (d, total + t * len);
+            }
+            total += len;
+        }
+        Some(best.1 / total)
+    }
+
+    /// 在一個面上畫線，把它分成兩個面。線由 `cut` 平面和面的交線決定；實體的形狀不變。
+    pub fn split_face(&self, face: usize, cut: CutPlane) -> Result<Solid> {
+        let (body, from) = k::split_faces_with_map(&self.body, &[face], &k::SplitTool::Plane(cut.to_kernel())).map_err(kernel)?;
+        let out = Self::from_body(self.name.clone(), body)?;
+        // 平面是無限延伸的，遇到有孔或凹進去的面會在別處多切一刀，那不是使用者畫的線。
+        // 只畫一條線時，新的兩個面之間剛好有一條邊。
+        let lines = (0..out.edges.len())
+            .filter(|&e| matches!(out.edge_faces(e)[..], [a, b] if from[a] == face && from[b] == face))
+            .count();
+        if lines != 1 || out.faces.len() != self.faces.len() + 1 {
+            return Err(Error::ExtraLine);
+        }
+        Ok(out)
+    }
+
+    /// 使用某條邊的面。
+    pub fn edge_faces(&self, edge: usize) -> Vec<usize> {
+        (0..self.faces.len()).filter(|&f| self.faces[f].loops.iter().flatten().any(|e| e.edge == edge)).collect()
+    }
+
+    /// 平面的單位法線（方向不定）；不是平面時沒有答案。
+    pub fn plane_normal(&self, face: usize) -> Option<P3> {
+        let f = &self.faces[face];
+        if f.kind != FaceKind::Plane {
+            return None;
+        }
+        let mut ring = Vec::new();
+        for e in f.loops.first()? {
+            let mut p = self.edge_points(e.edge, &[0.0, 0.25, 0.5, 0.75, 1.0]);
+            if !e.forward {
+                p.reverse();
+            }
+            p.pop();
+            ring.extend(p);
+        }
+        let mut n = [0.0; 3];
+        for w in ring.windows(2).skip(1) {
+            let c = cross(sub(w[0], ring[0]), sub(w[1], ring[0]));
+            (0..3).for_each(|i| n[i] += c[i]);
+        }
+        let len = dot(n, n).sqrt();
+        (len > 0.0).then(|| n.map(|c| c / len))
+    }
+
+    /// 畫在平面上的直線：兩側的面在同一個平面上。沿它並垂直於面的平面，可以把實體切開。
+    pub fn line_plane(&self, edge: usize) -> Option<CutPlane> {
+        let [a, b] = self.edge_faces(edge)[..] else { return None };
+        let (na, nb) = (self.plane_normal(a)?, self.plane_normal(b)?);
+        if !self.edges[edge].straight || dot(na, nb).abs() < 1.0 - 1e-9 {
+            return None;
+        }
+        let [p, q] = self.edges[edge].vertices.map(|v| self.vertices[v]);
+        CutPlane::new(p, cross(sub(q, p), na)).ok()
     }
 
     /// 點到邊的距離。

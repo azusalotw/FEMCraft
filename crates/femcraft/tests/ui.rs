@@ -280,3 +280,42 @@ fn analyse_a_stepped_shaft_and_save_it() {
     h.get_by_label_contains("計算完成");
     shot(&mut h, "shaft-4-result");
 }
+
+/// 同一根方樑改用 S4R：上表面當殼，兩端的面設條件，撓度要和樑理論一致。
+#[test]
+fn analyse_a_shell() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    // 先選動態再換成殼：殼只做靜力分析，動態設定要藏起來。
+    click(&mut h, "動態（explicit）");
+    click(&mut h, "S4R");
+    h.get_by_label("S4R 目前只能做靜力分析");
+    assert!(h.query_by_label("密度").is_none());
+    select(&mut h, &[(740.0, 330.0)]);
+    click(&mut h, "設為殼面");
+    h.get_by_label("已指定 1 個殼面");
+    shot(&mut h, "shell-1-faces");
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "加合力");
+    half_turn(&mut h);
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "固定");
+    h.get_by_label("固定 XYZ 轉角（1 個面）");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    h.get_by_label_contains("個元素");
+    shot(&mut h, "shell-2-mesh");
+    solve(&mut h);
+    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((largest / 0.96 - 1.0).abs() < 0.03, "{done}");
+    shot(&mut h, "shell-3-result");
+    click(&mut h, "內側 SNEG");
+    shot(&mut h, "shell-4-inner");
+
+    // 換回實體元素時，殼的網格與結果都要消失。
+    click(&mut h, "C3D8R");
+    assert!(h.query_by_label("變形放大").is_none());
+    h.get_by_label("還沒切網格");
+}

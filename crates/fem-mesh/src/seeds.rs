@@ -65,6 +65,8 @@ struct Links {
     start: Vec<usize>,
     whole: Groups,
     half: Groups,
+    /// 中點必須有節點的邊。
+    must_split: Vec<usize>,
 }
 
 impl Links {
@@ -80,16 +82,30 @@ impl Links {
     fn half_id(&self, p: usize, e: OrientedEdge, second: bool) -> usize {
         2 * (self.start[p] + e.edge) + usize::from(second == e.forward)
     }
+
+    /// n 邊形從各邊中點分成 n 個四邊形；`ring` 是依序的邊。
+    fn polygon(&mut self, p: usize, ring: &[OrientedEdge]) {
+        let n = ring.len();
+        for i in 0..n {
+            let (before, after) = (self.half_id(p, ring[(i + n - 1) % n], true), self.half_id(p, ring[(i + 1) % n], false));
+            self.half.join(before, after);
+            self.must_split.push(self.start[p] + ring[i].edge);
+        }
+    }
+
+    fn new(solids: &[&Solid]) -> Self {
+        let mut start = vec![0];
+        for s in solids {
+            start.push(start[start.len() - 1] + s.edges().len());
+        }
+        let total = start[solids.len()];
+        Self { start, whole: Groups::new(total), half: Groups::new(2 * total), must_split: Vec::new() }
+    }
 }
 
+/// 實體網格的份數。
 pub fn divide(solids: &[&Solid], shapes: &[Shape], seeds: &Seeds) -> Vec<Divisions> {
-    let mut start = vec![0];
-    for s in solids {
-        start.push(start[start.len() - 1] + s.edges().len());
-    }
-    let total = start[solids.len()];
-    let mut links = Links { start, whole: Groups::new(total), half: Groups::new(2 * total) };
-    let mut must_split = Vec::new();
+    let mut links = Links::new(solids);
     for (p, shape) in shapes.iter().enumerate() {
         match shape {
             Shape::Block(b) => {
@@ -98,17 +114,35 @@ pub fn divide(solids: &[&Solid], shapes: &[Shape], seeds: &Seeds) -> Vec<Divisio
                 }
             }
             Shape::Prism(s) => {
-                let n = s.bottom.len();
-                for i in 0..n {
+                links.polygon(p, &s.bottom);
+                for i in 0..s.bottom.len() {
                     links.same((p, s.bottom[i]), (p, s.top[i]));
                     links.same((p, s.sides[0]), (p, s.sides[i]));
-                    let (before, after) = (links.half_id(p, s.bottom[(i + n - 1) % n], true), links.half_id(p, s.bottom[(i + 1) % n], false));
-                    links.half.join(before, after);
-                    must_split.push(links.start[p] + s.bottom[i].edge);
                 }
             }
         }
     }
+    settle(solids, links, seeds)
+}
+
+/// 面網格的份數；`rings` 是 (塊, 依序的邊)。四邊形的對邊要相同，其他多邊形從中點分開。
+pub fn divide_faces(solids: &[&Solid], rings: &[(usize, Vec<OrientedEdge>)], seeds: &Seeds) -> Vec<Divisions> {
+    let mut links = Links::new(solids);
+    for (p, ring) in rings {
+        if let &[a, b, c, d] = ring.as_slice() {
+            let back = |e: OrientedEdge| OrientedEdge { forward: !e.forward, ..e };
+            links.same((*p, a), (*p, back(c)));
+            links.same((*p, b), (*p, back(d)));
+        } else {
+            links.polygon(*p, ring);
+        }
+    }
+    settle(solids, links, seeds)
+}
+
+/// 加上相鄰塊共用的邊，再決定每一組的份數。
+fn settle(solids: &[&Solid], mut links: Links, seeds: &Seeds) -> Vec<Divisions> {
+    let total = links.start[solids.len()];
     let forward = |edge: usize| OrientedEdge { edge, forward: true };
     for p in 0..solids.len() {
         for q in p + 1..solids.len() {
@@ -124,7 +158,7 @@ pub fn divide(solids: &[&Solid], shapes: &[Shape], seeds: &Seeds) -> Vec<Divisio
     }
 
     let mut split = vec![false; total];
-    for e in must_split {
+    for e in std::mem::take(&mut links.must_split) {
         split[links.whole.root(e)] = true;
     }
     // 每一組取最長的邊，元素才不會大於指定大小；有指定份數時以指定的為準。

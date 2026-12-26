@@ -1,3 +1,5 @@
+//! 實體的六面體網格，以及殼用的四邊形網格（見 `shell_mesh`）。
+//!
 //! 六面體網格（相當於 Abaqus 的 structured 與部分 sweep mesh）。
 //!
 //! 可以切的形狀有兩種：
@@ -10,8 +12,10 @@ mod contact;
 mod grid;
 mod seeds;
 mod shape;
+mod surface;
 
 pub use shape::{Unmeshable, check};
+pub use surface::{FaceId, FaceProblem, ShellMesh, check_face, shell_mesh};
 
 use fem_core::Mesh;
 use fem_geom::{P3, Solid, distance};
@@ -72,6 +76,14 @@ pub enum Error {
     TooMany(usize),
     #[error("第 {} 塊切出來的元素太扭曲，請再切割或改變元素大小", .0 + 1)]
     Distorted(usize),
+    #[error("幾何核心無法處理這個零件：{0}")]
+    Geometry(String),
+    #[error("還沒指定要用殼元素的面")]
+    NoFaces,
+    #[error("第 {} 塊的第 {} 面{}", .0.0 + 1, .0.1 + 1, .1)]
+    Face(FaceId, FaceProblem),
+    #[error("第 {} 塊的第 {} 面和第 {} 塊的第 {} 面是同一個面，只能選一個", .0.0 + 1, .0.1 + 1, .1.0 + 1, .1.1 + 1)]
+    SameFace(FaceId, FaceId),
 }
 
 /// 避免打錯元素大小時把記憶體用光。
@@ -106,7 +118,8 @@ fn build(solids: &[&Solid], shapes: &[Shape], seeds: &Seeds) -> Result<HexMesh, 
         }
     }
     let shortest = grid::shortest_side(&out.mesh);
-    merge_nodes(&mut out.mesh, 1e-3 * shortest);
+    let new_id = merge_nodes(&mut out.mesh.nodes, 1e-3 * shortest);
+    out.mesh.hexes.iter_mut().flatten().for_each(|i| *i = new_id[*i]);
     match out.worst() {
         (q, e) if q <= 0.0 => Err(Error::Distorted(out.element_part[e])),
         _ => Ok(out),
@@ -119,14 +132,14 @@ fn tolerance(s: &Solid) -> f64 {
     1e-6 * v.iter().map(|p| distance(*p, v[0])).fold(1.0, f64::max)
 }
 
-/// 合併重疊的節點，相鄰的塊因此連在一起。
-fn merge_nodes(mesh: &mut Mesh, tol: f64) {
+/// 合併重疊的節點，相鄰的塊因此連在一起。回傳每個舊節點的新編號。
+fn merge_nodes(nodes: &mut Vec<P3>, tol: f64) -> Vec<usize> {
     // 格子比容許值大，只需要看相鄰的格子。
     let cell = 4.0 * tol;
     let key = |p: P3| p.map(|c| (c / cell).floor() as i64);
     let mut cells = HashMap::<[i64; 3], Vec<usize>>::new();
     let mut kept: Vec<P3> = Vec::new();
-    let new_id: Vec<usize> = mesh.nodes.iter().map(|&p| {
+    let new_id = nodes.iter().map(|&p| {
         let k = key(p);
         for dx in -1..=1 {
             for dy in -1..=1 {
@@ -142,6 +155,6 @@ fn merge_nodes(mesh: &mut Mesh, tol: f64) {
         cells.entry(k).or_default().push(kept.len() - 1);
         kept.len() - 1
     }).collect();
-    mesh.nodes = kept;
-    mesh.hexes.iter_mut().flatten().for_each(|i| *i = new_id[*i]);
+    *nodes = kept;
+    new_id
 }

@@ -7,6 +7,7 @@ mod dynamic;
 mod file;
 mod fonts;
 mod scene;
+mod shell;
 mod study;
 mod viewport;
 

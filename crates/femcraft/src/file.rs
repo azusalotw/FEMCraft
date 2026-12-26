@@ -3,7 +3,7 @@
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
-use crate::{dynamic::{Dynamic, Method}, scene::{Cut, Scene}, study::{Condition, Kind, Study}};
+use crate::{dynamic::{Dynamic, Method}, scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
@@ -11,7 +11,8 @@ use std::path::Path;
 
 /// 格式改到舊版讀不懂時加一。
 /// 2：加入動態分析，舊版會把它當成靜力分析。
-const FORMAT: u32 = 2;
+/// 3：加入殼元素。沒用到殼的檔案仍存成 2，只支援 2 的版本也能開。
+const FORMAT: u32 = 3;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -31,6 +32,8 @@ pub struct Project {
     e: f64,
     nu: f64,
     element: Element,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shell: Option<SavedShell>,
     #[serde(default)]
     method: Method,
     #[serde(default)]
@@ -46,6 +49,15 @@ pub struct Project {
 enum Element {
     C3D8,
     C3D8R,
+    S4R,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedShell {
+    thickness: f64,
+    outer: bool,
+    /// 每個面內部的一點。
+    faces: Vec<P3>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,19 +75,28 @@ struct SavedEdge {
 
 impl Project {
     pub fn capture(scene: &Scene, study: &Study, seeds: &Seeds) -> Self {
+        let points = |faces: &[_]| faces.iter().filter_map(|&f| scene.point_on(f)).collect();
+        let uses_shell = study.element == study::Element::S4R || !study.shell.faces.is_empty()
+            || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
         Self {
-            format: FORMAT,
+            format: if uses_shell { FORMAT } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
-                ElementType::C3D8 => Element::C3D8,
-                ElementType::C3D8R { .. } => Element::C3D8R,
+                study::Element::Solid(ElementType::C3D8) => Element::C3D8,
+                study::Element::Solid(ElementType::C3D8R { .. }) => Element::C3D8R,
+                study::Element::S4R => Element::S4R,
             },
+            shell: uses_shell.then(|| SavedShell {
+                thickness: study.shell.thickness,
+                outer: study.shell.outer,
+                faces: points(&study.shell.faces),
+            }),
             method: study.method,
             dynamic: study.dynamic,
             conditions: study.conditions.iter().map(|c| SavedCondition {
                 kind: c.kind,
-                faces: c.faces.iter().filter_map(|&f| scene.point_on(f)).collect(),
+                faces: points(&c.faces),
             }).collect(),
             size: seeds.size,
             edges: seeds.edges.iter().map(|(&(p, e), &count)| SavedEdge {
@@ -126,10 +147,16 @@ impl Project {
         }).filter(|c| !c.faces.is_empty()).collect();
         let edges = self.edges.iter().filter_map(|e| found(scene.edge_at(e.middle)).map(|id| (id, e.count))).collect();
         let element = match self.element {
-            Element::C3D8 => ElementType::C3D8,
-            Element::C3D8R => ElementType::C3D8R,
+            Element::C3D8 => study::Element::Solid(ElementType::C3D8),
+            Element::C3D8R => study::Element::Solid(ElementType::C3D8R),
+            Element::S4R => study::Element::S4R,
         };
-        let study = Study { e: self.e, nu: self.nu, element, conditions, method: self.method, dynamic: self.dynamic };
+        let shell = self.shell.as_ref().map_or_else(Shell::default, |s| Shell {
+            thickness: s.thickness,
+            outer: s.outer,
+            faces: s.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
+        });
+        let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic };
         Ok((scene, study, Seeds { size: self.size, edges }, missing))
     }
 }
@@ -153,7 +180,7 @@ mod tests {
         };
         let study = Study {
             nu: 0.25,
-            element: ElementType::C3D8,
+            element: study::Element::Solid(ElementType::C3D8),
             conditions: vec![
                 Condition { kind: Kind::Fix([true, true, false]), faces: end(0.0) },
                 Condition { kind: Kind::Pressure(3.5), faces: end(120.0) },
@@ -165,6 +192,24 @@ mod tests {
         assert_eq!(study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [8, 4]);
         let seeds = Seeds { size: 4.0, edges: [((0, 0), 6), ((5, 2), 4)].into() };
         (scene, study, seeds)
+    }
+
+    /// 殼面、厚度與固定端都要存下來；沒用到殼的檔案仍是舊格式。
+    #[test]
+    fn shells_are_saved_without_breaking_old_files() {
+        let (scene, mut study, seeds) = shaft();
+        let old = Project::capture(&scene, &study, &seeds);
+        assert_eq!(old.format, 2);
+        assert!(!serde_json::to_string(&old).unwrap().contains("shell"));
+
+        study.element = study::Element::S4R;
+        study.shell = Shell { thickness: 2.5, outer: false, faces: study.conditions[0].faces.clone() };
+        study.conditions[1].kind = Kind::Clamp([true, false, true]);
+        let bytes = serde_json::to_vec(&Project::capture(&scene, &study, &seeds)).unwrap();
+        let (_, study2, _, missing) = Project::read(&bytes).unwrap().restore().unwrap();
+        assert_eq!(missing, 0);
+        assert_eq!((study2.element, &study2.conditions), (study.element, &study.conditions));
+        assert_eq!(study2.shell, study.shell);
     }
 
     #[test]

@@ -53,16 +53,20 @@
 
 載重只會從 0 加到全部，還不能卸載，所以看不到放開後殘留的變形。壓力會跟著變形後的表面轉向，合力的方向不變。
 
+### 和 Abaqus 對照
+
+線性分析已經和 Abaqus 手冊公布的標準題比過（懸臂樑、圓柱屋頂、受壓圓柱、斜板、扭轉樑），做法與數值在 `crates/fem-core/tests/abaqus.rs`。塑性、大變形和動態分析還在等 Abaqus 的實際結果。
+
+自己的模型也能比：切好網格後，在「和 Abaqus 對照」匯出 `.inp`，用 Abaqus 算完，再選 `.dat`（動態分析要先用 `verification/abaqus/odb_to_csv.py` 把 `.odb` 轉成 `.csv`）。程式會在同一個節點、同一個積分點比較位移、反力、應力與塑性應變，列出最大的差和位置。另外準備了 16 題標準比對題，做法見 [verification/abaqus](verification/abaqus/README.md)。
+
 ### 和 Abaqus 不同的地方
 
 - 大變形的塑性用對數應變和乘法分解，Abaqus 是逐段累加應變。金屬的彈性應變很小，兩者結果很接近。
-- 降伏之後，C3D8R 的沙漏剛度會跟著材料變軟，最多降到原來的 5%。
 - 找到的平衡如果不穩定（挫曲之後），程式會停下來；Abaqus 只發出警告並繼續計算。
-
-- C3D8R 的沙漏剛度係數是自己選的，結果不會和 Abaqus 完全相同。
-- 動態分析的沙漏控制用剛度型，C3D8R 和 C3D8 都能用。體積黏性只有線性項（係數 0.06），沒有 Abaqus 用來處理強烈衝擊波的二次項。
+- 靜力分析的 C3D8R 沙漏控制和 Abaqus/Standard 的預設同為剛度型。手冊只公布係數（0.005G），沒有寫完整公式，其餘由公布的標準題數值反推，歪斜元素還沒有對照過。
+- 動態分析的沙漏控制也用剛度型，係數 0.05 是依手冊推測的。Abaqus/Explicit 的預設是鬆弛型，匯出的 `.inp` 會改成剛度型，兩邊才相同。體積黏性只有線性項（係數 0.06），沒有 Abaqus 用來處理強烈衝擊波的二次項。
 - C3D8R 的應力只在元素中心計算，節點值是相鄰元素的平均，沒有外插到表面，所以表面的應力峰值會偏低。要看表面應力時，請用 C3D8 或把網格切細。
-- S4R 的沙漏剛度與繞法線轉角的剛度係數也是自己選的。應力同樣只在元素中心計算，固定端與孔邊的峰值會偏低，把網格切細就會接近。
+- S4R 的沙漏剛度與繞法線轉角的剛度，是依手冊的係數與標準題數值反推的。扭轉的粗網格位移最多還差 2.5%。應力同樣只在元素中心計算，固定端與孔邊的峰值會偏低，把網格切細就會接近。
 - S4R 的 S11、S22、S12 是沿著面的局部座標，方向和 Abaqus 的預設相同：1 是 X 軸在面上的投影，面垂直於 X 時改用 Z 軸。
 
 ## 執行
@@ -83,13 +87,16 @@ cargo run --release -p femcraft -- 零件.step   # 直接開檔，也可以是 .
 | `crates/fem-geom` | 幾何：讀 STEP、切割、找相鄰零件的共用面、點選。只有這裡使用 [SolidCraft](https://github.com/tangency-labs/solidcraft) 核心 |
 | `crates/fem-core` | 有限元素核心：C3D8、C3D8R、S4R、線性與非線性靜力求解、explicit 動態求解，已和理論解比對 |
 | `crates/fem-mesh` | 實體的六面體網格、殼的四邊形網格，以及幾何面和元素面的對應 |
+| `crates/fem-abaqus` | 寫 Abaqus 輸入檔、讀 Abaqus 結果、逐點比對，以及比對題目 |
 | `crates/femcraft` | 桌面程式：egui 介面與 wgpu 3D 畫面 |
+| `verification/abaqus` | 要交給 Abaqus 算的題目、轉檔程式，以及算完的結果 |
 | `tools/occt-check` | 用 OpenCASCADE 產生測試零件與對照體積，平常不需要執行 |
 
 ## 測試
 
 ```sh
 cargo test
+python3 -m unittest discover verification/abaqus   # Abaqus 結果的轉檔程式
 ```
 
 幾何測試把切割後的體積和 OpenCASCADE 的結果比較，容許相對誤差 1e-6。介面測試會實際畫出視窗並模擬滑鼠操作，圖片存在 `target/tmp/ui/`。

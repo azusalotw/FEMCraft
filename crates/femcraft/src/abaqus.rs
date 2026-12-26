@@ -1,0 +1,166 @@
+//! 和 Abaqus 對照：把目前的模型匯出成 .inp，再把 Abaqus 的結果讀回來比對。
+
+use crate::study::{Analysis, Element, Outcome, Study};
+use fem_abaqus::{Frame, Step};
+use fem_mesh::{HexMesh, ShellMesh};
+use std::path::Path;
+
+impl From<Analysis> for Step {
+    fn from(a: Analysis) -> Self {
+        match a {
+            Analysis::Linear => Self::Linear,
+            Analysis::Nonlinear(n) => Self::Nonlinear(n),
+            Analysis::Explicit(e) => Self::Explicit(e),
+        }
+    }
+}
+
+/// 各時刻的結果，編號和匯出的 .inp 相同。
+pub fn frames(outcome: &Outcome) -> Vec<Frame> {
+    match outcome {
+        Outcome::Static(s) => Frame::linear(s),
+        Outcome::Nonlinear(p) => Frame::nonlinear(p),
+        Outcome::Explicit(h) => Frame::explicit(h),
+    }
+}
+
+/// Abaqus 的 job 名稱：只用英文字母、數字、底線與連字號，而且要用字母開頭。
+pub fn job_name(name: &str) -> String {
+    let text: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c } else { '_' }).collect();
+    let text = text.trim_matches('_');
+    match text.chars().next() {
+        None => "femcraft".into(),
+        Some(c) if c.is_ascii_alphabetic() => text.into(),
+        Some(_) => format!("job_{text}"),
+    }
+}
+
+/// 目前模型的 .inp。沒有對應的網格時沒有內容。
+pub fn input(name: &str, study: &Study, solid: Option<&HexMesh>, shell: Option<&ShellMesh>) -> Result<Option<String>, String> {
+    let text = |e: fem_core::Error| e.to_string();
+    let written = match (study.element, solid, shell) {
+        (Element::Solid(element), Some(mesh), _) => {
+            fem_abaqus::solid(name, &study.model(mesh, element).map_err(text)?, &study.analysis().map_err(text)?.into())
+        }
+        (Element::S4R, _, Some(mesh)) => fem_abaqus::shell(name, &study.shell_model(mesh).map_err(|e| e.to_string())?),
+        _ => return Ok(None),
+    };
+    written.map(Some).map_err(text)
+}
+
+/// 匯出後要怎麼用。動態分析的結果只在 .odb 裡，要另外轉檔。
+pub fn next_step(study: &Study, job: &str) -> String {
+    let explicit = matches!(study.element, Element::Solid(_)) && matches!(study.analysis(), Ok(Analysis::Explicit(_)));
+    if explicit {
+        format!("在 Abaqus 執行 abaqus job={job} double=both interactive，再用 odb_to_csv.py 把 .odb 轉成 .csv")
+    } else {
+        format!("在 Abaqus 執行 abaqus job={job} interactive，再選產生的 .dat 比對")
+    }
+}
+
+/// 和 Abaqus 的結果檔比對，回傳說明。
+pub fn compare(ours: &[Frame], path: &Path) -> Result<String, String> {
+    let theirs = fem_abaqus::file(path).map_err(|e| format!("無法讀取 {}：{e}", path.display()))?;
+    let report = fem_abaqus::compare(ours, &theirs);
+    Ok(if report.frames > 1 { format!("對到 {} 個時刻\n{report}", report.frames) } else { report.to_string() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{dynamic::Method, study::{Condition, Kind, Update, solve}};
+    use fem_core::ElementType;
+    use fem_geom::Solid;
+
+    fn block() -> (HexMesh, Study) {
+        let solid = Solid::block([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+        let mesh = fem_mesh::mesh(&[&solid], &fem_mesh::Seeds::size(5.0)).unwrap();
+        let end = |x: f64| (0, (0..6).find(|&f| mesh.face_nodes(0, f).iter().all(|&n| (mesh.mesh.nodes[n][0] - x).abs() < 1e-9)).unwrap());
+        let study = Study {
+            conditions: vec![
+                Condition { kind: Kind::Fix([true; 3]), faces: vec![end(0.0)] },
+                Condition { kind: Kind::Pressure(10.0), faces: vec![end(20.0)] },
+            ],
+            ..Study::default()
+        };
+        (mesh, study)
+    }
+
+    fn outcome(study: &Study, mesh: &HexMesh) -> Outcome {
+        let Element::Solid(element) = study.element else { panic!("要用實體元素") };
+        let updates = solve(study.model(mesh, element).unwrap(), study.analysis().unwrap(), || ());
+        updates.iter().find_map(|u| if let Update::Done(a) = u { Some(a.unwrap()) } else { None }).unwrap()
+    }
+
+    #[test]
+    fn job_names_are_ascii_and_start_with_a_letter() {
+        for (name, want) in [("beam-2 v1.0", "beam-2_v1_0"), ("方樑", "femcraft"), ("方樑 A", "A"), ("3 beams", "job_3_beams"), ("", "femcraft")] {
+            assert_eq!(job_name(name), want);
+        }
+    }
+
+    #[test]
+    fn every_analysis_has_its_own_step() {
+        let (mesh, mut study) = block();
+        let has = |study: &Study, want: &str| {
+            let text = input("job", study, Some(&mesh), None).unwrap().unwrap();
+            assert!(text.contains(want), "少了 {want}");
+        };
+        has(&study, "NLGEOM=NO\n*STATIC");
+        assert!(next_step(&study, "job").contains(".dat"));
+        study.nonlinear.large = true;
+        has(&study, "NLGEOM=YES");
+        assert!(matches!(Step::from(study.analysis().unwrap()), Step::Nonlinear(n) if n.large));
+        study.method = Method::Explicit;
+        has(&study, "*DYNAMIC, EXPLICIT");
+        // explicit 有自己的沙漏係數，倍率仍然是 1。
+        has(&study, "HOURGLASS=STIFFNESS\n1.E0,");
+        assert!(next_step(&study, "job").contains("odb_to_csv.py"));
+        study.element = Element::Solid(ElementType::C3D8);
+        has(&study, "TYPE=C3D8,");
+        // 殼要用殼的網格。
+        study.element = Element::S4R;
+        assert_eq!(input("job", &study, Some(&mesh), None), Ok(None));
+        study.element = Element::Solid(ElementType::C3D8);
+        study.e = -1.0;
+        assert!(input("job", &study, Some(&mesh), None).is_err());
+    }
+
+    /// 三種分析都留有反力與每個積分點的應力。
+    #[test]
+    fn frames_cover_every_kind_of_result() {
+        let (mesh, mut study) = block();
+        study.element = Element::Solid(ElementType::C3D8);
+        let elements = mesh.mesh.hexes.len();
+        let check = |study: &Study, many: bool| {
+            let f = frames(&outcome(study, &mesh));
+            assert_eq!(f.len() > 1, many);
+            let last = f.last().unwrap();
+            assert_eq!(last.values["S11"].len(), 8 * elements);
+            assert!(last.values["RF1"].values().any(|&v| v != 0.0));
+        };
+        check(&study, false);
+        study.nonlinear.large = true;
+        check(&study, true);
+        study.method = Method::Explicit;
+        study.dynamic.duration = 0.01;
+        check(&study, true);
+    }
+
+    #[test]
+    fn a_result_file_is_compared_point_by_point() {
+        let (mesh, study) = block();
+        let ours = frames(&outcome(&study, &mesh));
+        let mut text = String::from("time,component,label,point,section,value\n");
+        for (name, table) in &ours[0].values {
+            table.iter().for_each(|(p, v)| text += &format!("1.0,{name},{},{},{},{v:e}\n", p.0, p.1, p.2));
+        }
+        let path = std::env::temp_dir().join(format!("femcraft-compare-{}.csv", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let answer = compare(&ours, &path);
+        std::fs::remove_file(&path).unwrap();
+        let answer = answer.unwrap();
+        assert!(answer.contains("積分點應力：最大差 0.00%") && !answer.contains("時刻\n"), "{answer}");
+        assert!(compare(&ours, &path).unwrap_err().contains("無法讀取"));
+    }
+}

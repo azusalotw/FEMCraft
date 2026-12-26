@@ -160,6 +160,11 @@ fn length(u: &P3) -> f64 {
 }
 
 impl Results {
+    /// 用 Abaqus 的名稱與編號整理的結果。
+    pub fn frames(&self) -> Vec<fem_abaqus::Frame> {
+        fem_abaqus::Frame::shell(&self.solution)
+    }
+
     fn update(&mut self, mesh: &ShellMesh) {
         let side = self.side;
         self.values = match self.field {

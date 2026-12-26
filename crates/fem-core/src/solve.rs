@@ -143,6 +143,14 @@ impl Model {
         }).collect()
     }
 
+    /// 壓力以外的載重換算成的節點力。
+    pub fn nodal_forces(&self) -> Result<Vec<P3>> {
+        self.check_nodes(self.mesh.nodes.len())?;
+        let mut m = self.clone();
+        m.loads.retain(|l| !matches!(l, Load::Pressure { .. }));
+        Ok(m.load_vector(&m.elements()?))
+    }
+
     pub(crate) fn load_vector(&self, elements: &[Hex8]) -> Vec<P3> {
         let mut f = vec![[0.0; 3]; self.mesh.nodes.len()];
         let mut add = |node: usize, v: P3| (0..3).for_each(|a| f[node][a] += v[a]);

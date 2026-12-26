@@ -1,5 +1,6 @@
 //! FEMCraft 桌面程式。
 
+mod abaqus;
 mod app;
 mod camera;
 mod contour;

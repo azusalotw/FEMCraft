@@ -54,6 +54,10 @@ pub struct Increment {
     pub nodal_stress: Vec<Voigt>,
     /// 等效塑性應變，做法和應力相同。
     pub nodal_plastic: Vec<f64>,
+    /// 每個元素各積分點的真實應力。
+    pub stress: Vec<Vec<Voigt>>,
+    /// 每個元素各積分點的等效塑性應變。
+    pub plastic: Vec<Vec<f64>>,
     pub energy: Balance,
 }
 
@@ -421,7 +425,16 @@ impl<'a> Problem<'a> {
         for &(i, d) in self.model.fixed.keys() {
             reaction[i][d] = s.internal[i][d] - s.external[i][d];
         }
-        Increment { load: s.load, displacement: s.displacement.clone(), reaction, nodal_stress, nodal_plastic, energy: s.energy }
+        Increment {
+            load: s.load,
+            displacement: s.displacement.clone(),
+            reaction,
+            nodal_stress,
+            nodal_plastic,
+            stress: s.stress.clone(),
+            plastic: s.memory.iter().map(|m| m.iter().map(|m| m.equivalent).collect()).collect(),
+            energy: s.energy,
+        }
     }
 }
 

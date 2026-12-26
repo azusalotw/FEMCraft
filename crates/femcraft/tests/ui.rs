@@ -130,16 +130,59 @@ fn analyse_a_cantilever() {
     solve(&mut h);
     let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
     let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-    assert!((largest / 0.96 - 1.0).abs() < 0.03, "{done}");
+    // 厚度方向只有 5 個減積分元素，會比理論軟約 3%。Abaqus 手冊公布的 C3D8R 在 4 個元素時軟 6%、8 個時軟 1.5%。
+    assert!((largest / 0.96 - 1.0).abs() < 0.04, "{done}");
     let img = shot(&mut h, "beam-3-result");
     assert!(count(&img, |[r, g, b]| b > 150 && r < 20 && g < 120) > 1000, "低應力區應為藍色");
     assert!(count(&img, |[r, g, b]| r > 150 && b < 20 && g < 120) > 100, "固定端應為紅色");
+
+    abaqus_round_trip(&mut h, "beam", "TYPE=C3D8R,", "元素 1 積分點 1");
 
     // 改條件後舊結果必須消失，不能讓人誤看。
     h.get_all_by_label("刪除").next().unwrap().click();
     h.run();
     assert!(h.query_by_label("變形放大").is_none());
     h.get_by_label("還沒設定載重");
+    assert!(h.query_by_label_contains("積分點應力：最大差").is_none());
+}
+
+/// 匯出 .inp，再拿一份 Abaqus 格式的結果比對。結果只寫一個明顯不同的位移，要能指出在哪裡。
+fn abaqus_round_trip(h: &mut Window, name: &str, element: &str, place: &str) {
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.inp"));
+    h.state_mut().export_abaqus(&path);
+    h.run();
+    h.get_by_label_contains(&format!("abaqus job={name} interactive"));
+    assert!(std::fs::read_to_string(&path).unwrap().contains(element));
+
+    let path = path.with_extension("csv");
+    let section = usize::from(place.contains("截面點"));
+    std::fs::write(&path, format!("time,component,label,point,section,value\n1.0,U1,1,0,0,100.0\n1.0,S11,1,1,{section},1e9\n")).unwrap();
+    h.state_mut().compare_abaqus(&path);
+    h.run();
+    h.get_by_label_contains("比對完成");
+    h.get_by_label_contains("位移：最大差 100.00%");
+    h.get_by_label_contains(place).scroll_to_me();
+    h.run();
+    shot(h, &format!("{name}-abaqus"));
+
+    std::fs::write(&path, "").unwrap();
+    h.state_mut().compare_abaqus(&path);
+    h.run();
+    h.get_by_label_contains("無法讀取");
+}
+
+/// 沒有網格或結果時，匯出與比對只說明原因。
+#[test]
+fn abaqus_tools_need_a_mesh_and_results() {
+    let mut h = window();
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("nothing.inp");
+    h.state_mut().export_abaqus(&path);
+    h.run();
+    h.get_by_label("還沒切網格");
+    assert!(!path.exists());
+    h.state_mut().compare_abaqus(&path);
+    h.run();
+    h.get_by_label("還沒有分析結果");
 }
 
 /// 同一根樑突然受力：最大位移約是靜力 0.96 mm 的兩倍，而且可以看不同時刻。
@@ -413,6 +456,7 @@ fn analyse_a_shell() {
     shot(&mut h, "shell-3-result");
     click(&mut h, "內側 SNEG");
     shot(&mut h, "shell-4-inner");
+    abaqus_round_trip(&mut h, "shell", "TYPE=S4R,", "元素 1 截面點 1");
 
     // 換回實體元素時，殼的網格與結果都要消失。
     click(&mut h, "C3D8R");

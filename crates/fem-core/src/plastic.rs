@@ -20,6 +20,11 @@ impl Hardening {
         if first && rising && points.iter().flatten().all(|v| v.is_finite()) { Ok(Self(points)) } else { Err(Error::Hardening) }
     }
 
+    /// 建立時給的 [降伏應力, 等效塑性應變]。
+    pub fn points(&self) -> &[[f64; 2]] {
+        &self.0
+    }
+
     /// 降伏應力，以及它對塑性應變的斜率。
     pub fn at(&self, strain: f64) -> (f64, f64) {
         match self.0.windows(2).find(|w| strain < w[1][1]) {

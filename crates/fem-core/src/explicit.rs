@@ -271,3 +271,106 @@ impl Model {
 fn dot(a: P3, b: P3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Elastic, ElementType, Load, Mesh};
+
+    /// 2×1×1 的桿，切成兩個元素，左端固定、右端受拉。E = 100，ν = 0，密度 1，所以波速是 10。
+    fn bar() -> Model {
+        let mesh = Mesh::block([0.0; 3], [2.0, 1.0, 1.0], [2, 1, 1]);
+        let mut m = Model::new(mesh, Elastic::new(100.0, 0.0).unwrap(), ElementType::C3D8);
+        m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+        m.loads.push(Load::Pressure { element: 1, face: 3, pressure: -1.0 });
+        m
+    }
+
+    fn settings() -> Explicit {
+        Explicit { density: 1.0, duration: 1.0, amplitude: Amplitude::Instant, frames: 4 }
+    }
+
+    #[test]
+    fn amplitude_starts_and_ends_smoothly() {
+        assert_eq!([0.0, 0.3, 1.0].map(|t| Amplitude::Instant.at(t)), [1.0; 3]);
+        let at = |t| Amplitude::Smooth.at(t);
+        assert_eq!([0.0, 0.5, 1.0].map(at), [0.0, 0.5, 1.0]);
+        assert!(at(1e-3) < 1e-7 && 1.0 - at(1.0 - 1e-3) < 1e-7, "頭尾的變化率是 0");
+        assert!((0..100).all(|i| at(f64::from(i) / 100.0) < at(f64::from(i + 1) / 100.0)));
+    }
+
+    #[test]
+    fn corners_list_every_element_around_a_node() {
+        let m = bar();
+        let corners = Corners::new(13, &m.mesh.hexes);
+        assert_eq!(corners.of(0), [(0, 0)]);
+        // 節點 1 是第一個元素的第 1 角、第二個元素的第 0 角。
+        assert_eq!(corners.of(1), [(0, 1), (1, 0)]);
+        assert!(corners.of(12).is_empty(), "不屬於任何元素");
+        assert_eq!((0..13).map(|n| corners.of(n).len()).sum::<usize>(), 16);
+    }
+
+    #[test]
+    fn solve_explicit_runs_to_the_end() {
+        let mut last = None;
+        let h = bar().solve_explicit(&settings(), |p| {
+            last = Some(p);
+            true
+        }).unwrap();
+        assert_eq!(last, Some(Progress { step: h.steps, steps: h.steps }));
+        assert_eq!(h.frames.len(), 5);
+        assert!((h.increment * h.steps as f64 - 1.0).abs() < 1e-12);
+        // 瞬間受力時會來回振動，最大位移接近靜力 0.02 的兩倍。
+        let most = h.frames.iter().map(|f| f.displacement[2][0]).fold(0.0, f64::max);
+        assert!(most > 0.02 && most < 0.045, "{most}");
+    }
+
+    #[test]
+    fn march_checks_settings_and_records_frames() {
+        let run = |m: &Model, s: Explicit| m.march(&s, |_| true);
+        let h = run(&bar(), settings()).unwrap();
+        assert_eq!((h.frames[0].time, h.frames[0].displacement.clone()), (0.0, vec![[0.0; 3]; 12]));
+        assert!(h.frames.is_sorted_by(|a, b| a.time < b.time));
+        assert_eq!(run(&bar(), Explicit { density: 0.0, ..settings() }).unwrap_err(), Error::Dynamic);
+        assert_eq!(run(&bar(), Explicit { duration: f64::NAN, ..settings() }).unwrap_err(), Error::Dynamic);
+        let mut moved = bar();
+        moved.fixed.insert((2, 0), 0.1);
+        assert_eq!(run(&moved, settings()).unwrap_err(), Error::Prescribed);
+        assert_eq!(bar().march(&settings(), |_| false).unwrap_err(), Error::Stopped);
+    }
+
+    /// ν = 0 的正方體：2/ω = 邊長 / 波速，再依阻尼比 ξ 縮短。
+    #[test]
+    fn element_limit_of_a_cube() {
+        let m = bar();
+        let el = &m.elements().unwrap()[0];
+        let (limit, viscosity) = m.element_limit(el, &[1.0 / 8.0; 8], 1.0);
+        let xi: f64 = 0.06 * 3.0;
+        assert!((limit / (0.1 * ((1.0 + xi * xi).sqrt() - xi)) - 1.0).abs() < 1e-3, "{limit}");
+        assert!((viscosity / (0.06 * 100.0 * 0.1) - 1.0).abs() < 1e-3, "{viscosity}");
+    }
+
+    #[test]
+    fn frame_reports_energy_and_reactions() {
+        let m = bar();
+        let hexes = m.elements().unwrap();
+        let nodes: Vec<Node> = m.mesh.nodes.iter().map(|p| Node {
+            displacement: [0.01 * p[0], 0.0, 0.0],
+            velocity: [0.0, 3.0, 0.0],
+            acceleration: [0.0, 0.0, 8.0],
+            internal: [5.0, 0.0, 0.0],
+        }).collect();
+        let f = m.frame(&hexes, &nodes, &[0.5; 12], &[[1.0, 0.0, 0.0]; 12], 0.5);
+        // 速度補上半步後是 (0, 3, 4)，每個節點的動能是 ½ × 0.5 × 25。
+        assert!((f.energy.kinetic - 12.0 * 6.25).abs() < 1e-12);
+        assert!((f.energy.strain - 0.01).abs() < 1e-12);
+        assert_eq!((f.reaction[0], f.reaction[2]), ([4.0, 0.0, 0.0], [0.0; 3]));
+        assert!(f.nodal_stress.iter().all(|s| (s[0] - 1.0).abs() < 1e-12));
+        assert_eq!(f.displacement[2], [0.02, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn dot_multiplies_and_adds() {
+        assert_eq!(dot([1.0, 2.0, 3.0], [4.0, -5.0, 6.0]), 12.0);
+    }
+}

@@ -1048,3 +1048,646 @@ impl eframe::App for App {
         egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{BEAM, click, face, painted, panel, window};
+    use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
+    use fem_core::Error;
+    use std::sync::mpsc::channel;
+
+    type Window = Harness<'static, App>;
+
+    const TOP: P3 = [50.0, 10.0, 10.0];
+    const LEFT: P3 = [0.0, 10.0, 5.0];
+    const RIGHT: P3 = [100.0, 10.0, 5.0];
+
+    /// 載入 100×20×10 的方樑。
+    fn beam() -> Window {
+        let mut h = window();
+        h.state_mut().import("方樑", BEAM);
+        h.run();
+        h
+    }
+
+    /// 左端固定、右端受力，元素大小 5。
+    fn loaded() -> Window {
+        let mut h = beam();
+        let a = h.state_mut();
+        a.seeds.size = 5.0;
+        a.study.conditions = vec![
+            Condition { kind: Kind::Fix([true; 3]), faces: vec![face(&a.scene, LEFT)] },
+            Condition { kind: Kind::Force([0.0, 0.0, -1000.0]), faces: vec![face(&a.scene, RIGHT)] },
+        ];
+        a.build_mesh();
+        assert!(a.mesh.is_some(), "{}", a.message);
+        h.run();
+        h
+    }
+
+    fn wait(a: &mut App) {
+        while a.solving.is_some() || a.shell.solving.is_some() {
+            a.receive();
+            std::thread::yield_now();
+        }
+    }
+
+    fn solved() -> Window {
+        let mut h = loaded();
+        h.state_mut().solve(&egui::Context::default());
+        wait(h.state_mut());
+        h.run();
+        h
+    }
+
+    /// 在工具列外單獨顯示一部分介面，不會捲到看不見。
+    fn only(app: App, show: impl FnMut(&mut Ui, &mut App) + 'static) -> Window {
+        let mut h = panel([400.0, 900.0], show, app);
+        h.run();
+        h
+    }
+
+    fn select(a: &mut App, at: P3) {
+        let id = face(&a.scene, at);
+        a.scene.selection = vec![crate::scene::Selection { id, point: at, normal: [0.0, 0.0, 1.0] }];
+    }
+
+    fn x(at: f64) -> Cut {
+        Cut::Plane { origin: [at, 0.0, 0.0], normal: [1.0, 0.0, 0.0] }
+    }
+
+    /// 由上往下看，1 mm 是 5 點。
+    fn above(p: P3) -> Pos2 {
+        pos2(5.0 * p[0] as f32, 5.0 * p[1] as f32)
+    }
+
+    fn temporary(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("femcraft-app-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn new_starts_empty() {
+        let h = window();
+        assert!(h.state().scene.parts.is_empty() && h.state().view == View::Geometry);
+        h.get_by_label("還沒有模型");
+        h.get_by_label("開啟 STEP 檔，或從範例開始");
+    }
+
+    #[test]
+    fn open_reads_step_and_projects() {
+        let (step, project) = (temporary("零件.step"), temporary("open.femcraft"));
+        std::fs::write(&step, BEAM).unwrap();
+        let mut h = loaded();
+        h.state_mut().save(&project);
+        let mut h2 = window();
+        let a = h2.state_mut();
+        a.open(&step);
+        assert_eq!((a.scene.parts.len(), a.path.is_none(), a.study.conditions.len()), (1, true, 0));
+        a.open(&project);
+        assert_eq!((a.path.as_ref(), a.study.conditions.len(), a.seeds.size), (Some(&project), 2, 5.0));
+        std::fs::write(&project, "壞掉").unwrap();
+        a.open(&project);
+        assert!(a.message.starts_with("無法開啟") && a.study.conditions.len() == 2, "失敗時維持原狀");
+        std::fs::remove_file(&step).unwrap();
+        std::fs::remove_file(&project).unwrap();
+        a.open(&step);
+        assert!(a.message.starts_with("無法開啟"));
+    }
+
+    #[test]
+    fn import_resets_the_study() {
+        let mut h = loaded();
+        let a = h.state_mut();
+        a.path = Some("舊.femcraft".into());
+        a.import("新", BEAM);
+        assert_eq!((a.message.as_str(), a.name.as_str()), ("已讀入 新，共 1 個實體", "新"));
+        assert!(a.study.conditions.is_empty() && a.path.is_none() && a.mesh.is_none());
+        assert_eq!(a.seeds.size, 2.0);
+        a.import("壞", "不是 STEP");
+        assert!(a.message.starts_with("壞：") && a.name == "新");
+    }
+
+    #[test]
+    fn save_and_save_somewhere_write_the_file() {
+        let path = temporary("save.femcraft");
+        let mut h = beam();
+        let a = h.state_mut();
+        a.save(&path);
+        assert!(a.message.starts_with("已存到") && a.path.as_ref() == Some(&path));
+        std::fs::remove_file(&path).unwrap();
+        a.save_somewhere();
+        assert!(path.exists(), "存過的就存到同一個地方");
+        std::fs::remove_file(&path).unwrap();
+        a.save(&temporary("沒有這個資料夾").join("a.femcraft"));
+        assert!(a.message.starts_with("存檔失敗") && a.path.as_ref() == Some(&path));
+    }
+
+    #[test]
+    fn model_replaced_aims_the_camera() {
+        let mut h = beam();
+        let a = h.state_mut();
+        (a.camera.target, a.offset, a.axis) = ([999.0; 3], 0.0, 1);
+        a.model_replaced();
+        assert!(fem_geom::distance(a.camera.target, [50.0, 10.0, 5.0]) < 1e-9 && (a.offset - 10.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn changes_make_later_steps_outdated() {
+        let mut h = solved();
+        let a = h.state_mut();
+        assert!(a.view == View::Result && a.results.is_some());
+        a.study_changed();
+        assert!(a.results.is_none() && a.mesh.is_some() && a.view == View::Mesh);
+        a.mesh_outdated();
+        assert!(a.mesh.is_none() && a.view == View::Geometry);
+        a.seeds.edges.insert((0, 0), 3);
+        a.pick = Pick::Along;
+        a.geometry_changed();
+        assert!(a.seeds.edges.is_empty() && a.pick == Pick::Face);
+    }
+
+    #[test]
+    fn carry_conditions_follows_and_drops_faces() {
+        let mut h = loaded();
+        let a = h.state_mut();
+        a.study.conditions[0].faces = vec![face(&a.scene, TOP)];
+        a.study.conditions[1].faces.clear();
+        a.study.shell.faces = vec![face(&a.scene, TOP)];
+        let old = a.scene.parts.clone();
+        a.scene.cut(x(30.0)).unwrap();
+        a.carry_conditions(&old);
+        assert_eq!(a.study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [2]);
+        assert_eq!(a.study.shell.faces.len(), 2);
+    }
+
+    #[test]
+    fn show_asks_for_a_redraw() {
+        let mut h = beam();
+        assert!(!h.state().dirty);
+        h.state_mut().show(View::Mesh);
+        assert!(h.state().dirty && h.state().view == View::Mesh);
+    }
+
+    #[test]
+    fn cut_explains_what_happened() {
+        let mut h = beam();
+        let a = h.state_mut();
+        a.seeds.edges.insert((0, 0), 3);
+        let mut run = |cut: Cut| {
+            a.cut(cut);
+            a.message.clone()
+        };
+        assert_eq!(run(x(500.0)), "沒有切到任何實體");
+        assert!(run(Cut::EdgePoint { point: [40.0, 0.0, 10.0] }).starts_with("已在邊上加點"));
+        assert_eq!(run(x(30.0)), "已切割，現在有 2 塊，指定的邊份數已清除，請重新設定");
+        assert_eq!(run(Cut::FaceLine { from: [40.0, 0.0, 10.0], to: [60.0, 20.0, 10.0] }), "已在面上畫線");
+        assert!(run(Cut::EdgePoint { point: [10.0, 10.0, 10.0] }).starts_with("切割失敗，模型維持原狀"));
+    }
+
+    #[test]
+    fn build_mesh_for_solids_and_shells() {
+        let mut h = loaded();
+        let a = h.state_mut();
+        assert_eq!((a.mesh.as_ref().unwrap().mesh.hexes.len(), a.boundary.len()), (160, 2 * (80 + 40 + 8)));
+        assert!(a.view == View::Mesh);
+        a.seeds.size = 0.0;
+        a.build_mesh();
+        assert_eq!(a.message, "元素大小必須大於 0");
+        a.seeds.size = 5.0;
+        a.study.element = Element::S4R;
+        a.build_mesh();
+        assert_eq!(a.message, "還沒指定要用殼元素的面");
+        a.study.shell.faces = vec![face(&a.scene, TOP)];
+        a.build_mesh();
+        assert!(a.shell.mesh.is_some() && a.message.starts_with("80 個元素"));
+    }
+
+    #[test]
+    fn solve_starts_only_with_a_valid_model() {
+        let mut h = beam();
+        let ctx = egui::Context::default();
+        h.state_mut().solve(&ctx);
+        assert!(h.state().solving.is_none(), "還沒切網格");
+        let mut h = loaded();
+        let a = h.state_mut();
+        a.study.e = -1.0;
+        a.solve(&ctx);
+        assert!(a.solving.is_none() && a.message.starts_with("材料參數不合理"));
+        a.study.e = 210_000.0;
+        a.solve(&ctx);
+        assert!(a.solving.is_some() && a.message == "計算中…");
+    }
+
+    #[test]
+    fn receive_shows_progress_and_failures() {
+        let mut h = loaded();
+        let a = h.state_mut();
+        let (send, receive) = channel();
+        a.solving = Some(receive);
+        a.message.clear();
+        a.receive();
+        assert!(a.message.is_empty(), "還沒有消息");
+        for (update, text) in [
+            (Update::Progress(0.0, std::time::Duration::ZERO), "計算中… 0%"),
+            (Update::Loading(fem_core::Trial { done: 0.0, target: 0.1, iteration: 1 }), "計算中… 已加到載重的 0%"),
+        ] {
+            send.send(update).unwrap();
+            a.receive();
+            assert!(a.message.starts_with(text) && a.solving.is_some(), "{}", a.message);
+        }
+        send.send(Update::Done(Err(Error::Singular))).unwrap();
+        a.receive();
+        assert!(a.solving.is_none() && a.results.is_none() && a.message == Error::Singular.to_string());
+        a.solving = Some(channel().1);
+        a.receive();
+        assert!(a.solving.is_none() && a.message == study::STOPPED);
+    }
+
+    /// 三種分析的結果都要整理成可以顯示的樣子。
+    #[test]
+    fn receive_prepares_every_kind_of_result() {
+        let mut h = loaded();
+        let a = h.state_mut();
+        let ctx = egui::Context::default();
+        a.solve(&ctx);
+        wait(a);
+        let r = a.results.as_ref().unwrap();
+        assert!(r.states.len() == 1 && r.curve.is_empty() && r.scale >= 1.0 && a.view == View::Result);
+        assert!(a.message.starts_with("計算完成，最大位移 "), "{}", a.message);
+
+        a.study.nonlinear = nonlinear::Nonlinear { plastic: true, large: true, increments: 2, ..Default::default() };
+        a.solve(&ctx);
+        wait(a);
+        let r = a.results.as_ref().unwrap();
+        assert_eq!(r.states.iter().map(|s| s.title.as_str()).collect::<Vec<_>>(), ["載重 0.0%", "載重 50.0%", "載重 100.0%"]);
+        assert_eq!((r.curve.len(), r.shown, r.states[2].nodal_plastic.len()), (3, 2, r.values.len()));
+
+        a.study.method = Method::Explicit;
+        a.study.dynamic.duration = 0.02;
+        a.solve(&ctx);
+        wait(a);
+        let r = a.results.as_ref().unwrap();
+        assert!(r.states.len() > 2 && r.states[0].title == "t = 0.0000 ms" && r.curve.is_empty());
+        assert!(a.message.contains("步，每步"), "{}", a.message);
+    }
+
+    #[test]
+    fn redraw_follows_the_view() {
+        let mut h = solved();
+        let a = h.state_mut();
+        let mut run = |view: View| {
+            let before = a.version;
+            a.show(view);
+            a.redraw();
+            assert!(!a.dirty && a.version == before + 1 && a.drawing.version == a.version);
+            (a.drawing.surface.len(), a.drawing.surface.iter().any(|v| v.value >= 0.0))
+        };
+        let faces = 2 * (80 + 40 + 8);
+        assert_eq!(run(View::Geometry), (12 * 3, false));
+        assert_eq!(run(View::Mesh), (6 * faces, false));
+        assert_eq!(run(View::Result), (6 * faces, true));
+        // 殼的網格。
+        a.study.element = Element::S4R;
+        a.study.shell.faces = vec![face(&a.scene, TOP)];
+        a.mesh_outdated();
+        a.build_mesh();
+        a.redraw();
+        assert_eq!(a.drawing.surface.len(), 80 * 6);
+    }
+
+    #[test]
+    fn tools_load_samples_and_list_the_steps() {
+        let mut h = only(window().into_state(), |ui, a| a.tools(ui));
+        h.get_by_label("還沒有模型");
+        click(&mut h, "範例");
+        click(&mut h, "方樑");
+        assert_eq!(h.state().name, "方樑");
+        ["1. 切割", "2. 網格", "3. 拘束與載重", "4. 分析"].iter().for_each(|t| { h.get_by_label(t); });
+    }
+
+    #[test]
+    fn cut_tools_cut_and_undo() {
+        let mut h = only(beam().into_state(), |ui, a| a.cut_tools(ui));
+        click(&mut h, "Y");
+        assert_eq!((h.state().axis, h.state().offset), (1, 10.0));
+        click(&mut h, "在此切割");
+        assert_eq!(h.state().scene.parts.len(), 2);
+        h.get_by_label("第 2 塊：10000.0 mm³");
+        click(&mut h, "復原切割");
+        assert_eq!((h.state().scene.parts.len(), h.state().message.as_str()), (1, "已復原"));
+        click(&mut h, "點三個頂點切割");
+        assert!(h.state().pick == Pick::Vertex(Vec::new()));
+        click(&mut h, "點三個頂點切割");
+        assert!(h.state().pick == Pick::Face);
+        let a = h.state_mut();
+        a.cut(x(40.0));
+        a.scene.undo();
+        select(a, TOP);
+        a.scene.selection[0].point = [50.0, 10.0, 4.0];
+        h.run();
+        click(&mut h, "沿選取的面切割");
+        assert_eq!(h.state().scene.parts.len(), 2);
+    }
+
+    #[test]
+    fn mesh_tools_seed_edges_and_mesh() {
+        let mut h = only(beam().into_state(), |ui, a| a.mesh_tools(ui));
+        h.state_mut().seeds.size = 5.0;
+        click(&mut h, "選邊指定份數");
+        assert!(h.state().pick == Pick::Edge(Vec::new()));
+        h.state_mut().pick = Pick::Edge(vec![(0, 0)]);
+        h.run();
+        click(&mut h, "設定");
+        assert_eq!(h.state().seeds.edges, [((0, 0), 4)].into());
+        click(&mut h, "清除");
+        assert!(h.state().seeds.edges.is_empty());
+        click(&mut h, "切網格");
+        assert!(h.state().mesh.is_some());
+        click(&mut h, "S4R");
+        assert!(h.state().study.element == Element::S4R && h.state().mesh.is_none(), "換成殼要重切");
+        h.get_by_label("已指定 0 個殼面");
+    }
+
+    #[test]
+    fn condition_tools_add_and_remove() {
+        let mut h = only(beam().into_state(), |ui, a| a.condition_tools(ui));
+        h.get_by_label("先點選面（⌘ 或 Ctrl 可選多個）");
+        for (button, want) in [
+            ("固定", Kind::Fix([true, false, true])),
+            ("加壓力", Kind::Pressure(10.0)),
+            ("加合力", Kind::Force([0.0, 0.0, -1000.0])),
+        ] {
+            select(h.state_mut(), TOP);
+            h.run();
+            if button == "固定" {
+                click(&mut h, "Y 向");
+            }
+            click(&mut h, button);
+            assert_eq!(h.state().study.conditions.last().unwrap().kind, want);
+            assert!(h.state().scene.selection.is_empty());
+        }
+        h.get_all_by_label("刪除").nth(1).unwrap().click();
+        h.run();
+        assert!(h.state().study.conditions.iter().all(|c| !matches!(c.kind, Kind::Pressure(_))));
+        // 殼的固定端預設連轉角一起固定。
+        h.state_mut().study.element = Element::S4R;
+        select(h.state_mut(), TOP);
+        h.run();
+        click(&mut h, "固定");
+        assert!(matches!(h.state().study.conditions.last().unwrap().kind, Kind::Clamp(_)));
+    }
+
+    #[test]
+    fn solve_tools_say_what_is_missing() {
+        let mut h = only(beam().into_state(), |ui, a| a.solve_tools(ui));
+        h.get_by_label("還沒切網格");
+        let a = h.state_mut();
+        a.seeds.size = 5.0;
+        a.build_mesh();
+        h.run();
+        h.get_by_label("還沒設定固定的面");
+        let a = h.state_mut();
+        a.study.conditions.push(Condition { kind: Kind::Fix([true; 3]), faces: vec![face(&a.scene, LEFT)] });
+        h.run();
+        h.get_by_label("還沒設定載重");
+        let a = h.state_mut();
+        a.study.conditions.push(Condition { kind: Kind::Pressure(1.0), faces: vec![face(&a.scene, TOP)] });
+        a.study.nonlinear = nonlinear::Nonlinear { plastic: true, table: Vec::new(), ..Default::default() };
+        h.run();
+        h.get_by_label_contains("降伏應力表不合理");
+        h.state_mut().study.nonlinear = nonlinear::Nonlinear { large: true, ..Default::default() };
+        h.run();
+        h.get_by_label("開始分析").click();
+        h.run_steps(2);
+        assert!(h.state().solving.is_some());
+        h.get_by_label("停止").click();
+        h.run_steps(2);
+        assert!(h.state().solving.is_none() && h.state().message == "已停止計算");
+    }
+
+    #[test]
+    fn solve_tools_switch_the_field() {
+        let mut h = only(solved().into_state(), |ui, a| a.solve_tools(ui));
+        click(&mut h, "顯示");
+        assert!(h.query_by_label("塑性應變 PEEQ").is_none(), "沒有塑性就不列出來");
+        click(&mut h, "位移大小 (mm)");
+        assert!(h.state().results.as_ref().unwrap().field == Field::Displacement && h.state().dirty);
+    }
+
+    #[test]
+    fn viewport_picks_and_turns() {
+        let mut h = beam();
+        let at = pos2(740.0, 330.0);
+        h.hover_at(at);
+        h.drag_at(at);
+        h.drop_at(at);
+        h.run();
+        assert_eq!(h.state().scene.selection.iter().map(|s| s.id).collect::<Vec<_>>(), [face(&h.state().scene, TOP)]);
+        let yaw = h.state().camera.yaw;
+        h.hover_at(at);
+        h.drag_at(at);
+        h.run();
+        h.hover_at(at + vec2(80.0, 0.0));
+        h.drop_at(at + vec2(80.0, 0.0));
+        h.run();
+        assert!(h.state().camera.yaw < yaw);
+        assert_eq!(h.state().scene.selection.len(), 1, "拖曳不是點選");
+    }
+
+    #[test]
+    fn view_buttons_wait_for_content() {
+        let show = |ui: &mut Ui, a: &mut App| a.view_buttons(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 100.0)));
+        let mut h = only(beam().into_state(), show);
+        click(&mut h, "網格");
+        assert!(h.state().view == View::Geometry, "還沒有網格");
+        let mut h = only(solved().into_state(), show);
+        click(&mut h, "網格");
+        assert!(h.state().view == View::Mesh);
+        click(&mut h, "結果");
+        assert!(h.state().view == View::Result);
+        click(&mut h, "幾何");
+        assert!(h.state().view == View::Geometry);
+    }
+
+    #[test]
+    fn pick_vertex_collects_three_points() {
+        let mut h = beam();
+        let a = h.state_mut();
+        a.pick = Pick::Vertex(Vec::new());
+        a.pick_vertex(pos2(250.0, 50.0), &above);
+        assert_eq!(a.message, "這裡沒有頂點，請點白色圓點");
+        a.pick_vertex(pos2(3.0, 2.0), &above);
+        assert!(a.pick == Pick::Vertex(vec![[0.0, 0.0, 10.0]]), "上下重疊時選靠近觀看者的");
+        assert_eq!(a.message, "已點 1 個頂點，還要 2 個");
+        a.pick_vertex(pos2(0.0, 0.0), &above);
+        a.pick_vertex(pos2(500.0, 100.0), &above);
+        assert_eq!(a.message, "這三點在同一條線上，請重新點三個頂點");
+        // 對角線的鉛直面把樑分成兩半。
+        let side = |p: P3| pos2(5.0 * p[0] as f32, 5.0 * p[1] as f32 + 200.0 * p[2] as f32);
+        for at in [pos2(0.0, 0.0), pos2(0.0, 2000.0), pos2(500.0, 100.0)] {
+            a.pick_vertex(at, &side);
+        }
+        assert_eq!(a.message, "已切割，現在有 2 塊");
+    }
+
+    #[test]
+    fn nearest_edge_prefers_the_front() {
+        let h = beam();
+        let ((p, e), on) = h.state().nearest_edge(pos2(200.0, 3.0), &above).unwrap();
+        assert!(fem_geom::distance(on, [40.0, 0.0, 10.0]) < 1e-6);
+        assert!(h.state().scene.parts[p].solid.edge_distance(e, on).unwrap() < 1e-9);
+        assert!(h.state().nearest_edge(pos2(200.0, 50.0), &above).is_none());
+    }
+
+    #[test]
+    fn pick_edge_adds_and_toggles() {
+        let mut h = beam();
+        let a = h.state_mut();
+        a.pick = Pick::Edge(Vec::new());
+        let count = |a: &App| if let Pick::Edge(e) = &a.pick { e.len() } else { 99 };
+        a.pick_edge(pos2(200.0, 0.0), &above, false);
+        a.pick_edge(pos2(200.0, 100.0), &above, true);
+        assert_eq!((count(a), a.message.as_str()), (2, "已選 2 條邊"));
+        a.pick_edge(pos2(200.0, 0.0), &above, true);
+        assert_eq!(count(a), 1);
+        a.pick_edge(pos2(200.0, 50.0), &above, false);
+        assert_eq!(count(a), 0, "點空白處清除");
+    }
+
+    #[test]
+    fn describe_selection_names_the_last_face() {
+        let mut h = beam();
+        let a = h.state_mut();
+        assert_eq!(a.describe_selection(), "沒有選到面");
+        select(a, TOP);
+        let f = a.scene.selection[0].id.1 + 1;
+        assert_eq!(a.describe_selection(), format!("選到第 1 塊的第 {f} 面（平面），共選 1 個面"));
+    }
+
+    /// 色階要涵蓋所有時刻，播放時顏色才能互相比較。
+    #[test]
+    fn choose_uses_one_range_for_all_states() {
+        let state = |u: f64| State { title: String::new(), displacement: vec![[u, 0.0, 0.0]], nodal_stress: vec![[0.0; 6]], nodal_plastic: Vec::new() };
+        let mut h = solved();
+        let r = h.state_mut().results.as_mut().unwrap();
+        (r.states, r.shown) = (vec![state(1.0), state(5.0), state(3.0)], 2);
+        r.choose(Field::Displacement);
+        assert_eq!((r.field, r.values.as_slice(), r.range), (Field::Displacement, [3.0].as_slice(), [1.0, 5.0]));
+    }
+
+    #[test]
+    fn legend_lists_values_from_high_to_low() {
+        let mut h = panel([300.0, 400.0], |ui, range: &mut [f64; 2]| legend(ui, ui.max_rect(), "名稱", *range), [0.0, 120.0]);
+        h.run();
+        let text = painted(&h);
+        assert_eq!((text.len(), text[0].as_str(), text[1].as_str(), text[2].as_str()), (2 + contour::BANDS, "名稱", "120.0", "110.0"));
+        assert_eq!(text.last().unwrap(), "0.0");
+    }
+
+    #[test]
+    fn number_chooses_digits_by_size() {
+        assert_eq!(number(5.0, 0.0), "0");
+        assert_eq!(number(12.3456, 123.0), "12.3");
+        assert_eq!(number(0.012345, 0.02), "0.01235");
+        assert_eq!(number(-1e-14, 1.0), "0.000");
+        assert_eq!(number(12_345.6, 99_999.0), "1.235e4");
+    }
+
+    #[test]
+    fn nice_rounds_down_to_1_2_5() {
+        assert_eq!([1.0, 1.9, 2.0, 4.99, 70.0].map(nice), [1.0, 1.0, 2.0, 2.0, 50.0]);
+        assert!((nice(0.003) - 0.002).abs() < 1e-15);
+    }
+
+    #[test]
+    fn middle_of_a_box() {
+        assert_eq!(middle([[0.0, 1.0, 2.0], [4.0, 5.0, 10.0]], 2), 6.0);
+    }
+
+    #[test]
+    fn ui_shows_the_time_bar_only_for_several_states() {
+        let mut h = solved();
+        assert!(h.query_by_label("播放").is_none());
+        let a = h.state_mut();
+        let r = a.results.as_mut().unwrap();
+        let n = r.values.len();
+        r.states.insert(0, State { title: "一開始".into(), displacement: vec![[0.0; 3]; n], nodal_stress: vec![[0.0; 6]; n], nodal_plastic: Vec::new() });
+        r.shown = 1;
+        h.run();
+        click(&mut h, "上一刻");
+        h.get_by_label("一開始");
+        assert!(h.state().results.as_ref().unwrap().values.iter().all(|&v| v == 0.0), "換時刻後數值要跟著換");
+    }
+
+    #[test]
+    fn export_abaqus_writes_the_model() {
+        let path = temporary("export.inp");
+        let mut h = beam();
+        h.state_mut().export_abaqus(&path);
+        assert!(h.state().message == "還沒切網格" && !path.exists());
+        let mut h = loaded();
+        let a = h.state_mut();
+        a.export_abaqus(&path);
+        assert!(a.message.starts_with("已匯出") && a.message.contains(".dat"), "{}", a.message);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(text.contains("TYPE=C3D8R") && text.contains("*BOUNDARY") && text.contains("*CLOAD"));
+        a.export_abaqus(&temporary("沒有這個資料夾").join("a.inp"));
+        assert!(a.message.starts_with("匯出失敗"));
+        a.study.e = -1.0;
+        a.export_abaqus(&path);
+        assert!(a.message.starts_with("匯出失敗：材料參數不合理") && !path.exists());
+    }
+
+    /// 拿自己的位移當作 Abaqus 的結果：一樣時誤差是 0。實體和殼都要能比。
+    #[test]
+    fn compare_abaqus_reports_the_difference() {
+        let path = temporary("compare.csv");
+        let mut h = loaded();
+        h.state_mut().compare_abaqus(&path);
+        assert!(h.state().message == "還沒有分析結果" && h.state().comparison.is_none());
+        h.state_mut().solve(&egui::Context::default());
+        wait(h.state_mut());
+        let a = h.state_mut();
+        a.compare_abaqus(&path);
+        assert!(a.message.starts_with("無法讀取") && a.comparison.is_none());
+        let Outcome::Static(s) = &a.results.as_ref().unwrap().outcome else { panic!("應該是線性靜力") };
+        let all: String = s.displacement.iter().enumerate().map(|(i, u)| format!("1.0,U3,{},0,0,{:e}\n", i + 1, u[2])).collect();
+        std::fs::write(&path, format!("time,component,label,point,section,value\n{all}")).unwrap();
+        a.compare_abaqus(&path);
+        assert!(a.comparison.as_ref().unwrap().starts_with("位移：最大差 0.00%"), "{:?}", a.comparison);
+        a.study_changed();
+        assert!(a.comparison.is_none(), "設定改了，比對就作廢");
+
+        a.study.element = Element::S4R;
+        a.study.shell.faces = vec![face(&a.scene, TOP)];
+        a.study.conditions = vec![
+            Condition { kind: Kind::Clamp([true; 3]), faces: vec![face(&a.scene, LEFT)] },
+            Condition { kind: Kind::Pressure(1.0), faces: vec![face(&a.scene, TOP)] },
+        ];
+        a.build_mesh();
+        a.solve(&egui::Context::default());
+        wait(a);
+        std::fs::write(&path, "time,component,label,point,section,value\n1.0,U3,1,0,0,5.0\n").unwrap();
+        a.compare_abaqus(&path);
+        assert!(a.comparison.as_ref().is_some_and(|t| t.starts_with("位移：最大差")), "{}", a.message);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn abaqus_tools_wait_for_a_mesh_and_results() {
+        let mut h = only(solved().into_state(), |ui, a| a.abaqus_tools(ui));
+        let disabled = |h: &Window, label: &str| h.get_by_label(label).accesskit_node().is_disabled();
+        assert!(!disabled(&h, "匯出 .inp…") && !disabled(&h, "比對結果…"));
+        h.state_mut().comparison = Some("位移：最大差 0.10%".into());
+        h.run();
+        h.get_by_label("位移：最大差 0.10%");
+        h.state_mut().study_changed();
+        h.run();
+        assert!(!disabled(&h, "匯出 .inp…") && disabled(&h, "比對結果…"));
+        h.state_mut().mesh_outdated();
+        h.run();
+        assert!(disabled(&h, "匯出 .inp…"));
+    }
+}

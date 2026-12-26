@@ -285,6 +285,7 @@ fn settle(solids: &[&Solid], mut links: Links, seeds: &Seeds) -> Vec<Divisions> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{shape::classify, testing::{brick, cut, edge_at, face_at, triangle, wedge}};
 
     #[test]
     fn shares_do_not_depend_on_direction() {
@@ -293,5 +294,174 @@ mod tests {
         assert_eq!(share(6, &[30.0, 10.0, 20.0], true), [3, 1, 2]);
         assert_eq!(share(1, &[7.0], true), [1]);
         assert!(share(0, &[], true).is_empty());
+    }
+
+    fn forward(edge: usize) -> OrientedEdge {
+        OrientedEdge { edge, forward: true }
+    }
+
+    fn back(edge: usize) -> OrientedEdge {
+        OrientedEdge { edge, forward: false }
+    }
+
+    fn uneven() -> Divisions {
+        Divisions(vec![Edge { halves: [2, 1], at: vec![0.0, 0.2, 0.5, 1.0] }])
+    }
+
+    #[test]
+    fn divisions_count_both_halves() {
+        assert_eq!((uneven().count(forward(0)), uneven().count(back(0))), (3, 3));
+    }
+
+    #[test]
+    fn divisions_swap_with_the_direction() {
+        assert_eq!((uneven().halves(forward(0)), uneven().halves(back(0))), ([2, 1], [1, 2]));
+        assert_eq!(uneven().positions(forward(0)), [0.0, 0.2, 0.5, 1.0]);
+        assert_eq!(uneven().positions(back(0)), [0.0, 0.5, 0.8, 1.0]);
+    }
+
+    /// `brick` 沿 x 的邊，長 4；回傳各點的 x 座標。
+    fn breaks(points: &[f64], split: bool) -> (Breaks, Vec<f64>) {
+        let b = brick();
+        let e = edge_at(&b, [2.0, 0.0, 0.0]);
+        let points: Vec<P3> = points.iter().map(|&x| [x, 0.0, 0.0]).collect();
+        let found = Breaks::new(&b, e, &points, split);
+        let mut x: Vec<f64> = b.edge_points(e, &found.at).iter().map(|p| p[0]).collect();
+        x.sort_by(f64::total_cmp);
+        (found, x)
+    }
+
+    fn close(got: &[f64], want: &[f64]) {
+        assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "得到 {got:?}，應為 {want:?}");
+    }
+
+    #[test]
+    fn breaks_new_collects_points_on_the_edge() {
+        let (b, x) = breaks(&[1.0, 1.0, 9.0], false);
+        close(&x, &[0.0, 1.0, 4.0]);
+        assert!(b.middle.is_none() && (b.length - 4.0).abs() < 1e-9);
+        // 需要分成兩半時，沒有靠近中央的點就加上中點。
+        let (b, x) = breaks(&[0.5], true);
+        close(&x, &[0.0, 0.5, 2.0, 4.0]);
+        assert_eq!(b.at[b.middle.unwrap()], 0.5);
+        let (b, x) = breaks(&[1.8], true);
+        close(&x, &[0.0, 1.8, 4.0]);
+        assert_eq!(b.middle, Some(1));
+    }
+
+    #[test]
+    fn breaks_segments_split_at_the_middle() {
+        let b = |middle| Breaks { at: vec![0.0, 0.25, 0.5, 1.0], middle, length: 8.0, from_start: true };
+        assert_eq!(b(None).segments(), [vec![2.0, 2.0, 4.0], vec![]]);
+        assert_eq!(b(Some(2)).segments(), [vec![2.0, 2.0], vec![4.0]]);
+    }
+
+    #[test]
+    fn breaks_place_divides_each_segment_evenly() {
+        let b = Breaks { at: vec![0.0, 0.5, 1.0], middle: Some(1), length: 8.0, from_start: true };
+        assert_eq!(b.place([1, 2]), [0.0, 0.5, 0.75, 1.0]);
+        let b = Breaks { middle: None, ..b };
+        assert_eq!(b.place([3, 0]), [0.0, 0.25, 0.5, 1.0]);
+    }
+
+    #[test]
+    fn groups_join_transitively() {
+        let mut g = Groups::new(5);
+        assert!((0..5).all(|i| g.root(i) == i));
+        g.join(0, 1);
+        g.join(3, 4);
+        g.join(1, 3);
+        assert!([1, 3, 4].iter().all(|&i| g.root(i) == g.root(0)));
+        assert_ne!(g.root(2), g.root(0));
+    }
+
+    #[test]
+    fn links_new_numbers_edges_across_parts() {
+        let (a, b) = (brick(), wedge());
+        let l = Links::new(&[&a, &b]);
+        assert_eq!((l.start, l.whole.0.len(), l.half.0.len()), (vec![0, 12, 21], 21, 42));
+    }
+
+    #[test]
+    fn links_half_id_follows_the_direction() {
+        let (a, b) = (brick(), wedge());
+        let l = Links::new(&[&a, &b]);
+        assert_eq!([forward(3), back(3)].map(|e| [l.half_id(1, e, false), l.half_id(1, e, true)]), [[30, 31], [31, 30]]);
+    }
+
+    #[test]
+    fn links_same_matches_halves_by_direction() {
+        let b = brick();
+        let mut l = Links::new(&[&b]);
+        l.same((0, forward(0)), (0, forward(1)));
+        l.same((0, forward(0)), (0, back(2)));
+        assert!(l.whole.root(0) == l.whole.root(1) && l.whole.root(0) == l.whole.root(2));
+        assert!(l.half.root(0) == l.half.root(2) && l.half.root(0) == l.half.root(5), "方向相反時前後半對調");
+        assert_ne!(l.half.root(0), l.half.root(1));
+    }
+
+    #[test]
+    fn links_polygon_joins_across_each_spoke() {
+        let b = brick();
+        let mut l = Links::new(&[&b]);
+        l.polygon(0, &[forward(0), forward(1), forward(2)]);
+        assert_eq!(l.must_split, [0, 1, 2]);
+        // 第 1 邊的輻線：第 0 邊後半與第 2 邊前半。
+        assert_eq!(l.half.root(1), l.half.root(4));
+        assert_ne!(l.half.root(0), l.half.root(1));
+    }
+
+    #[test]
+    fn divide_gives_parallel_edges_the_same_count() {
+        let b = brick();
+        let shapes = [classify(&b).ok().unwrap()];
+        let mut seeds = Seeds::size(1.0);
+        let count = |d: &Divisions, p: P3| d.count(forward(edge_at(&b, p)));
+        let d = divide(&[&b], &shapes, &seeds).remove(0);
+        assert_eq!([[2.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 0.5]].map(|p| count(&d, p)), [4, 2, 1]);
+        seeds.edges.insert((0, edge_at(&b, [2.0, 0.0, 0.0])), 7);
+        let d = divide(&[&b], &shapes, &seeds).remove(0);
+        assert_eq!((count(&d, [2.0, 2.0, 1.0]), count(&d, [0.0, 1.0, 0.0])), (7, 2));
+    }
+
+    #[test]
+    fn divide_splits_prism_ends_in_halves() {
+        let w = wedge();
+        let d = divide(&[&w], &[classify(&w).ok().unwrap()], &Seeds::size(1.0)).remove(0);
+        // 高度 3，不必從中點分開；底邊分成兩半，而且每半至少一份。
+        assert_eq!(d.halves(forward(edge_at(&w, [2.0, 2.0, 1.5]))), [3, 0]);
+        let base = d.halves(forward(edge_at(&w, [1.0, 1.0, 0.0])));
+        assert!(base.iter().all(|&n| n >= 2), "斜邊長 2.83：{base:?}");
+    }
+
+    #[test]
+    fn divide_faces_only_links_the_given_rings() {
+        let b = brick();
+        let top = b.faces()[face_at(&b, [2.0, 1.0, 1.0])].loops[0].clone();
+        let mut seeds = Seeds::size(1.0);
+        seeds.edges.insert((0, edge_at(&b, [2.0, 0.0, 1.0])), 6);
+        let d = divide_faces(&[&b], &[(0, top)], &seeds).remove(0);
+        let count = |p: P3| d.count(forward(edge_at(&b, p)));
+        assert_eq!([[2.0, 2.0, 1.0], [2.0, 0.0, 0.0]].map(count), [6, 4]);
+        // 三角形的面從中點分開。
+        let w = wedge();
+        let end = w.faces()[triangle(&w)].loops[0].clone();
+        let d = divide_faces(&[&w], &[(0, end.clone())], &Seeds::size(1.0)).remove(0);
+        assert!(end.iter().all(|&e| d.halves(e).iter().all(|&n| n > 0)));
+    }
+
+    #[test]
+    fn settle_links_edges_shared_by_neighbours() {
+        let parts = cut(&[brick()], [1.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let solids: Vec<&Solid> = parts.iter().collect();
+        let shared = [1.0, 1.0, 0.0];
+        let mut seeds = Seeds::size(1.0);
+        seeds.edges.insert((0, edge_at(&parts[0], shared)), 5);
+        let d = settle(&solids, Links::new(&solids), &seeds);
+        assert_eq!(d[1].count(forward(edge_at(&parts[1], shared))), 5);
+        // 指定的份數比必要的段數少時，以段數為準。
+        let seeds = Seeds { points: vec![[1.0, 0.5, 0.0], [1.0, 1.5, 0.0]], edges: [((0, edge_at(&parts[0], shared)), 1)].into(), ..Seeds::size(9.0) };
+        let d = settle(&solids, Links::new(&solids), &seeds);
+        assert_eq!(d[0].count(forward(edge_at(&parts[0], shared))), 3);
     }
 }

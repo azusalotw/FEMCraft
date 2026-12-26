@@ -95,9 +95,12 @@ cargo run --release -p femcraft -- 零件.step   # 直接開檔，也可以是 .
 ## 測試
 
 ```sh
-cargo test
+cargo test                     # 全部
+cargo test --workspace --lib   # 只跑單元測試
 python3 -m unittest discover verification/abaqus   # Abaqus 結果的轉檔程式
 ```
+
+每個函式都要有單元測試，寫在同一個檔案最後的 `mod tests`；新增函式時一起加上。`crates/*/tests/` 是整合測試，和理論解、OpenCASCADE 或實際畫面比較。
 
 幾何測試把切割後的體積和 OpenCASCADE 的結果比較，容許相對誤差 1e-6。介面測試會實際畫出視窗並模擬滑鼠操作，圖片存在 `target/tmp/ui/`。
 

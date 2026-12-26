@@ -238,3 +238,140 @@ fn borders(
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{brick, cut, edge_at, face_at, h_beam, plate_hole, triangle, wedge};
+
+    fn top(s: &Solid) -> usize {
+        face_at(s, [2.0, 1.0, 1.0])
+    }
+
+    fn end(s: &Solid) -> usize {
+        face_at(s, [4.0, 1.0, 0.5])
+    }
+
+    /// `brick` 的上表面，元素大小 1。
+    fn topped() -> (Solid, ShellMesh) {
+        let b = brick();
+        let m = shell_mesh(&[&b], &[(0, top(&b))], &Seeds::size(1.0)).unwrap();
+        (b, m)
+    }
+
+    fn divisions(s: &Solid, face: usize) -> (Vec<OrientedEdge>, Divisions) {
+        let ring = s.faces()[face].loops[0].clone();
+        let d = seeds::divide_faces(&[s], &[(0, ring.clone())], &Seeds::size(1.0)).remove(0);
+        (ring, d)
+    }
+
+    #[test]
+    fn face_nodes_of_shells_and_neighbours() {
+        let (b, m) = topped();
+        assert_eq!(m.face_nodes((0, top(&b))).len(), 5 * 3);
+        // 端面沒切網格，只有和上表面交線上的 3 個節點。
+        let on_end = m.face_nodes((0, end(&b)));
+        assert_eq!(on_end.len(), 3);
+        assert!(on_end.iter().all(|&n| m.mesh.nodes[n][0] == 4.0));
+        assert!(m.face_nodes((0, face_at(&b, [2.0, 1.0, 0.0]))).is_empty());
+    }
+
+    #[test]
+    fn worst_names_the_most_distorted_element() {
+        let (_, mut m) = topped();
+        assert!((m.worst().0 - 1.0).abs() < 1e-9);
+        let node = m.mesh.quads[5][0];
+        m.mesh.nodes[node][0] += 0.3;
+        let (quality, e) = m.worst();
+        assert!(quality < 0.97 && m.mesh.quads[e].contains(&node));
+    }
+
+    #[test]
+    fn check_face_counts_sides() {
+        assert_eq!(check_face(&brick(), 0), Ok(()));
+        let p = plate_hole();
+        let holed = p.faces().iter().position(|f| f.loops.len() == 2).unwrap();
+        assert_eq!(check_face(&p, holed), Err(FaceProblem::Hole));
+        // H 型鋼的截面有 12 條邊。
+        let h = h_beam();
+        let section = h.faces().iter().position(|f| f.loops[0].len() == 12).unwrap();
+        assert_eq!(check_face(&h, section), Err(FaceProblem::Sides(12)));
+    }
+
+    #[test]
+    fn shell_mesh_joins_faces_and_refuses_bad_input() {
+        let b = brick();
+        let run = |faces: &[FaceId], size: f64| shell_mesh(&[&b], faces, &Seeds::size(size));
+        let (t, e) = ((0, top(&b)), (0, end(&b)));
+        let m = run(&[t, e], 1.0).unwrap();
+        // 上表面 4×2、端面 2×1，共用一排 3 個節點。
+        assert_eq!((m.mesh.quads.len(), m.mesh.nodes.len()), (10, 15 + 3));
+        assert_eq!((m.element_face[0], m.element_face[9], m.faces[&e].len()), (t, e, 2));
+        assert!(matches!(run(&[t], 0.0), Err(Error::Size)));
+        assert!(matches!(run(&[], 1.0), Err(Error::NoFaces)));
+        assert!(matches!(run(&[t, t], 1.0), Err(Error::SameFace(..))));
+        assert!(matches!(run(&[t], 1e-3), Err(Error::TooMany(8_000_000))));
+    }
+
+    #[test]
+    fn element_count_agrees_with_the_mesh() {
+        for (s, f) in [(brick(), 0), (wedge(), triangle(&wedge()))] {
+            let (ring, d) = divisions(&s, f);
+            let want = shell_mesh(&[&s], &[(0, f)], &Seeds::size(1.0)).unwrap().mesh.quads.len();
+            assert_eq!(element_count(&ring, &d), want);
+        }
+    }
+
+    #[test]
+    fn reversed_turns_the_line_around() {
+        assert_eq!(reversed(vec![[1.0; 3], [2.0; 3], [3.0; 3]]), [[3.0; 3], [2.0; 3], [1.0; 3]]);
+    }
+
+    #[test]
+    fn sheets_cover_the_whole_face() {
+        for (s, f, count, area) in [(brick(), top(&brick()), 1, 8.0), (wedge(), triangle(&wedge()), 3, 2.0)] {
+            let (ring, d) = divisions(&s, f);
+            let found = sheets(&s, f, &ring, &d);
+            assert_eq!(found.len(), count);
+            let mut mesh = QuadMesh::default();
+            found.iter().for_each(|x| append(&mut mesh, x, &mut Vec::new()));
+            assert!(((0..mesh.quads.len()).map(|e| mesh.area(e)).sum::<f64>() - area).abs() < 1e-9);
+        }
+    }
+
+    #[test]
+    fn append_continues_the_numbering() {
+        let sheet: Sheet = (0..3).map(|i| (0..2).map(|j| [f64::from(i), f64::from(j), 0.0]).collect()).collect();
+        let (mut mesh, mut first, mut second) = (QuadMesh::default(), Vec::new(), Vec::new());
+        append(&mut mesh, &sheet, &mut first);
+        append(&mut mesh, &sheet, &mut second);
+        assert_eq!((first, second), (vec![0, 1], vec![2, 3]));
+        assert_eq!((mesh.quads[0], mesh.quads[2], mesh.nodes.len()), ([0, 2, 3, 1], [6, 8, 9, 7], 12));
+    }
+
+    #[test]
+    fn face_outwards_turns_inverted_faces() {
+        let (b, right) = topped();
+        let mut m = right.clone();
+        m.mesh.quads.iter_mut().for_each(|q| q.swap(1, 3));
+        face_outwards(&[&b], &[0], &mut m).unwrap();
+        assert_eq!(m.mesh.quads, right.mesh.quads);
+        // 本來就朝外的不動。
+        face_outwards(&[&b], &[0], &mut m).unwrap();
+        assert_eq!(m.mesh.quads, right.mesh.quads);
+    }
+
+    #[test]
+    fn borders_reach_neighbouring_parts() {
+        let parts = cut(&[brick()], [2.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
+        let solids: Vec<&Solid> = parts.iter().collect();
+        let f = face_at(&parts[0], [parts[0].bounds().unwrap()[0][0] + 1.0, 1.0, 1.0]);
+        let shared = [2.0, 1.0, 1.0];
+        let lines = [((0, edge_at(&parts[0], shared)), vec![[7, 8], [8, 9]])].into();
+        let found = borders(&solids, &[((0, f), vec![0])].into(), &lines);
+        // 第 0 塊的切割面，以及第 1 塊的切割面與上表面，都碰到這條邊；殼面本身不算。
+        assert!(!found.contains_key(&(0, f)));
+        assert_eq!(found.keys().map(|k| k.0).collect::<Vec<_>>(), [0, 1, 1]);
+        assert!(found.values().all(|s| *s == [[7, 8], [8, 9]]));
+    }
+}

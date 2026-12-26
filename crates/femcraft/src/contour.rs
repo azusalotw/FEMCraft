@@ -95,3 +95,72 @@ pub fn quad(d: &mut Drawing, p: [P3; 4], plain: [u8; 3], contour: Option<([f64; 
     d.surface.extend([0, 1, 2, 0, 2, 3].map(corner));
     d.lines.extend([0, 1, 1, 2, 2, 3, 3, 0].map(|i| Vertex::new(p[i], [0.0; 3], EDGE)));
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state() -> State {
+        State {
+            title: String::new(),
+            displacement: vec![[3.0, 0.0, 4.0], [0.0; 3]],
+            nodal_stress: vec![[-7.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]],
+            nodal_plastic: vec![0.1, 0.2],
+        }
+    }
+
+    #[test]
+    fn name_is_different_for_every_field() {
+        let mut names = Field::ALL.map(Field::name).to_vec();
+        assert_eq!((names[0], names[4]), ("Mises 應力 (MPa)", "S12 (MPa)"));
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), Field::ALL.len());
+    }
+
+    #[test]
+    fn values_pick_the_right_quantity() {
+        assert_eq!(Field::Mises.values(&state())[0], 7.0);
+        assert_eq!(Field::Stress(4).values(&state()), [0.0, 5.0]);
+        assert_eq!(Field::Displacement.values(&state()), [5.0, 0.0]);
+        assert_eq!(Field::Plastic.values(&state()), [0.1, 0.2]);
+    }
+
+    #[test]
+    fn range_covers_all_values() {
+        assert_eq!(range(&[2.0, -1.0, 5.0]), [-1.0, 5.0]);
+        assert_eq!(range(&[4.0]), [4.0, 4.0]);
+    }
+
+    #[test]
+    fn color_runs_from_blue_through_green_to_red() {
+        let [low, middle, high] = [0, 6, BANDS - 1].map(color);
+        assert!(low[2] == 255 && low[0] == 0, "{low:?}");
+        assert!(middle[1] == 255 && middle[2] == 0, "{middle:?}");
+        assert!(high[0] == 255 && high[2] == 0, "{high:?}");
+    }
+
+    #[test]
+    fn draw_covers_the_boundary() {
+        let mesh = Mesh::block([0.0; 3], [2.0, 1.0, 1.0], [2, 1, 1]);
+        let boundary = mesh.boundary();
+        let plain = |e: usize| [e as u8, 0, 0];
+        let d = draw(&mesh, &mesh.nodes, &boundary, None, plain);
+        assert_eq!((d.surface.len(), d.lines.len()), (10 * 6, 10 * 8));
+        assert!(d.surface.iter().zip(boundary.iter().flat_map(|f| [f.0; 6])).all(|(v, e)| v.color[0] == e as u8 && v.value < 0.0));
+        // 值就是 x 座標時，顏色要跟著位置變。
+        let x: Vec<f64> = mesh.nodes.iter().map(|p| p[0]).collect();
+        let d = draw(&mesh, &mesh.nodes, &boundary, Some((&x, [0.0, 2.0])), plain);
+        assert!(d.surface.iter().all(|v| v.value == v.position[0] / 2.0));
+    }
+
+    #[test]
+    fn quad_has_a_unit_normal_and_an_outline() {
+        let p = [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0], [2.0, 3.0, 0.0], [0.0, 3.0, 0.0]];
+        let mut d = Drawing::default();
+        quad(&mut d, p, [1, 2, 3], Some(([5.0; 4], [5.0, 5.0])));
+        assert!(d.surface.iter().all(|v| v.normal == [0.0, 0.0, 1.0] && v.value == 0.0), "全部同值時是最低的一格");
+        assert_eq!(d.lines[1].position, d.lines[2].position);
+        assert_eq!(d.lines[0].position, d.lines[7].position, "邊線要封閉");
+    }
+}

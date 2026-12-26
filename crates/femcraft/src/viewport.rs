@@ -273,3 +273,122 @@ impl egui_wgpu::CallbackTrait for Callback {
         pass.draw(0..3, 0..1);
     }
 }
+
+/// 需要 GPU 或軟體驅動，和 tests/ui.rs 一樣。
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui_kittest::{Harness, wgpu::{create_render_state, default_wgpu_setup}};
+    use egui_wgpu::CallbackTrait;
+
+    /// 直接用裁切座標畫圖。
+    const IDENTITY: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    const FRONT: [f64; 3] = [0.0, 0.0, 1.0];
+
+    fn state() -> egui_wgpu::RenderState {
+        create_render_state(default_wgpu_setup(), egui_wgpu::RendererOptions::PREDICTABLE)
+    }
+
+    /// 蓋住畫面左半邊的紅色三角形，加一條中央偏右的綠色直線。
+    fn drawing(version: u64) -> Drawing {
+        let red = |x: f64, y: f64| Vertex::new([x, y, 0.5], FRONT, [255, 0, 0]);
+        let green = |y: f64| Vertex::new([0.505, y, 0.4], FRONT, [0, 255, 0]);
+        Drawing { version, surface: vec![red(-1.0, -3.0), red(-1.0, 3.0), red(0.0, 0.0)], lines: vec![green(-1.0), green(1.0)] }
+    }
+
+    struct Window(Arc<Drawing>);
+
+    impl eframe::App for Window {
+        fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+            paint(ui.painter(), ui.ctx().content_rect(), self.0.clone(), IDENTITY, FRONT);
+        }
+    }
+
+    #[test]
+    fn vertex_new_uses_its_own_color() {
+        let v = Vertex::new([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [4, 5, 6]);
+        assert_eq!((v.position, v.normal, v.color, v.value), ([1.0, 2.0, 3.0], [0.0, 1.0, 0.0], [4, 5, 6, 255], -1.0));
+    }
+
+    #[test]
+    fn a_drawing_reaches_the_screen_and_is_replaced_by_a_newer_one() {
+        let mut h = Harness::builder().with_size([200.0, 100.0]).with_pixels_per_point(1.0).wgpu().build_eframe(|cc| {
+            install(cc.wgpu_render_state.as_ref().unwrap());
+            Window(Arc::new(drawing(1)))
+        });
+        h.run();
+        let near = |got: &image::Rgba<u8>, want: [u8; 3]| (0..3).all(|i| got[i].abs_diff(want[i]) <= 3);
+        let img = h.render().unwrap();
+        assert!(near(img.get_pixel(20, 50), [255, 0, 0]), "{:?}", img.get_pixel(20, 50));
+        assert!(near(img.get_pixel(190, 50), BACKGROUND), "{:?}", img.get_pixel(190, 50));
+        assert!((140..160).any(|x| {
+            let p = img.get_pixel(x, 50);
+            p[1] > 200 && p[0] < 200 && p[2] < 200
+        }), "沒有畫出綠線");
+        h.state_mut().0 = Arc::new(Drawing { version: 2, ..Default::default() });
+        h.run();
+        assert!(h.render().unwrap().pixels().all(|p| near(p, BACKGROUND)), "換成空的內容");
+    }
+
+    #[test]
+    fn install_makes_the_gpu_objects_available() {
+        let rs = state();
+        assert!(rs.renderer.read().callback_resources.get::<Gpu>().is_none());
+        install(&rs);
+        let renderer = rs.renderer.read();
+        let gpu = renderer.callback_resources.get::<Gpu>().unwrap();
+        assert!(gpu.format == rs.target_format && gpu.uploaded.is_none() && gpu.target.is_none());
+    }
+
+    #[test]
+    fn resize_only_when_the_size_changes() {
+        let rs = state();
+        let mut gpu = Gpu::new(&rs.device, rs.target_format);
+        gpu.resize(&rs.device, [30, 20]);
+        let first = gpu.target.as_ref().unwrap().image.clone();
+        assert_eq!(gpu.target.as_ref().unwrap().size, [30, 20]);
+        gpu.resize(&rs.device, [30, 20]);
+        assert!(gpu.target.as_ref().unwrap().image == first, "大小沒變就沿用");
+        gpu.resize(&rs.device, [40, 20]);
+        assert!(gpu.target.as_ref().unwrap().image != first);
+    }
+
+    #[test]
+    fn prepare_uploads_each_version_once() {
+        let rs = state();
+        install(&rs);
+        let mut renderer = rs.renderer.write();
+        let mut run = |d: Drawing| {
+            let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: [30, 20], pixels_per_point: 1.0 };
+            let mut encoder = rs.device.create_command_encoder(&Default::default());
+            let c = Callback { drawing: Arc::new(d), view: [0.0; 20], size: [30, 20] };
+            assert!(c.prepare(&rs.device, &rs.queue, &screen, &mut encoder, &mut renderer.callback_resources).is_empty());
+            rs.queue.submit([encoder.finish()]);
+            let up = renderer.callback_resources.get::<Gpu>().unwrap().uploaded.as_ref().unwrap();
+            (up.version, up.surface.as_ref().map(|s| s.1), up.lines.as_ref().map(|s| s.1))
+        };
+        assert_eq!(run(drawing(1)), (1, Some(3), Some(2)));
+        assert_eq!(run(Drawing { version: 1, ..Default::default() }), (1, Some(3), Some(2)), "版本沒變就不重傳");
+        assert_eq!(run(Drawing { version: 2, ..Default::default() }), (2, None, None));
+    }
+
+    #[test]
+    fn draw_without_anything_uploaded_does_nothing() {
+        let rs = state();
+        let gpu = Gpu::new(&rs.device, rs.target_format);
+        let mut encoder = rs.device.create_command_encoder(&Default::default());
+        gpu.draw(&mut encoder);
+        rs.queue.submit([encoder.finish()]);
+    }
+
+    #[test]
+    fn paint_adds_one_callback_in_the_rectangle() {
+        let rect = egui::Rect::from_min_size(egui::pos2(10.0, 20.0), egui::vec2(30.0, 40.0));
+        let mut output = egui::Context::default().run_ui(Default::default(), |ui| {
+            paint(ui.painter(), rect, Arc::default(), IDENTITY, FRONT);
+        });
+        output.textures_delta.clear();
+        let found: Vec<_> = output.shapes.iter().filter_map(|s| if let egui::Shape::Callback(c) = &s.shape { Some(c.rect) } else { None }).collect();
+        assert_eq!(found, [rect]);
+    }
+}

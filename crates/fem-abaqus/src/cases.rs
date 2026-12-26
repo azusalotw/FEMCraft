@@ -363,4 +363,36 @@ mod tests {
             assert_eq!(case(&format!("explicit_{kind}")).solve().unwrap().len(), 21);
         }
     }
+
+    #[test]
+    fn scatter_and_names_are_fixed() {
+        assert!((0..100).all(|i| scatter(i).abs() <= 1.0));
+        assert!(scatter(0) != scatter(1));
+        assert_eq!([ElementType::C3D8, ElementType::C3D8R].map(solid_name), ["c3d8", "c3d8r"]);
+    }
+
+    #[test]
+    fn quads_share_nodes_between_neighbours() {
+        assert_eq!(quads(2, 2), [[0, 1, 4, 3], [1, 2, 5, 4], [3, 4, 7, 6], [4, 5, 8, 7]]);
+    }
+
+    /// 只有內部節點移動，固定端與外表面不變。
+    #[test]
+    fn beam_moves_only_inner_nodes() {
+        let (straight, crooked) = (beam(ElementType::C3D8, [4.0, 2.0, 2.0], [4, 2, 2], 0.0), beam(ElementType::C3D8, [4.0, 2.0, 2.0], [4, 2, 2], 0.2));
+        let moved = straight.mesh.nodes.iter().zip(&crooked.mesh.nodes).filter(|(a, b)| a != b).count();
+        assert_eq!((moved, crooked.fixed.len()), (3, 27));
+    }
+
+    #[test]
+    fn press_and_push_load_the_chosen_face() {
+        let mut m = beam(ElementType::C3D8, [4.0, 2.0, 2.0], [4, 2, 2], 0.0);
+        assert_eq!((faces(&m, 0, 4.0).len(), faces(&m, 2, 2.0).len(), faces(&m, 0, 0.5).len()), (4, 8, 0));
+        push(&mut m, 0, 4.0, [6.0, 0.0, -3.0]);
+        let f = m.nodal_forces().unwrap();
+        let total: P3 = std::array::from_fn(|a| f.iter().map(|f| f[a]).sum());
+        assert!([6.0, 0.0, -3.0].iter().zip(total).all(|(w, g)| (w - g).abs() < 1e-12), "{total:?}");
+        press(&mut m, 2, 2.0, 0.5);
+        assert_eq!(m.loads.iter().filter(|l| matches!(l, Load::Pressure { pressure: 0.5, .. })).count(), 8);
+    }
 }

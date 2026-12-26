@@ -166,6 +166,8 @@ impl Player {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{click, panel};
+    use egui_kittest::kittest::Queryable;
 
     #[test]
     fn units_are_converted_for_the_solver() {
@@ -176,5 +178,99 @@ mod tests {
         // 鋼的縱波波速約 5.9 km/s，單位是 mm/s。
         let speed = fem_core::Elastic::new(210_000.0, 0.3).unwrap().wave_speed(s.density);
         assert!((5.8e6..6.1e6).contains(&speed), "{speed}");
+    }
+
+    fn frame(kinetic: f64, strain: f64, hourglass: f64) -> fem_core::Frame {
+        fem_core::Frame {
+            time: 0.0,
+            displacement: Vec::new(),
+            reaction: Vec::new(),
+            nodal_stress: Vec::new(),
+            stress: Vec::new(),
+            energy: fem_core::Energy { kinetic, strain, hourglass, ..Default::default() },
+        }
+    }
+
+    #[test]
+    fn default_is_steel_under_a_sudden_load() {
+        assert_eq!(Dynamic::default(), Dynamic { density: 7850.0, duration: 5.0, gradual: false });
+        assert_eq!(Method::default(), Method::Static);
+    }
+
+    #[test]
+    fn warnings_appear_only_when_needed() {
+        let run = |gradual: bool, frames: Vec<fem_core::Frame>, largest: f64| {
+            Dynamic { gradual, ..Dynamic::default() }.warnings(&History { frames, steps: 1, increment: 1.0 }, largest, 100.0)
+        };
+        assert_eq!(run(true, vec![frame(0.0, 1.0, 0.01)], 1.0), "");
+        assert!(run(false, vec![frame(0.0, 1.0, 0.2), frame(0.0, 0.5, 0.0)], 1.0).contains("沙漏能量佔 20%"));
+        assert!(run(false, vec![frame(0.0, 1.0, 0.0)], 11.0).contains("位移很大"));
+        assert!(run(true, vec![frame(0.5, 1.0, 0.0)], 1.0).contains("還在晃動"));
+        assert_eq!(run(false, vec![frame(0.5, 1.0, 0.0)], 1.0), "", "瞬間加力本來就會晃動");
+    }
+
+    #[test]
+    fn settings_show_time_only_for_explicit() {
+        let state = (Method::Static, Dynamic::default(), false);
+        let mut h = panel([800.0, 600.0], |ui, (method, d, changed): &mut (Method, Dynamic, bool)| *changed |= settings(ui, method, d), state);
+        h.run();
+        assert!(h.query_by_label("分析時間").is_none() && !h.state().2);
+        click(&mut h, "動態（explicit）");
+        assert_eq!((h.state().0, h.state().2), (Method::Explicit, true));
+        assert!(h.query_all_by_label("分析時間").next().is_some());
+        h.state_mut().2 = false;
+        h.run();
+        assert!(!h.state().2, "沒有操作就沒有改動");
+        click(&mut h, "加力方式");
+        click(&mut h, "慢慢加上");
+        assert!(h.state().1.gradual && h.state().2);
+    }
+
+    #[test]
+    fn amplitude_names() {
+        assert_eq!([true, false].map(amplitude), ["慢慢加上", "瞬間加上"]);
+    }
+
+    #[test]
+    fn progress_rounds_the_time_left_up() {
+        let left = |s: u64| progress(0.5, Duration::from_secs(s));
+        assert_eq!(progress(0.005, Duration::from_secs(9)), "計算中… 0%", "剛開始還估不準");
+        assert_eq!(left(0), "計算中… 50%，大約還要 1 秒");
+        assert_eq!(left(60), "計算中… 50%，大約還要 2 分鐘");
+        assert_eq!(left(5400), "計算中… 50%，大約還要 1.5 小時");
+    }
+
+    #[test]
+    fn player_steps_and_plays() {
+        let states: Vec<State> = (0..3).map(|i| State {
+            title: format!("第 {i} 刻"),
+            displacement: Vec::new(),
+            nodal_stress: Vec::new(),
+            nodal_plastic: Vec::new(),
+        }).collect();
+        let mut h = panel([800.0, 600.0], move |ui, (player, shown, moved): &mut (Player, usize, bool)| {
+            *moved = player.show(ui, &states, shown);
+        }, (Player::default(), 1, false));
+        h.run();
+        h.get_by_label("第 1 刻");
+        click(&mut h, "下一刻");
+        assert_eq!(h.state().1, 2);
+        h.get_by_label("下一刻").click();
+        h.run();
+        assert_eq!(h.state().1, 2, "已經是最後一刻");
+        click(&mut h, "上一刻");
+        assert_eq!(h.state().1, 1);
+        // 播放一輪之內，三個時刻都要出現。
+        h.get_by_label("播放").click();
+        h.run_steps(2);
+        let mut seen = [false; 3];
+        for _ in 0..(1.1 * PLAY_SECONDS / 0.25).ceil() as usize + 8 {
+            h.step();
+            seen[h.state().1] = true;
+        }
+        assert_eq!(seen, [true; 3]);
+        h.get_by_label("暫停").click();
+        h.run();
+        h.get_by_label("播放");
     }
 }

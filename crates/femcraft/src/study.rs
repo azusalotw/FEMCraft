@@ -208,6 +208,95 @@ mod tests {
         }
     }
 
+    fn block() -> HexMesh {
+        fem_mesh::mesh(&[&Solid::block([0.0; 3], [2.0, 1.0, 1.0]).unwrap()], &fem_mesh::Seeds::size(1.0)).unwrap()
+    }
+
+    /// 一端固定、另一端受力的小模型。
+    fn model() -> Model {
+        let mut m = Study::default().model(&block(), ElementType::C3D8).unwrap();
+        m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+        let node = m.mesh.nodes_where(|p| p == [2.0, 1.0, 1.0])[0];
+        m.loads.push(Load::Force { node, force: [100.0, 0.0, 0.0] });
+        m
+    }
+
+    #[test]
+    fn supports_are_not_loads() {
+        let kinds = [Kind::Fix([true; 3]), Kind::Clamp([true; 3]), Kind::Pressure(1.0), Kind::Force([1.0; 3])];
+        assert_eq!(kinds.map(|k| k.is_support()), [true, true, false, false]);
+    }
+
+    #[test]
+    fn describe_every_kind() {
+        let text = |kind| Condition { kind, faces: vec![(0, 0), (0, 1)] }.describe();
+        assert_eq!(text(Kind::Fix([true, false, true])), "固定 XZ（2 個面）");
+        assert_eq!(text(Kind::Clamp([false, true, false])), "固定 Y 轉角（2 個面）");
+        assert_eq!(text(Kind::Pressure(2.5)), "壓力 2.5 MPa（2 個面）");
+        assert_eq!(text(Kind::Force([1.0, 0.0, -3.0])), "合力 (1, 0, -3) N（2 個面）");
+    }
+
+    #[test]
+    fn default_is_linear_static_steel() {
+        let s = Study::default();
+        assert_eq!((s.e, s.nu, s.element, s.method), (210_000.0, 0.3, Element::Solid(ElementType::C3D8R), Method::Static));
+        assert!(s.conditions.is_empty());
+    }
+
+    #[test]
+    fn analysis_follows_the_settings() {
+        let mut s = Study::default();
+        assert!(matches!(s.analysis(), Ok(Analysis::Linear)));
+        s.nonlinear.large = true;
+        assert!(matches!(s.analysis(), Ok(Analysis::Nonlinear(n)) if n.large));
+        s.nonlinear.plastic = true;
+        s.nonlinear.table.clear();
+        assert!(s.analysis().is_err());
+        s.method = Method::Explicit;
+        assert!(matches!(s.analysis(), Ok(Analysis::Explicit(_))), "動態分析不看塑性的表");
+    }
+
+    #[test]
+    fn model_turns_pressure_and_clamps_into_the_mesh() {
+        let mesh = block();
+        let end = (0..6).find(|&f| mesh.face_nodes(0, f).iter().all(|&n| mesh.mesh.nodes[n][0] == 2.0)).unwrap();
+        let mut study = Study {
+            conditions: vec![
+                Condition { kind: Kind::Clamp([true, false, true]), faces: vec![(0, end)] },
+                Condition { kind: Kind::Pressure(3.0), faces: vec![(0, end)] },
+            ],
+            ..Default::default()
+        };
+        let m = study.model(&mesh, ElementType::C3D8).unwrap();
+        assert_eq!(m.fixed.len(), 4 * 2, "實體沒有轉角");
+        assert!(matches!(m.loads[..], [Load::Pressure { pressure: 3.0, .. }]));
+        study.e = -1.0;
+        assert!(study.model(&mesh, ElementType::C3D8).is_err());
+    }
+
+    #[test]
+    fn solve_answers_from_the_background() {
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        let nonlinear = fem_core::Nonlinear { hardening: None, large: true, increments: 2 };
+        let explicit = Explicit { density: 7.85e-9, duration: 1e-5, amplitude: fem_core::Amplitude::Smooth, frames: 2 };
+        for (i, analysis) in [Analysis::Linear, Analysis::Nonlinear(nonlinear), Analysis::Explicit(explicit)].into_iter().enumerate() {
+            let woken = Arc::new(AtomicUsize::new(0));
+            let count = woken.clone();
+            let all: Vec<Update> = solve(model(), analysis, move || { count.fetch_add(1, Ordering::SeqCst); }).into_iter().collect();
+            let Some((Update::Done(Ok(answer)), progress)) = all.split_last() else { panic!("第 {i} 種沒有算完") };
+            assert!(match i {
+                0 => matches!(answer, Outcome::Static(_)) && progress.is_empty(),
+                1 => matches!(answer, Outcome::Nonlinear(_)) && progress.iter().all(|u| matches!(u, Update::Loading(_))),
+                _ => matches!(answer, Outcome::Explicit(_)) && progress.iter().all(|u| matches!(u, Update::Progress(..))),
+            });
+            assert!(i == 0 || !progress.is_empty());
+            assert!(woken.load(Ordering::SeqCst) >= progress.len());
+        }
+        let mut free = model();
+        free.fixed.clear();
+        assert!(matches!(solve(free, Analysis::Linear, || {}).recv(), Ok(Update::Done(Err(fem_core::Error::Singular)))));
+    }
+
     #[test]
     fn explicit_uses_its_own_hourglass_coefficient() {
         let solid = Solid::block([0.0; 3], [10.0; 3]).unwrap();

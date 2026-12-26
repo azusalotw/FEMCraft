@@ -59,3 +59,53 @@ fn intersect(ray: &Ray, p: P3, q: P3, r: P3) -> Option<f64> {
     let eps = 1e-12;
     (u >= -eps && w >= -eps && u + w <= 1.0 + eps && t > 0.0).then_some(t)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DOWN: P3 = [0.0, 0.0, -1.0];
+
+    /// z = 0 與 z = 1 各一個三角形，分屬第 0 面與第 1 面。
+    fn layers() -> TriMesh {
+        let at = |z: f64| [[0.0, 0.0, z], [2.0, 0.0, z], [0.0, 2.0, z]];
+        TriMesh {
+            positions: [at(0.0), at(1.0)].concat(),
+            normals: vec![DOWN, DOWN, DOWN, [0.0, 0.0, 1.0], [0.6, 0.0, 0.8], [0.0, 0.6, 0.8]],
+            triangles: vec![[0, 1, 2], [3, 4, 5]],
+            tri_face: vec![0, 1],
+            edges: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn pick_returns_the_first_face_hit() {
+        let m = layers();
+        let down = m.pick(&Ray { origin: [0.5, 0.5, 5.0], direction: DOWN }).unwrap();
+        assert_eq!(down, Hit { face: 1, point: [0.5, 0.5, 1.0], t: 4.0 });
+        // 方向長度是 2，距離以它為單位。
+        let up = m.pick(&Ray { origin: [0.5, 0.5, -4.0], direction: [0.0, 0.0, 2.0] }).unwrap();
+        assert_eq!((up.face, up.t), (0, 2.0));
+        assert!(m.pick(&Ray { origin: [5.0, 5.0, 5.0], direction: DOWN }).is_none());
+    }
+
+    #[test]
+    fn face_normal_uses_the_nearest_node_of_that_face() {
+        let m = layers();
+        assert_eq!(m.face_normal(1, [1.9, 0.0, 1.0]), [0.6, 0.0, 0.8]);
+        assert_eq!(m.face_normal(0, [1.9, 0.0, 1.0]), DOWN);
+        assert_eq!(m.face_normal(7, [0.0; 3]), [0.0; 3], "沒有這個面");
+    }
+
+    #[test]
+    fn intersect_handles_edges_and_misses() {
+        let hit = |x: f64, y: f64, z: f64, direction: P3| {
+            intersect(&Ray { origin: [x, y, z], direction }, [0.0; 3], [2.0, 0.0, 0.0], [0.0, 2.0, 0.0])
+        };
+        assert_eq!(hit(0.5, 0.5, 3.0, DOWN), Some(3.0));
+        assert_eq!(hit(1.0, 0.0, 3.0, DOWN), Some(3.0), "邊上也算");
+        assert_eq!(hit(1.5, 1.5, 3.0, DOWN), None, "三角形外");
+        assert_eq!(hit(0.5, 0.5, -3.0, DOWN), None, "在射線後方");
+        assert_eq!(hit(0.5, 0.5, 3.0, [1.0, 0.0, 0.0]), None, "平行");
+    }
+}

@@ -59,3 +59,50 @@ impl Mesh {
         HEX_FACES[face].map(|i| self.hexes[element][i])
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn two() -> Mesh {
+        Mesh::block([1.0, 0.0, 0.0], [5.0, 3.0, 2.0], [2, 1, 1])
+    }
+
+    #[test]
+    fn block_places_nodes_and_elements_regularly() {
+        let m = two();
+        assert_eq!(m.nodes.len(), 3 * 2 * 2);
+        assert_eq!(m.nodes[..3], [[1.0, 0.0, 0.0], [3.0, 0.0, 0.0], [5.0, 0.0, 0.0]]);
+        assert_eq!(m.nodes[11], [5.0, 3.0, 2.0]);
+        assert_eq!(m.hexes, [[0, 1, 4, 3, 6, 7, 10, 9], [1, 2, 5, 4, 7, 8, 11, 10]]);
+    }
+
+    #[test]
+    fn nodes_where_returns_matching_ids_in_order() {
+        assert_eq!(two().nodes_where(|p| p[0] == 5.0), [2, 5, 8, 11]);
+        assert!(two().nodes_where(|p| p[0] > 9.0).is_empty());
+    }
+
+    #[test]
+    fn boundary_leaves_out_the_shared_face() {
+        let outside = two().boundary();
+        assert_eq!(outside.len(), 10);
+        // 第 0 個元素的 +x 面和第 1 個元素的 -x 面貼在一起。
+        assert!(!outside.contains(&(0, 3)) && !outside.contains(&(1, 5)));
+        assert!(outside.is_sorted());
+    }
+
+    /// 每個面的節點從外側看是逆時針：法線要背向元素中心。
+    #[test]
+    fn face_nodes_run_counter_clockwise_from_outside() {
+        let m = Mesh::block([-1.0; 3], [1.0; 3], [1; 3]);
+        let outward = [[0.0, 0.0, -1.0], [0.0, 0.0, 1.0], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
+        for (face, want) in outward.into_iter().enumerate() {
+            let x = m.face_nodes((0, face)).map(|i| m.nodes[i]);
+            let side = |to: usize| -> P3 { std::array::from_fn(|a| (x[to][a] - x[0][a]) / 2.0) };
+            let (a, b) = (side(1), side(3));
+            let normal = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            assert_eq!(normal, want, "第 {face} 面");
+        }
+    }
+}

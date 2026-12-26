@@ -175,6 +175,8 @@ pub fn curve(ui: &mut Ui, points: &[[f64; 2]], shown: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::{click, painted, panel};
+    use egui_kittest::kittest::Queryable;
 
     #[test]
     fn a_flat_curve_means_the_part_gives_way() {
@@ -193,5 +195,122 @@ mod tests {
         assert_eq!(n.settings().unwrap().hardening.unwrap().at(0.1), (325.0, 750.0));
         n.table.push([300.0, 0.3]);
         assert!(n.settings().is_err(), "應力不能往下掉");
+    }
+
+    fn path(end: End, load: f64, plastic: f64, hourglass: f64) -> Path {
+        let increment = fem_core::Increment {
+            load,
+            displacement: Vec::new(),
+            reaction: Vec::new(),
+            nodal_stress: Vec::new(),
+            nodal_plastic: vec![0.0, plastic],
+            stress: Vec::new(),
+            plastic: Vec::new(),
+            energy: fem_core::Balance { work: 1.0, elastic: 1.0 - hourglass, plastic: 0.0, hourglass },
+        };
+        Path { increments: vec![increment], end, iterations: 1 }
+    }
+
+    const STRAIGHT: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.5], [2.0, 1.0]];
+    /// 最後一段位移暴增。
+    const FLAT: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.5], [90.0, 1.0]];
+
+    fn plastic() -> Nonlinear {
+        Nonlinear { plastic: true, ..Nonlinear::default() }
+    }
+
+    #[test]
+    fn default_table_is_valid_but_off() {
+        let n = Nonlinear::default();
+        assert!(!n.plastic && !n.large && n.increments == 10);
+        assert!(plastic().settings().is_ok());
+    }
+
+    #[test]
+    fn active_when_either_switch_is_on() {
+        assert!(!Nonlinear::default().active());
+        assert!(plastic().active());
+        assert!(Nonlinear { large: true, ..Nonlinear::default() }.active());
+    }
+
+    #[test]
+    fn first_shown_stops_before_the_collapse() {
+        let done = path(End::Complete, 1.0, 0.1, 0.0);
+        assert_eq!(plastic().first_shown(&done, &STRAIGHT), 2);
+        assert_eq!(plastic().first_shown(&done, &FLAT), 1);
+        assert_eq!(Nonlinear::default().first_shown(&done, &FLAT), 2, "沒有塑性時不判斷");
+        assert_eq!(plastic().first_shown(&path(End::Stuck, 1.0, 0.1, 0.0), &FLAT), 2, "沒算完時看最後一段");
+    }
+
+    #[test]
+    fn describe_says_why_it_ended() {
+        let large = Nonlinear { large: true, ..Nonlinear::default() };
+        let run = |n: &Nonlinear, p: Path| n.describe(&p, &STRAIGHT, 100.0);
+        assert_eq!(run(&large, path(End::Complete, 1.0, 0.0, 0.0)), "計算完成，最大位移 2.0000 mm");
+        assert!(run(&large, path(End::Stuck, 0.7, 0.0, 0.0)).contains("70.0%：再加就找不到平衡"));
+        assert!(run(&plastic(), path(End::Stuck, 0.7, 0.0, 0.0)).contains("撐不住了"));
+        assert!(run(&large, path(End::Unstable, 0.7, 0.0, 0.0)).contains("挫曲"));
+        assert!(run(&plastic(), path(End::Complete, 1.0, 0.0, 0.0)).ends_with("，沒有降伏"));
+        assert!(run(&plastic(), path(End::Complete, 1.0, 0.05, 0.0)).ends_with("，最大塑性應變 5.000%"));
+        assert!(run(&plastic(), path(End::Complete, 1.0, 0.3, 0.0)).contains("超出表的最後一列"));
+        assert!(run(&large, path(End::Complete, 1.0, 0.0, 0.1)).contains("沙漏能量佔 10%"));
+        assert!(plastic().describe(&path(End::Complete, 1.0, 0.1, 0.0), &FLAT, 100.0).starts_with("載重超過 50% 後位移暴增"));
+        assert!(plastic().describe(&path(End::Complete, 1.0, 0.1, 0.0), &STRAIGHT, 5.0).contains("請打開「大變形」"));
+        assert_eq!(large.describe(&path(End::Complete, 1.0, 0.0, 0.0), &[], 1.0), "");
+    }
+
+    #[test]
+    fn too_large_beyond_a_tenth_of_the_model() {
+        assert_eq!(too_large(10.0, 100.0), "");
+        assert!(too_large(10.1, 100.0).contains("大變形"));
+    }
+
+    #[test]
+    fn settings_show_options_when_switched_on() {
+        let mut h = panel([800.0, 600.0], |ui, (n, changed): &mut (Nonlinear, bool)| *changed |= settings(ui, n), (Nonlinear::default(), false));
+        h.run();
+        assert!(h.query_by_label("塑性應變").is_none() && h.query_by_label("段慢慢加上").is_none() && !h.state().1);
+        click(&mut h, "會降伏（塑性）");
+        assert!(h.state().0.plastic && h.state().1);
+        h.get_by_label("塑性應變");
+        h.get_by_label("段慢慢加上");
+        click(&mut h, "會降伏（塑性）");
+        click(&mut h, "大變形（NLGEOM）");
+        assert!(h.state().0.large && !h.state().0.plastic);
+        assert!(h.query_by_label("塑性應變").is_none());
+    }
+
+    #[test]
+    fn table_adds_and_removes_rows() {
+        let mut h = panel([800.0, 600.0], table, vec![[250.0, 0.0], [400.0, 0.2]]);
+        h.run();
+        click(&mut h, "加一列");
+        assert_eq!(h.state().len(), 3);
+        let [stress, strain] = h.state()[2];
+        assert!(stress == 400.0 && (strain - 0.3).abs() < 1e-12, "新的一列要維持遞增");
+        h.get_all_by_label("刪除").next().unwrap().click();
+        h.run();
+        assert_eq!(h.state().iter().map(|r| r[0]).collect::<Vec<_>>(), [250.0, 400.0]);
+        click(&mut h, "刪除");
+        assert_eq!(*h.state(), [[250.0, 0.0]], "第一列不能刪");
+        assert!(h.query_by_label("刪除").is_none());
+    }
+
+    #[test]
+    fn progress_names_the_trial() {
+        let t = Trial { done: 0.2, target: 0.3, iteration: 4 };
+        assert_eq!(progress(&t), "計算中… 已加到載重的 20%，正在算 30%（第 4 次修正）");
+    }
+
+    #[test]
+    fn curve_labels_its_ends() {
+        let mut h = panel([800.0, 600.0], |ui, points: &mut Vec<[f64; 2]>| curve(ui, points, 1), STRAIGHT.to_vec());
+        h.run();
+        h.get_by_label("載重–位移曲線");
+        let text = painted(&h);
+        assert!(["100%", "2.000", "最大位移 (mm)"].iter().all(|t| text.iter().any(|p| p == t)), "{text:?}");
+        *h.state_mut() = vec![[0.0, 0.0]];
+        h.run();
+        assert!(h.query_by_label("載重–位移曲線").is_none(), "還沒有位移就不畫");
     }
 }

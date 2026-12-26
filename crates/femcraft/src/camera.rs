@@ -123,4 +123,84 @@ mod tests {
         let near = c.axes()[2].map(|v| 10.0 * v);
         assert!(c.project(near, 1.0)[2] < c.project([0.0; 3], 1.0)[2]);
     }
+
+    fn close(got: P3, want: P3) {
+        assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-9), "得到 {got:?}，應為 {want:?}");
+    }
+
+    #[test]
+    fn fit_centres_the_box_and_keeps_the_direction() {
+        let mut c = Camera { yaw: 0.3, ..Camera::default() };
+        c.fit([[0.0, 0.0, 0.0], [6.0, 8.0, 0.0]]);
+        assert_eq!((c.target, c.yaw, c.radius), ([3.0, 4.0, 0.0], 0.3, 5.0));
+        assert!((c.half_height - 5.5).abs() < 1e-12);
+        c.fit([[1.0; 3]; 2]);
+        assert!(c.half_height > 0.0, "大小是 0 也不能除以 0");
+    }
+
+    #[test]
+    fn axes_are_a_right_handed_frame() {
+        let [r, u, f] = Camera { yaw: 0.7, pitch: -0.4, ..Camera::default() }.axes();
+        close([r[1] * u[2] - r[2] * u[1], r[2] * u[0] - r[0] * u[2], r[0] * u[1] - r[1] * u[0]], f);
+        assert_eq!(r[2], 0.0, "水平線保持水平");
+        // 從 -Y 方向平視時，右邊是 +X、上面是 +Z。
+        let [r, u, f] = Camera { yaw: -std::f64::consts::FRAC_PI_2, pitch: 0.0, ..Camera::default() }.axes();
+        close(r, [1.0, 0.0, 0.0]);
+        close(u, [0.0, 0.0, 1.0]);
+        close(f, [0.0, -1.0, 0.0]);
+    }
+
+    #[test]
+    fn orbit_turns_half_a_circle_per_height_and_stops_at_the_poles() {
+        let mut c = Camera { yaw: 0.0, pitch: 0.0, ..Camera::default() };
+        c.orbit(1.0, 0.1);
+        assert!((c.yaw + std::f64::consts::PI).abs() < 1e-12 && (c.pitch - 0.1 * std::f64::consts::PI).abs() < 1e-12);
+        c.orbit(0.0, 9.0);
+        assert_eq!(c.pitch, 1.55);
+        c.orbit(0.0, -9.0);
+        assert_eq!(c.pitch, -1.55);
+    }
+
+    /// 平移時，抓住的點要跟著滑鼠走。
+    #[test]
+    fn pan_follows_the_mouse() {
+        let mut c = Camera::default();
+        let before = c.project([5.0, 6.0, 7.0], 1.0);
+        c.pan(0.1, 0.2);
+        let after = c.project([5.0, 6.0, 7.0], 1.0);
+        // 裁切座標的高度是 2，y 向上。
+        assert!((after[0] - before[0] - 0.2).abs() < 1e-6 && (after[1] - before[1] + 0.4).abs() < 1e-6);
+    }
+
+    #[test]
+    fn zoom_is_limited() {
+        let mut c = Camera::default();
+        c.zoom(2.0);
+        assert_eq!(c.half_height, 50.0);
+        c.zoom(1e9);
+        assert!((c.half_height - 0.01).abs() < 1e-12);
+        c.zoom(1e-12);
+        assert_eq!(c.half_height, 2000.0);
+    }
+
+    #[test]
+    fn view_proj_maps_the_screen_edges() {
+        let c = Camera { target: [1.0, 2.0, 3.0], ..Camera::default() };
+        let [r, u, _] = c.axes();
+        // 寬高比 2：畫面右上角在目標右方 200、上方 100。
+        let corner: P3 = std::array::from_fn(|i| c.target[i] + 200.0 * r[i] + 100.0 * u[i]);
+        let m = c.view_proj(2.0);
+        let clip: [f32; 4] = std::array::from_fn(|i| (0..3).map(|j| m[j][i] * corner[j] as f32).sum::<f32>() + m[3][i]);
+        for (got, want) in clip.into_iter().zip([1.0, 1.0, 0.5, 1.0]) {
+            assert!((got - want).abs() < 1e-5, "{clip:?}");
+        }
+    }
+
+    #[test]
+    fn depth_leaves_room_around_the_model() {
+        let mut c = Camera::default();
+        assert_eq!(c.depth(), 2000.0);
+        c.zoom(4.0);
+        assert_eq!(c.depth(), 2000.0, "和縮放無關");
+    }
 }

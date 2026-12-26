@@ -52,3 +52,60 @@ impl Elastic {
         [c * (e11 + self.nu * e22), c * (e22 + self.nu * e11), self.shear() * g12]
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn close(got: f64, want: f64) {
+        assert!((got - want).abs() <= 1e-9 * want.abs().max(1.0), "得到 {got}，應為 {want}");
+    }
+
+    #[test]
+    fn new_rejects_impossible_materials() {
+        for (e, nu) in [(0.0, 0.3), (-1.0, 0.3), (f64::NAN, 0.3), (f64::INFINITY, 0.3), (1.0, 0.5), (1.0, -1.0)] {
+            assert!(matches!(Elastic::new(e, nu), Err(Error::Material { .. })), "{e} {nu}");
+        }
+        assert_eq!(Elastic::new(1.0, 0.49), Ok(Elastic { e: 1.0, nu: 0.49 }));
+    }
+
+    /// E = 200、ν = 0.25 時 G = 80、λ = 80、K = 400/3，都可以手算。
+    #[test]
+    fn moduli_match_hand_calculation() {
+        let m = Elastic::new(200.0, 0.25).unwrap();
+        close(m.shear(), 80.0);
+        close(m.lambda(), 80.0);
+        close(m.bulk(), 400.0 / 3.0);
+        close(m.wave_speed(2.4), 10.0);
+    }
+
+    #[test]
+    fn stress_follows_hookes_law() {
+        let m = Elastic::new(200.0, 0.25).unwrap();
+        // 單軸應力 200：軸向應變 1，側向 -0.25。
+        for (got, want) in m.stress(&[1.0, -0.25, -0.25, 0.0, 0.0, 0.0]).into_iter().zip([200.0, 0.0, 0.0, 0.0, 0.0, 0.0]) {
+            close(got, want);
+        }
+        // 工程剪應變直接乘 G，而且不影響正應力。
+        assert_eq!(m.stress(&[0.0, 0.0, 0.0, 1.0, 2.0, 3.0]), [0.0, 0.0, 0.0, 80.0, 160.0, 240.0]);
+    }
+
+    #[test]
+    fn plane_stress_equals_the_solid_with_a_free_third_direction() {
+        let m = Elastic::new(200.0, 0.25).unwrap();
+        let (e11, e22, g12) = (0.3, -0.1, 0.2);
+        // 第三方向的應變要讓 S33 = 0。
+        let solid = m.stress(&[e11, e22, -0.25 / 0.75 * (e11 + e22), g12, 0.0, 0.0]);
+        let plane = m.plane_stress([e11, e22, g12]);
+        close(solid[2], 0.0);
+        for (got, want) in plane.into_iter().zip([solid[0], solid[1], solid[3]]) {
+            close(got, want);
+        }
+    }
+
+    #[test]
+    fn young_and_poisson_return_the_input() {
+        let m = Elastic::new(200.0, 0.25).unwrap();
+        assert_eq!((m.young(), m.poisson()), (200.0, 0.25));
+    }
+}

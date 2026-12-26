@@ -42,3 +42,44 @@ fn same_boundary(a: &Solid, fa: &Face, b: &Solid, fb: &Face, tol: f64) -> bool {
     let (ea, eb) = (ids(fa), ids(fb));
     ea.len() == eb.len() && ea.iter().all(|&x| eb.iter().any(|&y| same_edge(a, x, b, y, tol).is_some()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testing::{brick, face_at};
+
+    /// 貼在 `brick` 右端、寬 `wide` 的塊。
+    fn next(x: f64, wide: f64) -> Solid {
+        Solid::block([x, 0.0, 0.0], [x + 1.0, wide, 1.0]).unwrap()
+    }
+
+    #[test]
+    fn partial_finds_the_pair_that_does_not_match() {
+        let (b, full, half, apart) = (brick(), next(4.0, 2.0), next(4.0, 1.0), next(4.5, 1.0));
+        assert_eq!(partial(&[&b]), None);
+        assert_eq!(partial(&[&b, &full]), None);
+        assert_eq!(partial(&[&b, &apart]), None);
+        assert_eq!(partial(&[&next(9.0, 1.0), &b, &half]), Some((1, 2)));
+        assert_eq!(partial(&[&half, &b]), Some((0, 1)), "順序不影響");
+    }
+
+    #[test]
+    fn one_way_needs_a_face_lying_on_another() {
+        let b = brick();
+        let run = |other: &Solid| one_way(other, &other.display_mesh(0.01).unwrap(), &b, &b.bounds().unwrap(), 1e-6);
+        assert!(run(&next(4.0, 1.0)));
+        assert!(!run(&next(4.0, 2.0)), "邊界相同就接得起來");
+        assert!(!run(&next(4.5, 1.0)));
+    }
+
+    #[test]
+    fn same_boundary_compares_all_edges() {
+        let b = brick();
+        let run = |other: &Solid| {
+            let (fa, fb) = (face_at(&b, [4.0, 0.5, 0.5]), face_at(other, [4.0, 0.5, 0.5]));
+            same_boundary(&b, &b.faces()[fa], other, &other.faces()[fb], 1e-6)
+        };
+        assert!(run(&next(4.0, 2.0)));
+        assert!(!run(&next(4.0, 1.0)));
+    }
+}

@@ -215,3 +215,177 @@ fn upward_area(solid: &Solid, bottom: &[usize], top: &[usize]) -> f64 {
 pub fn others(axis: usize) -> [usize; 2] {
     [[1, 2], [0, 2], [0, 1]][axis]
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{seeds::divide, testing::{brick, cut, edge_at, face_at, plate_hole, shaft, wedge}};
+    use fem_geom::CutPlane;
+
+    fn vertex(s: &Solid, p: P3) -> usize {
+        s.vertices().iter().position(|q| fem_geom::distance(*q, p) < 1e-9).unwrap()
+    }
+
+    /// 上表面畫了一條線的長方體。
+    fn marked() -> Solid {
+        let b = brick();
+        b.split_face(face_at(&b, [2.0, 1.0, 1.0]), CutPlane::new([1.0, 0.0, 0.0], [1.0, 0.0, 0.0]).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn element_count_agrees_with_the_mesh() {
+        for s in [brick(), wedge()] {
+            let shape = [classify(&s).ok().unwrap()];
+            let seeds = Seeds::size(0.5);
+            let count = shape[0].element_count(&divide(&[&s], &shape, &seeds)[0]);
+            assert_eq!(count, build(&[&s], &shape, &seeds).unwrap().mesh.hexes.len());
+        }
+    }
+
+    #[test]
+    fn check_explains_what_to_cut() {
+        assert_eq!(check(&brick()), Ok(()));
+        assert_eq!(check(&wedge()), Ok(()));
+        assert!(matches!(check(&plate_hole()), Err(Unmeshable::Hole(_))));
+        let s = marked();
+        let Err(Unmeshable::Line(a, b)) = check(&s) else { panic!("應該提醒沿線切體") };
+        assert!([a, b].iter().all(|&f| s.face_contains(f, [1.0, 1.0, 1.0], 1e-6)));
+    }
+
+    #[test]
+    fn try_mesh_does_not_look_for_lines() {
+        assert_eq!(try_mesh(&brick()), Ok(()));
+        // 線的兩端多了頂點，看起來像五邊形柱體，但有一個角是平的，切出來的網格太差。
+        assert_eq!(try_mesh(&marked()), Err(Unmeshable::Distorted));
+    }
+
+    #[test]
+    fn classify_recognises_blocks_and_prisms() {
+        assert!(matches!(classify(&brick()), Ok(Shape::Block(_))));
+        assert!(matches!(classify(&wedge()), Ok(Shape::Prism(p)) if p.bottom.len() == 3));
+        assert!(matches!(classify(&shaft()), Err(Unmeshable::Hole(_) | Unmeshable::Closed)));
+    }
+
+    #[test]
+    fn ends_follow_the_direction() {
+        let b = brick();
+        let [p, q] = b.edges()[4].vertices;
+        assert_eq!(ends(&b, OrientedEdge { edge: 4, forward: true }), [p, q]);
+        assert_eq!(ends(&b, OrientedEdge { edge: 4, forward: false }), [q, p]);
+    }
+
+    #[test]
+    fn ring_lists_neighbouring_corners() {
+        let b = brick();
+        let f = face_at(&b, [2.0, 1.0, 1.0]);
+        let r = ring(&b, f);
+        assert_eq!(r.len(), 4);
+        let between = edges_between(&b).unwrap();
+        for i in 0..4 {
+            assert_eq!(b.vertices()[r[i]][2], 1.0);
+            assert!(between.contains_key(&sorted([r[i], r[(i + 1) % 4]])));
+        }
+    }
+
+    #[test]
+    fn sorted_puts_the_smaller_first() {
+        assert_eq!((sorted([5, 2]), sorted([2, 5])), ([2, 5], [2, 5]));
+    }
+
+    #[test]
+    fn edges_between_refuses_double_edges() {
+        let b = brick();
+        let map = edges_between(&b).unwrap();
+        assert_eq!(map.len(), 12);
+        assert!(map.iter().all(|(&k, &e)| sorted(b.edges()[e].vertices) == k));
+        // 半個圓盤的弧與弦，兩端是同樣的兩個頂點。
+        let half = cut(&[shaft()], [0.0; 3], [1.0, 0.0, 0.0]).remove(0);
+        assert!(edges_between(&half).is_none());
+    }
+
+    #[test]
+    fn edge_from_sets_the_direction() {
+        let b = brick();
+        let between = edges_between(&b).unwrap();
+        let (p, q) = (vertex(&b, [0.0; 3]), vertex(&b, [4.0, 0.0, 0.0]));
+        let e = edge_from(&b, &between, p, q).unwrap();
+        assert_eq!((e.edge, ends(&b, e)), (edge_at(&b, [2.0, 0.0, 0.0]), [p, q]));
+        assert_eq!(ends(&b, edge_from(&b, &between, q, p).unwrap()), [q, p]);
+        assert!(edge_from(&b, &between, p, vertex(&b, [4.0, 2.0, 1.0])).is_none(), "對角之間沒有邊");
+    }
+
+    #[test]
+    fn opposite_walks_up_the_sides() {
+        let b = brick();
+        let bottom = ring(&b, face_at(&b, [2.0, 1.0, 0.0]));
+        let top = opposite(&edges_between(&b).unwrap(), &bottom).unwrap();
+        for (d, u) in bottom.iter().zip(top) {
+            let [x, y, _] = b.vertices()[*d];
+            assert_eq!(b.vertices()[u], [x, y, 1.0]);
+        }
+        let all: Vec<usize> = (0..8).collect();
+        assert!(opposite(&edges_between(&b).unwrap(), &all).is_none());
+    }
+
+    #[test]
+    fn face_with_ignores_the_order() {
+        let b = brick();
+        let mut r = ring(&b, 3);
+        r.swap(0, 2);
+        r.rotate_left(1);
+        assert_eq!(face_with(&b, &r), Some(3));
+        assert_eq!(face_with(&b, &[0, 1, 2]), None);
+    }
+
+    #[test]
+    fn block_orders_edges_and_faces() {
+        let b = brick();
+        let found = block(&b).unwrap();
+        for row in found.edges {
+            let along = row.map(|e| {
+                let [p, q] = ends(&b, e).map(|v| b.vertices()[v]);
+                std::array::from_fn::<_, 3, _>(|a| q[a] - p[a])
+            });
+            assert!(along.iter().all(|d| *d == along[0]), "同一軸的邊要平行同向：{along:?}");
+        }
+        let mut faces = found.faces;
+        faces.sort_unstable();
+        assert_eq!(faces, [0, 1, 2, 3, 4, 5]);
+        assert!(block(&wedge()).is_none());
+    }
+
+    #[test]
+    fn prism_orders_edges_and_faces() {
+        let w = wedge();
+        let p = prism(&w).unwrap();
+        for i in 0..3 {
+            let next = (i + 1) % 3;
+            let [from, to] = ends(&w, p.bottom[i]);
+            assert_eq!(ends(&w, p.sides[i])[0], from);
+            assert_eq!(ends(&w, p.sides[next])[0], to);
+            assert_eq!([ends(&w, p.sides[i])[1], ends(&w, p.sides[next])[1]], ends(&w, p.top[i]));
+            assert!(w.edge_faces(p.bottom[i].edge).contains(&p.side_faces[i]));
+        }
+        assert!(w.edge_faces(p.top[0].edge).contains(&p.ends[1]) && p.ends[0] != p.ends[1]);
+        assert!(prism(&brick()).is_none());
+    }
+
+    #[test]
+    fn upward_area_tells_the_winding() {
+        let b = brick();
+        let bottom = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 2.0, 0.0], [0.0, 2.0, 0.0]].map(|p| vertex(&b, p));
+        let top = bottom.map(|v| vertex(&b, [b.vertices()[v][0], b.vertices()[v][1], 1.0]));
+        let up = upward_area(&b, &bottom, &top);
+        // 兩倍面積乘高度，四個角各算一次。
+        assert!((up - 2.0 * 8.0 * 4.0).abs() < 1e-9, "{up}");
+        let (mut bottom, mut top) = (bottom, top);
+        bottom.reverse();
+        top.reverse();
+        assert!((upward_area(&b, &bottom, &top) + up).abs() < 1e-9);
+    }
+
+    #[test]
+    fn others_in_increasing_order() {
+        assert_eq!([0, 1, 2].map(others), [[1, 2], [0, 2], [0, 1]]);
+    }
+}

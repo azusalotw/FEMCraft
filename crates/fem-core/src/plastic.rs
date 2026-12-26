@@ -149,4 +149,45 @@ mod tests {
             assert_eq!(Hardening::new(bad), Err(Error::Hardening));
         }
     }
+
+    #[test]
+    fn at_interpolates_and_then_stays_flat() {
+        let h = Hardening::new(vec![[250.0, 0.0], [300.0, 0.01], [320.0, 0.03]]).unwrap();
+        assert_eq!(h.at(0.0), (250.0, 5000.0));
+        let (stress, slope) = h.at(0.02);
+        assert!((stress - 310.0).abs() < 1e-9 && (slope - 1000.0).abs() < 1e-9);
+        assert_eq!(h.at(0.5), (320.0, 0.0));
+    }
+
+    #[test]
+    fn increment_lands_on_the_yield_surface() {
+        let h = Hardening::new(vec![[250.0, 0.0], [300.0, 0.01], [320.0, 0.03]]).unwrap();
+        // 3G = 10000，一段之內可以手算：(290 − 250) / (10000 + 5000)。
+        let g = 10_000.0 / 3.0;
+        assert!((h.increment(290.0, g, 0.0) - 40.0 / 15_000.0).abs() < 1e-12);
+        // 跨過好幾段、從已經有塑性應變的地方開始。
+        for (trial, from) in [(450.0, 0.0), (900.0, 0.0), (900.0, 0.005), (900.0, 0.2)] {
+            let d = h.increment(trial, g, from);
+            assert!(d > 0.0 && (trial - 3.0 * g * d - h.at(from + d).0).abs() < 1e-9, "{trial} {from}");
+        }
+    }
+
+    #[test]
+    fn respond_is_elastic_without_hardening() {
+        let e = [0.02, -0.01, 0.03, 0.01, 0.02, 0.03];
+        let r = respond(&steel(), None, &e, 0.0);
+        let full = steel().stress(&e);
+        let mean = (full[0] + full[1] + full[2]) / 3.0;
+        for i in 0..6 {
+            let want = if i < 3 { full[i] - mean } else { full[i] };
+            assert!((r.stress[i] - want).abs() < 1e-9);
+        }
+        assert_eq!((r.increment, r.flow), (0.0, [0.0; 6]));
+    }
+
+    #[test]
+    fn points_return_the_input() {
+        let table = vec![[250.0, 0.0], [400.0, 0.1]];
+        assert_eq!(Hardening::new(table.clone()).unwrap().points(), table);
+    }
 }

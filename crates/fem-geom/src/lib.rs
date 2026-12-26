@@ -168,6 +168,19 @@ impl Solid {
         Self::from_body("block".into(), k::box_solid(v(lo), v(hi)).map_err(kernel)?)
     }
 
+    /// 把幾塊接觸或重疊的實體合成一塊。
+    pub fn union(solids: &[Solid]) -> Result<Self> {
+        let first = solids.first().ok_or(Error::NoSolid)?;
+        let bodies: Vec<&k::Body> = solids.iter().map(|s| &s.body).collect();
+        Self::from_body(first.name.clone(), k::union_all(&bodies).map_err(kernel)?)
+    }
+
+    /// 把通過 `edges` 這些點的邊倒成半徑 `radius` 的圓角。
+    pub fn fillet(&self, edges: &[P3], radius: f64) -> Result<Self> {
+        let at: Vec<k::api::Vec3> = edges.iter().copied().map(v).collect();
+        Self::from_body(self.name.clone(), k::fillet(&self.body, &at, radius).map_err(kernel)?)
+    }
+
     fn from_body(name: String, body: k::Body) -> Result<Self> {
         use k::api::record::brep::{Curve, Loop, Surface};
         let record = body.try_record().map_err(kernel)?;
@@ -386,15 +399,15 @@ impl Solid {
     }
 }
 
-pub(crate) fn sub(p: P3, q: P3) -> P3 {
+pub fn sub(p: P3, q: P3) -> P3 {
     [p[0] - q[0], p[1] - q[1], p[2] - q[2]]
 }
 
-pub(crate) fn dot(p: P3, q: P3) -> f64 {
+pub fn dot(p: P3, q: P3) -> f64 {
     p[0] * q[0] + p[1] * q[1] + p[2] * q[2]
 }
 
-pub(crate) fn cross(p: P3, q: P3) -> P3 {
+pub fn cross(p: P3, q: P3) -> P3 {
     [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]]
 }
 
@@ -501,6 +514,21 @@ mod tests {
         let b = block();
         assert_eq!((b.name.as_str(), b.faces().len(), b.edges().len(), b.vertices().len()), ("block", 6, 12, 8));
         assert!(b.faces().iter().all(|f| f.kind == FaceKind::Plane));
+    }
+
+    /// L 型：兩塊板合成一塊，內角倒圓角後體積多出 (1 - π/4) r² 乘長度。
+    #[test]
+    fn union_and_fillet_make_an_angle() {
+        let parts = [Solid::block([0.0; 3], [20.0, 2.0, 30.0]).unwrap(), Solid::block([0.0; 3], [2.0, 20.0, 30.0]).unwrap()];
+        let angle = Solid::union(&parts).unwrap();
+        assert_eq!(angle.faces().len(), 8);
+        assert!((angle.volume().unwrap() - 76.0 * 30.0).abs() < 1e-6);
+        let round = angle.fillet(&[[2.0, 2.0, 15.0]], 3.0).unwrap();
+        assert_eq!(round.faces().iter().filter(|f| f.kind == FaceKind::Cylinder).count(), 1);
+        let extra = (1.0 - std::f64::consts::FRAC_PI_4) * 9.0 * 30.0;
+        assert!((round.volume().unwrap() - 76.0 * 30.0 - extra).abs() < 1e-3);
+        assert!(matches!(Solid::union(&[]), Err(Error::NoSolid)));
+        assert!(angle.fillet(&[[2.0, 2.0, 15.0]], 100.0).is_err());
     }
 
     /// 邊界迴圈要首尾相接，方向旗標才算對。

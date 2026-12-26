@@ -134,13 +134,13 @@ impl Model {
         Ok(self.recover(&elements, u, &applied))
     }
 
-    fn check_nodes(&self, n: usize) -> Result<()> {
+    pub(crate) fn check_nodes(&self, n: usize) -> Result<()> {
         let forced = self.loads.iter().filter_map(|l| if let Load::Force { node, .. } = l { Some(*node) } else { None });
         let mut all = self.mesh.hexes.iter().flatten().copied().chain(self.fixed.keys().map(|k| k.0)).chain(forced);
         all.find(|&i| i >= n).map_or(Ok(()), |i| Err(Error::NoNode(i)))
     }
 
-    fn elements(&self) -> Result<Vec<Hex8>> {
+    pub(crate) fn elements(&self) -> Result<Vec<Hex8>> {
         self.mesh.hexes.iter().enumerate().map(|(e, hex)| {
             Hex8::new(self.element, &hex.map(|i| self.mesh.nodes[i]), self.material.shear()).ok_or(Error::Distorted(e))
         }).collect()
@@ -165,7 +165,7 @@ impl Model {
         scale.is_finite() && residual <= 1e-6 * size && (scale == 0.0 || energy > 1e-13 * scale)
     }
 
-    fn load_vector(&self, elements: &[Hex8]) -> Vec<P3> {
+    pub(crate) fn load_vector(&self, elements: &[Hex8]) -> Vec<P3> {
         let mut f = vec![[0.0; 3]; self.mesh.nodes.len()];
         let mut add = |node: usize, v: P3| (0..3).for_each(|a| f[node][a] += v[a]);
         for load in &self.loads {
@@ -214,7 +214,7 @@ impl Model {
         out
     }
 
-    fn recover(&self, elements: &[Hex8], displacement: Vec<P3>, applied: &[P3]) -> Solution {
+    pub(crate) fn recover(&self, elements: &[Hex8], displacement: Vec<P3>, applied: &[P3]) -> Solution {
         let n = displacement.len();
         let mut internal = vec![[0.0; 3]; n];
         let mut nodal_stress = vec![[0.0; 6]; n];
@@ -223,9 +223,9 @@ impl Model {
         let mut hourglass_energy = 0.0;
         for (hex, el) in self.mesh.hexes.iter().zip(elements) {
             let u = hex.map(|i| displacement[i]);
-            let k = el.stiffness(&self.material);
-            for r in 0..24 {
-                internal[hex[r / 3]][r % 3] += (0..24).map(|c| k[r][c] * u[c / 3][c % 3]).sum::<f64>();
+            let (force, _) = el.force(&self.material, &u, &[[0.0; 3]; 8], 0.0);
+            for (&i, f) in hex.iter().zip(force) {
+                (0..3).for_each(|a| internal[i][a] += f[a]);
             }
             let s = el.stresses(&self.material, &u);
             for (&i, v) in hex.iter().zip(el.to_nodes(&s)) {

@@ -1,7 +1,7 @@
 //! 用軟體繪圖實際畫出視窗，並用滑鼠操作。圖片寫到 target/tmp/ui/，方便人工檢查。
 //! 沒有可用的 GPU 或軟體驅動時會失敗。
 
-use eframe::egui::{Event, Modifiers, Pos2, Theme, Vec2};
+use eframe::egui::{Event, Key, Modifiers, Role, Pos2, Theme, Vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use femcraft::App;
 
@@ -78,11 +78,14 @@ fn cut_a_plate_and_undo() {
 
 /// 開始分析並等背景求解完成。計算中的轉圈動畫會一直重畫，所以只能逐格前進。
 fn solve(h: &mut Window) {
+    // 塊數多時按鈕在捲動範圍外，要先捲到看得見。
+    h.get_by_label("開始分析").scroll_to_me();
+    h.run();
     h.get_by_label("開始分析").click();
     h.run_steps(3);
     for _ in 0..600 {
         h.step();
-        if h.query_by_label("計算中…").is_none() {
+        if h.query_by_label_contains("計算中").is_none() {
             h.run();
             return;
         }
@@ -137,6 +140,58 @@ fn analyse_a_cantilever() {
     h.run();
     assert!(h.query_by_label("變形放大").is_none());
     h.get_by_label("還沒設定載重");
+}
+
+/// 同一根樑突然受力：最大位移約是靜力 0.96 mm 的兩倍，而且可以看不同時刻。
+#[test]
+fn analyse_a_suddenly_loaded_cantilever() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "加合力");
+    half_turn(&mut h);
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "固定");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    assert!(h.query_by_label("密度").is_none());
+    click(&mut h, "動態（explicit）");
+    h.get_by_label("算受力後每一刻怎麼動");
+    // 最大位移約在 0.58 ms，算到 1 ms 就夠。
+    let duration = |h: &Window| h.get_by_role_and_label(Role::SpinButton, "分析時間").rect().center();
+    let at = duration(&h);
+    click_at(&mut h, at.x, at.y);
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("1".into()));
+    h.key_press(Key::Enter);
+    h.run();
+
+    // 計算中可以停止。
+    h.get_by_label("開始分析").click();
+    h.run_steps(3);
+    h.get_by_label("停止").click();
+    h.run_steps(3);
+    h.run();
+    h.get_by_label("已停止計算");
+
+    solve(&mut h);
+    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((largest / (2.0 * 0.96) - 1.0).abs() < 0.05, "{done}");
+    assert!(!done.contains("注意"), "{done}");
+    let steps: usize = done.split("共 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    assert!((4000..7000).contains(&steps), "分析時間要是輸入的 1 ms：{done}");
+    let peak = shot(&mut h, "beam-4-explicit");
+    click(&mut h, "下一刻");
+    assert!(shot(&mut h, "beam-5-later") != peak, "換時刻後畫面要跟著變");
+    h.get_by_label("播放").click();
+    h.run_steps(5);
+    click(&mut h, "暫停");
+
+    // 改設定後舊結果必須消失。
+    click(&mut h, "靜力（implicit）");
+    assert!(h.query_by_label("播放").is_none());
 }
 
 /// 有孔平板從切割到應力，全部用滑鼠操作。

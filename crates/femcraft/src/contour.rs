@@ -1,10 +1,18 @@
 //! 網格與結果的繪圖內容，以及雲圖色階。
 
 use crate::viewport::{Drawing, Vertex};
-use fem_core::{Mesh, P3, Solution, mises};
+use fem_core::{Mesh, P3, Voigt, mises};
 
 pub const BANDS: usize = 12;
 const EDGE: [u8; 3] = [25, 28, 34];
+
+/// 某一時刻的結果。靜力分析只有一個，時間是 0。
+pub struct State {
+    /// 秒
+    pub time: f64,
+    pub displacement: Vec<P3>,
+    pub nodal_stress: Vec<Voigt>,
+}
 
 /// 可以畫成雲圖的結果。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,7 +37,7 @@ impl Field {
         }
     }
 
-    pub fn values(self, s: &Solution) -> Vec<f64> {
+    pub fn values(self, s: &State) -> Vec<f64> {
         match self {
             Self::Mises => s.nodal_stress.iter().map(mises).collect(),
             Self::Stress(i) => s.nodal_stress.iter().map(|v| v[i]).collect(),

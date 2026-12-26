@@ -8,6 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+fem-abaqus = { path = "../fem-abaqus" }
 fem-core = { path = "../fem-core" }
 fem-geom = { path = "../fem-geom" }
 fem-mesh = { path = "../fem-mesh" }

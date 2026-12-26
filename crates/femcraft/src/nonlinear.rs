@@ -204,6 +204,8 @@ mod tests {
             reaction: Vec::new(),
             nodal_stress: Vec::new(),
             nodal_plastic: vec![0.0, plastic],
+            stress: Vec::new(),
+            plastic: Vec::new(),
             energy: fem_core::Balance { work: 1.0, elastic: 1.0 - hourglass, plastic: 0.0, hourglass },
         };
         Path { increments: vec![increment], end, iterations: 1 }

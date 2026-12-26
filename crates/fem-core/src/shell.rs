@@ -44,7 +44,7 @@ pub struct ShellModel {
     pub mesh: QuadMesh,
     pub material: Elastic,
     pub section: Section,
-    /// 沙漏剛度係數，沒有單位。
+    /// 沙漏剛度係數，沒有單位，等於 Abaqus 手冊的 r_F；轉角的係數跟著等比例改變。
     pub hourglass: f64,
     pub loads: Vec<ShellLoad>,
     /// (節點, 自由度) 的指定值；0 到 2 是位移，3 到 5 是轉角（弧度）。
@@ -58,6 +58,7 @@ pub struct ShellSolution {
     /// 有拘束的節點才有非零反力；前三個是力，後三個是力矩。
     pub reaction: Vec<[f64; 6]>,
     /// 每個元素中心在背面（SNEG）與正面（SPOS）的應力，分量是元素局部座標。
+    /// 元素中心就是 S4R 的積分點，可以直接和 Abaqus 的積分點應力比較。
     pub stress: Vec<[Voigt; 2]>,
     /// 每個元素四個角的應力，同一節點上方向相近的元素取平均。
     /// 折角兩側的局部座標不同，不能平均，所以不是以節點儲存。
@@ -151,6 +152,14 @@ impl ShellModel {
         });
         let mut all = self.mesh.quads.iter().flatten().copied().chain(self.fixed.keys().map(|k| k.0)).chain(loaded);
         all.find(|&i| i >= n).map_or(Ok(()), |i| Err(Error::NoNode(i)))
+    }
+
+    /// 壓力以外的載重換算成的節點力與力矩。
+    pub fn nodal_forces(&self) -> Result<Vec<[f64; 6]>> {
+        self.check_nodes(self.mesh.nodes.len())?;
+        let mut m = self.clone();
+        m.loads.retain(|l| !matches!(l, ShellLoad::Pressure { .. }));
+        Ok(m.load_vector())
     }
 
     fn load_vector(&self) -> Vec<[f64; 6]> {
@@ -359,5 +368,18 @@ mod tests {
         let upright = [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [-1.0, 0.0, 0.0]];
         let fold = m.average(&stress, &[flat, upright]);
         assert_eq!((fold[0].map(|c| c[0][0]), fold[1].map(|c| c[0][0])), ([1.0; 4], [3.0; 4]));
+    }
+
+    #[test]
+    fn nodal_forces_leave_out_pressure() {
+        let mut m = plate();
+        m.loads = vec![
+            ShellLoad::Pressure { element: 0, pressure: 3.0 },
+            ShellLoad::Node { node: 4, force: [1.0, 2.0, 3.0], moment: [4.0, 5.0, 6.0] },
+        ];
+        let f = m.nodal_forces().unwrap();
+        assert!(f.iter().enumerate().all(|(i, f)| *f == if i == 4 { [1.0, 2.0, 3.0, 4.0, 5.0, 6.0] } else { [0.0; 6] }));
+        m.loads.push(ShellLoad::Node { node: 99, force: [0.0; 3], moment: [0.0; 3] });
+        assert_eq!(m.nodal_forces(), Err(Error::NoNode(99)));
     }
 }

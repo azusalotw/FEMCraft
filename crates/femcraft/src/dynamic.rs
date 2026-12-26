@@ -186,6 +186,7 @@ mod tests {
             displacement: Vec::new(),
             reaction: Vec::new(),
             nodal_stress: Vec::new(),
+            stress: Vec::new(),
             energy: fem_core::Energy { kinetic, strain, hourglass, ..Default::default() },
         }
     }

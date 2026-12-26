@@ -160,6 +160,11 @@ fn length(u: &P3) -> f64 {
 }
 
 impl Results {
+    /// 用 Abaqus 的名稱與編號整理的結果。
+    pub fn frames(&self) -> Vec<fem_abaqus::Frame> {
+        fem_abaqus::Frame::shell(&self.solution)
+    }
+
     fn update(&mut self, mesh: &ShellMesh) {
         let side = self.side;
         self.values = match self.field {
@@ -495,5 +500,15 @@ mod tests {
         assert!(mesh.surface.iter().all(|v| v.value < 0.0 && v.position[2] == 10.0));
         assert!(result.surface.iter().all(|v| (0.0..=1.0).contains(&v.value)));
         assert!(result.surface.iter().any(|v| v.position[2] < 9.0), "往下彎，而且有放大");
+    }
+
+    #[test]
+    fn frames_use_abaqus_names() {
+        let (w, _) = solved();
+        let r = w.results.as_ref().unwrap();
+        let f = r.frames();
+        assert_eq!((f.len(), f[0].time), (1, 1.0));
+        assert_eq!(f[0].values["U3"][&(2, 0, 0)], r.solution.displacement[1][2]);
+        assert_eq!(f[0].values["S11"][&(1, 1, 5)], r.solution.stress[0][1][0]);
     }
 }

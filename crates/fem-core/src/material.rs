@@ -12,6 +12,16 @@ impl Elastic {
         if e.is_finite() && e > 0.0 && nu > -1.0 && nu < 0.5 { Ok(Self { e, nu }) } else { Err(Error::Material { e, nu }) }
     }
 
+    /// 彈性模數 E。
+    pub fn young(&self) -> f64 {
+        self.e
+    }
+
+    /// Poisson 比 ν。
+    pub fn poisson(&self) -> f64 {
+        self.nu
+    }
+
     pub fn shear(&self) -> f64 {
         self.e / (2.0 * (1.0 + self.nu))
     }
@@ -91,5 +101,11 @@ mod tests {
         for (got, want) in plane.into_iter().zip([solid[0], solid[1], solid[3]]) {
             close(got, want);
         }
+    }
+
+    #[test]
+    fn young_and_poisson_return_the_input() {
+        let m = Elastic::new(200.0, 0.25).unwrap();
+        assert_eq!((m.young(), m.poisson()), (200.0, 0.25));
     }
 }

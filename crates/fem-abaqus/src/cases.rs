@@ -1,0 +1,398 @@
+//! 比對題目：每題都不到 1000 個節點，Abaqus Learning Edition 也能算。
+
+use crate::{Frame, Step, shell, solid};
+use fem_core::{Amplitude, Elastic, ElementType, Explicit, Hardening, Load, Mesh, Model, Nonlinear, P3, QuadMesh, Result, Section, ShellLoad, ShellModel, hex8};
+use std::f64::consts::FRAC_PI_2;
+
+const ALL: [usize; 6] = [0, 1, 2, 3, 4, 5];
+const E: f64 = 210_000.0;
+
+#[derive(Clone, Debug)]
+pub enum Problem {
+    Solid(Box<Model>, Step),
+    Shell(Box<ShellModel>),
+}
+
+#[derive(Clone, Debug)]
+pub struct Case {
+    /// 檔名，也是 Abaqus 的 job 名稱。
+    pub name: String,
+    pub about: &'static str,
+    /// 容許的相對誤差。
+    pub tolerance: f64,
+    pub problem: Problem,
+}
+
+impl Case {
+    fn new(name: impl Into<String>, about: &'static str, tolerance: f64, problem: Problem) -> Self {
+        Self { name: name.into(), about, tolerance, problem }
+    }
+
+    pub fn inp(&self) -> Result<String> {
+        match &self.problem {
+            Problem::Solid(m, step) => solid(&self.name, m, step),
+            Problem::Shell(m) => shell(&self.name, m),
+        }
+    }
+
+    /// 用 FEMCraft 計算。
+    pub fn solve(&self) -> Result<Vec<Frame>> {
+        Ok(match &self.problem {
+            Problem::Solid(m, Step::Linear) => Frame::linear(&m.solve()?),
+            Problem::Solid(m, Step::Nonlinear(n)) => Frame::nonlinear(&m.solve_nonlinear(n, |_| true)?),
+            Problem::Solid(m, Step::Explicit(e)) => Frame::explicit(&m.solve_explicit(e, |_| true)?),
+            Problem::Shell(m) => Frame::shell(&m.solve()?),
+        })
+    }
+
+    /// 動態分析的結果只在 `.odb` 裡，要另外轉檔。
+    pub fn needs_odb(&self) -> bool {
+        matches!(self.problem, Problem::Solid(_, Step::Explicit(_)))
+    }
+}
+
+fn steel() -> Elastic {
+    Elastic::new(E, 0.3).expect("固定的參數")
+}
+
+fn solid_name(kind: ElementType) -> &'static str {
+    match kind {
+        ElementType::C3D8 => "c3d8",
+        ElementType::C3D8R { .. } => "c3d8r",
+    }
+}
+
+/// 不規則但每次都相同的數，介於 -1 和 1。
+fn scatter(i: usize) -> f64 {
+    (i as f64 * 1.7 + 0.4).sin()
+}
+
+/// 各自分開的單一元素，所有節點都給定位移，反力就是剛度矩陣。
+///
+/// 前 24 個是 4×2×1 的長方體，每次只在一個方向給一種基本形狀；最後兩個歪斜而且位移不規則。
+/// 另外有一個能自由變形的元素，Abaqus 才有方程式可解。
+fn single_solids(kind: ElementType) -> Problem {
+    let mut mesh = Mesh::default();
+    let mut fixed = Vec::new();
+    for e in 0..26 {
+        let first = mesh.nodes.len();
+        for (i, c) in hex8::CORNERS.into_iter().enumerate() {
+            let [x, y, z] = c;
+            let skew = |a: usize| if e < 24 { 0.0 } else { 0.25 * scatter(100 * e + 3 * i + a) };
+            mesh.nodes.push([2.0 * x + 10.0 * e as f64 + skew(0), y + skew(1), 0.5 * z + 0.5 * skew(2)]);
+            let shape = [1.0, x, y, z, y * z, x * z, x * y, x * y * z][e % 8];
+            for d in 0..3 {
+                let u = if e >= 24 { scatter(1000 * e + 3 * i + d) } else if d == e / 8 { shape } else { 0.0 };
+                fixed.push(((first + i, d), 0.001 * u));
+            }
+        }
+        mesh.hexes.push(std::array::from_fn(|i| first + i));
+    }
+    let first = mesh.nodes.len();
+    mesh.nodes.extend(hex8::CORNERS.map(|c| [c[0], c[1] + 10.0, c[2]]));
+    mesh.hexes.push(std::array::from_fn(|i| first + i));
+    let mut m = Model::new(mesh, steel(), kind);
+    m.fixed.extend(fixed);
+    m.fix(first..first + 4, &[0, 1, 2]);
+    m.loads.push(Load::Force { node: first + 6, force: [100.0, 0.0, 50.0] });
+    Problem::Solid(Box::new(m), Step::Linear)
+}
+
+/// 和 `single_solids` 相同，但用 S4R，6 個自由度各有 4 種形狀。最後兩個元素四個節點不共面。
+fn single_shells() -> Problem {
+    let mut mesh = QuadMesh::default();
+    let mut fixed = Vec::new();
+    let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
+    for e in 0..26 {
+        let first = mesh.nodes.len();
+        for (i, [x, y]) in corners.into_iter().enumerate() {
+            let skew = |a: usize| if e < 24 { 0.0 } else { 0.25 * scatter(100 * e + 3 * i + a) };
+            mesh.nodes.push([2.0 * x + 10.0 * e as f64 + skew(0), y + skew(1), skew(2)]);
+            let shape = [1.0, x, y, x * y][e % 4];
+            for d in 0..6 {
+                let u = if e >= 24 { scatter(1000 * e + 6 * i + d) } else if d == e / 4 { shape } else { 0.0 };
+                fixed.push(((first + i, d), 0.001 * u));
+            }
+        }
+        mesh.quads.push(std::array::from_fn(|i| first + i));
+    }
+    let first = mesh.nodes.len();
+    mesh.nodes.extend(corners.map(|[x, y]| [x, y + 10.0, 0.0]));
+    mesh.quads.push(std::array::from_fn(|i| first + i));
+    let mut m = ShellModel::new(mesh, steel(), Section { thickness: 0.5, middle: 0.0 });
+    m.fixed.extend(fixed);
+    m.fix([first, first + 1], &ALL);
+    m.loads.push(ShellLoad::Node { node: first + 2, force: [100.0, 0.0, 5.0], moment: [0.0; 3] });
+    Problem::Shell(Box::new(m))
+}
+
+/// 一端完全固定的樑，中間的節點移動過，元素都是歪的。
+fn beam(kind: ElementType, size: P3, n: [usize; 3], crooked: f64) -> Model {
+    let mut mesh = Mesh::block([0.0; 3], size, n);
+    for (i, p) in mesh.nodes.iter_mut().enumerate() {
+        if (0..3).all(|a| p[a] > 0.0 && p[a] < size[a]) {
+            (0..3).for_each(|a| p[a] += crooked * size[a] / n[a] as f64 * scatter(3 * i + a));
+        }
+    }
+    let mut m = Model::new(mesh, steel(), kind);
+    m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+    m
+}
+
+/// 垂直於某個軸、位在 `at` 的表面。
+fn faces(m: &Model, axis: usize, at: f64) -> Vec<(usize, usize)> {
+    m.mesh.boundary().into_iter().filter(|&f| m.mesh.face_nodes(f).iter().all(|&n| m.mesh.nodes[n][axis] == at)).collect()
+}
+
+fn press(m: &mut Model, axis: usize, at: f64, pressure: f64) {
+    let on = faces(m, axis, at);
+    m.loads.extend(on.into_iter().map(|(element, face)| Load::Pressure { element, face, pressure }));
+}
+
+/// 端面的均勻分布力，`force` 是合力。
+fn push(m: &mut Model, axis: usize, at: f64, force: P3) {
+    let on = faces(m, axis, at);
+    let area: f64 = on.iter().map(|&f| m.face_area(f)).sum();
+    m.loads.extend(on.into_iter().map(|(element, face)| Load::Traction { element, face, traction: force.map(|c| c / area) }));
+}
+
+fn linear_beam(kind: ElementType) -> Problem {
+    let mut m = beam(kind, [100.0, 20.0, 10.0], [20, 4, 3], 0.2);
+    press(&mut m, 2, 10.0, 0.5);
+    push(&mut m, 0, 100.0, [2000.0, 300.0, -500.0]);
+    Problem::Solid(Box::new(m), Step::Linear)
+}
+
+/// 厚度方向只有兩個元素，沙漏剛度的影響很大。
+fn coarse_beam() -> Problem {
+    let mut m = beam(ElementType::C3D8R, [100.0, 10.0, 10.0], [10, 2, 2], 0.0);
+    push(&mut m, 0, 100.0, [0.0, 100.0, -200.0]);
+    Problem::Solid(Box::new(m), Step::Linear)
+}
+
+/// 四分之一厚壁圓筒受內壓，由內往外降伏。
+fn plastic_cylinder(kind: ElementType) -> Problem {
+    let mut m = Model::new(Mesh::block([0.0; 3], [1.0; 3], [12, 10, 1]), steel(), kind);
+    for p in &mut m.mesh.nodes {
+        let (r, (sin, cos)) = (100.0 + 100.0 * p[0], (p[1] * FRAC_PI_2).sin_cos());
+        // 對稱面上的座標要剛好是 0。
+        *p = [if p[1] == 1.0 { 0.0 } else { r * cos }, r * sin, 10.0 * p[2]];
+    }
+    m.fix(0..m.mesh.nodes.len(), &[2]);
+    for d in 0..2 {
+        m.fix(m.mesh.nodes_where(|p| p[d] == 0.0), &[d]);
+    }
+    let inner: Vec<_> = m.mesh.boundary().into_iter()
+        .filter(|&f| m.mesh.face_nodes(f).iter().all(|&i| m.mesh.nodes[i][0].hypot(m.mesh.nodes[i][1]) < 100.001)).collect();
+    m.loads.extend(inner.into_iter().map(|(element, face)| Load::Pressure { element, face, pressure: 180.0 }));
+    Problem::Solid(Box::new(m), nonlinear(&[[250.0, 0.0], [300.0, 0.01], [400.0, 0.1]], false, 10))
+}
+
+fn nonlinear(table: &[[f64; 2]], large: bool, increments: usize) -> Step {
+    let hardening = (!table.is_empty()).then(|| Hardening::new(table.to_vec()).expect("固定的表"));
+    Step::Nonlinear(Nonlinear { hardening, large, increments })
+}
+
+/// 細長的懸臂樑彎到撓度約長度的一半，壓力跟著表面轉向。寬度至少要兩個元素，否則減積分元素側向太軟，會先挫曲。
+fn large_deflection(kind: ElementType) -> Problem {
+    let mut m = beam(kind, [100.0, 2.0, 2.0], [40, 2, 4], 0.0);
+    press(&mut m, 2, 2.0, 1.0);
+    Problem::Solid(Box::new(m), nonlinear(&[], true, 10))
+}
+
+/// 樑受彎，降伏而且變形很大。
+fn plastic_bending(kind: ElementType) -> Problem {
+    let mut m = beam(kind, [100.0, 10.0, 10.0], [20, 2, 4], 0.0);
+    push(&mut m, 0, 100.0, [0.0, 0.0, -900.0]);
+    Problem::Solid(Box::new(m), nonlinear(&[[250.0, 0.0], [500.0, 0.2]], true, 20))
+}
+
+fn vibrating_beam(kind: ElementType) -> Problem {
+    let mut m = beam(kind, [100.0, 10.0, 10.0], [20, 2, 4], 0.0);
+    push(&mut m, 0, 100.0, [0.0, 0.0, -500.0]);
+    Problem::Solid(Box::new(m), Step::Explicit(Explicit { density: 7.85e-9, duration: 2e-3, amplitude: Amplitude::Smooth, frames: 20 }))
+}
+
+/// 受壓圓柱的八分之一。
+fn pinched_cylinder() -> Problem {
+    let n = 12;
+    let mut mesh = QuadMesh::default();
+    for j in 0..=n {
+        for i in 0..=n {
+            let (sin, cos) = (FRAC_PI_2 * i as f64 / n as f64).sin_cos();
+            mesh.nodes.push([300.0 * sin, 300.0 * j as f64 / n as f64, if i == n { 0.0 } else { 300.0 * cos }]);
+        }
+    }
+    mesh.quads = quads(n, n);
+    let mut m = ShellModel::new(mesh, steel(), Section { thickness: 3.0, middle: 0.0 });
+    m.fix(m.mesh.nodes_where(|x| x[1] == 300.0), &[0, 2]);
+    m.fix(m.mesh.nodes_where(|x| x[1] == 0.0), &[1, 3, 5]);
+    m.fix(m.mesh.nodes_where(|x| x[0] == 0.0), &[0, 4, 5]);
+    m.fix(m.mesh.nodes_where(|x| x[2] == 0.0), &[2, 3, 4]);
+    m.loads.push(ShellLoad::Node { node: 0, force: [0.0, 0.0, -250.0], moment: [0.0; 3] });
+    Problem::Shell(Box::new(m))
+}
+
+/// 每列 n 個、共 m 列的四邊形。
+fn quads(n: usize, m: usize) -> Vec<[usize; 4]> {
+    (0..m).flat_map(|j| (0..n).map(move |i| {
+        let a = i + (n + 1) * j;
+        [a, a + 1, a + n + 2, a + n + 1]
+    })).collect()
+}
+
+/// 扭轉 90 度的樑：元素不是平面，網格在外表面。
+fn twisted_strip() -> Problem {
+    let (n, k) = (24, 4);
+    let mut mesh = QuadMesh::default();
+    for j in 0..=k {
+        for i in 0..=n {
+            let (s, w) = (i as f64 / n as f64, 1.1 * (j as f64 / k as f64 - 0.5));
+            let (sin, cos) = (FRAC_PI_2 * s).sin_cos();
+            mesh.nodes.push([12.0 * s, -w * sin, w * cos]);
+        }
+    }
+    mesh.quads = quads(n, k);
+    let mut m = ShellModel::new(mesh, steel(), Section { thickness: 0.32, middle: -0.5 });
+    m.fix(m.mesh.nodes_where(|x| x[0] == 0.0), &ALL);
+    m.loads.extend((0..n * k).map(|element| ShellLoad::Pressure { element, pressure: 0.5 }));
+    m.loads.push(ShellLoad::Node { node: n + (n + 1) * k / 2, force: [0.0, 10.0, 5.0], moment: [0.0; 3] });
+    Problem::Shell(Box::new(m))
+}
+
+/// 全部題目。
+pub fn all() -> Vec<Case> {
+    let mut out = vec![
+        Case::new("single_s4r", "單一元素逐一變形，反力就是剛度矩陣", 0.01, single_shells()),
+        Case::new("coarse_c3d8r", "厚度只有兩個元素的懸臂樑，沙漏剛度影響很大", 0.01, coarse_beam()),
+        Case::new("cylinder_s4r", "受壓圓柱，薄殼彎曲", 0.01, pinched_cylinder()),
+        Case::new("twist_s4r", "扭轉的板，元素不是平面，網格在外表面", 0.03, twisted_strip()),
+    ];
+    for kind in [ElementType::C3D8, ElementType::C3D8R] {
+        let name = |what: &str| format!("{what}_{}", solid_name(kind));
+        let explicit = if kind == ElementType::C3D8 { kind } else { ElementType::C3D8R_EXPLICIT };
+        out.extend([
+            Case::new(name("single"), "單一元素逐一變形，反力就是剛度矩陣", 0.01, single_solids(kind)),
+            Case::new(name("linear"), "歪斜網格的懸臂樑，壓力加合力", 0.01, linear_beam(kind)),
+            Case::new(name("plastic"), "厚壁圓筒由內往外降伏", 0.03, plastic_cylinder(kind)),
+            Case::new(name("large"), "細長樑大變形，壓力跟著轉向", 0.03, large_deflection(kind)),
+            Case::new(name("bending"), "樑受彎，降伏加大變形", 0.05, plastic_bending(kind)),
+            Case::new(name("explicit"), "懸臂樑動態受力", 0.05, vibrating_beam(explicit)),
+        ]);
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn case(name: &str) -> Case {
+        all().into_iter().find(|c| c.name == name).unwrap()
+    }
+
+    fn nodes(p: &Problem) -> &[P3] {
+        match p {
+            Problem::Solid(m, _) => &m.mesh.nodes,
+            Problem::Shell(m) => &m.mesh.nodes,
+        }
+    }
+
+    /// Learning Edition 上限是 1000 個節點；檔名要能當 Abaqus 的 job 名稱。
+    #[test]
+    fn every_case_can_be_run_and_named() {
+        let cases = all();
+        for (i, c) in cases.iter().enumerate() {
+            assert!(nodes(&c.problem).len() < 1000, "{}", c.name);
+            assert!(c.name.len() < 39 && c.name.chars().all(|x| x.is_ascii_alphanumeric() || x == '_'));
+            assert!(cases[..i].iter().all(|o| o.name != c.name));
+            assert!(c.inp().unwrap().lines().all(|l| l.len() <= 256));
+            assert_eq!(c.needs_odb(), c.name.starts_with("explicit"));
+        }
+    }
+
+    /// 每題都要真的算完，而且真的測到想測的行為。
+    #[test]
+    fn linear_cases_solve() {
+        for c in all().iter().filter(|c| matches!(c.problem, Problem::Shell(_) | Problem::Solid(_, Step::Linear))) {
+            let f = c.solve().unwrap();
+            assert_eq!((f.len(), f[0].time), (1, 1.0), "{}", c.name);
+            assert!(f[0].values["U1"].values().any(|v| *v != 0.0));
+        }
+    }
+
+    #[test]
+    fn single_elements_cover_every_motion() {
+        for (name, dofs) in [("single_c3d8r", 24), ("single_s4r", 24)] {
+            let f = case(name).solve().unwrap().remove(0);
+            let largest = |e: usize| ["RF1", "RF2", "RF3", "RM1", "RM2", "RM3"].iter().filter_map(|c| f.values.get(*c))
+                .flat_map(|t| t.range((dofs / 24 * nodes_per(name) * e + 1, 0, 0)..=(nodes_per(name) * (e + 1), 9, 9))).map(|(_, v)| v.abs()).fold(0.0, f64::max);
+            // 平移不需要力，其他每種形狀都要。
+            for e in 0..26 {
+                let per = if name == "single_s4r" { 4 } else { 8 };
+                let rigid = e < 24 && e % per == 0 && (per == 8 || e / 4 < 3);
+                assert_eq!(largest(e) < 1e-6, rigid, "{name} 第 {} 個元素：{}", e + 1, largest(e));
+            }
+        }
+    }
+
+    fn nodes_per(name: &str) -> usize {
+        if name == "single_s4r" { 4 } else { 8 }
+    }
+
+    #[test]
+    fn nonlinear_cases_reach_the_full_load() {
+        for kind in ["c3d8", "c3d8r"] {
+            let f = case(&format!("plastic_{kind}")).solve().unwrap();
+            assert_eq!(f.last().unwrap().time, 1.0);
+            let yielded = f.last().unwrap().values["PEEQ"].values().filter(|v| **v > 0.0).count();
+            assert!(yielded > 0 && yielded < f.last().unwrap().values["PEEQ"].len(), "一部分降伏");
+            let f = case(&format!("large_{kind}")).solve().unwrap();
+            let last = f.last().unwrap();
+            assert!(last.time == 1.0 && last.values["U3"].values().any(|v| *v < -40.0), "{kind} {:?}", last.values["U3"].values().copied().fold(0.0, f64::min));
+            let f = case(&format!("bending_{kind}")).solve().unwrap();
+            let last = f.last().unwrap();
+            assert!(last.time == 1.0 && last.values["PEEQ"].values().any(|v| *v > 0.01));
+        }
+    }
+
+    #[test]
+    fn explicit_cases_record_every_frame() {
+        for kind in ["c3d8", "c3d8r"] {
+            assert_eq!(case(&format!("explicit_{kind}")).solve().unwrap().len(), 21);
+        }
+    }
+
+    #[test]
+    fn scatter_and_names_are_fixed() {
+        assert!((0..100).all(|i| scatter(i).abs() <= 1.0));
+        assert!(scatter(0) != scatter(1));
+        assert_eq!([ElementType::C3D8, ElementType::C3D8R].map(solid_name), ["c3d8", "c3d8r"]);
+    }
+
+    #[test]
+    fn quads_share_nodes_between_neighbours() {
+        assert_eq!(quads(2, 2), [[0, 1, 4, 3], [1, 2, 5, 4], [3, 4, 7, 6], [4, 5, 8, 7]]);
+    }
+
+    /// 只有內部節點移動，固定端與外表面不變。
+    #[test]
+    fn beam_moves_only_inner_nodes() {
+        let (straight, crooked) = (beam(ElementType::C3D8, [4.0, 2.0, 2.0], [4, 2, 2], 0.0), beam(ElementType::C3D8, [4.0, 2.0, 2.0], [4, 2, 2], 0.2));
+        let moved = straight.mesh.nodes.iter().zip(&crooked.mesh.nodes).filter(|(a, b)| a != b).count();
+        assert_eq!((moved, crooked.fixed.len()), (3, 27));
+    }
+
+    #[test]
+    fn press_and_push_load_the_chosen_face() {
+        let mut m = beam(ElementType::C3D8, [4.0, 2.0, 2.0], [4, 2, 2], 0.0);
+        assert_eq!((faces(&m, 0, 4.0).len(), faces(&m, 2, 2.0).len(), faces(&m, 0, 0.5).len()), (4, 8, 0));
+        push(&mut m, 0, 4.0, [6.0, 0.0, -3.0]);
+        let f = m.nodal_forces().unwrap();
+        let total: P3 = std::array::from_fn(|a| f.iter().map(|f| f[a]).sum());
+        assert!([6.0, 0.0, -3.0].iter().zip(total).all(|(w, g)| (w - g).abs() < 1e-12), "{total:?}");
+        press(&mut m, 2, 2.0, 0.5);
+        assert_eq!(m.loads.iter().filter(|l| matches!(l, Load::Pressure { pressure: 0.5, .. })).count(), 8);
+    }
+}

@@ -97,6 +97,11 @@ impl Study {
 
     /// 實體模型。
     pub fn model(&self, mesh: &HexMesh, element: ElementType) -> Result<Model> {
+        // Abaqus/Explicit 的沙漏係數和 Abaqus/Standard 不同。
+        let element = match (element, self.method) {
+            (ElementType::C3D8R { .. }, Method::Explicit) => ElementType::C3D8R_EXPLICIT,
+            _ => element,
+        };
         let mut m = Model::new(mesh.mesh.clone(), Elastic::new(self.e, self.nu)?, element);
         for c in &self.conditions {
             let on: Vec<_> = c.faces.iter().flat_map(|&(p, f)| mesh.faces[p][f].iter().copied()).collect();
@@ -290,5 +295,15 @@ mod tests {
         let mut free = model();
         free.fixed.clear();
         assert!(matches!(solve(free, Analysis::Linear, || {}).recv(), Ok(Update::Done(Err(fem_core::Error::Singular)))));
+    }
+
+    #[test]
+    fn explicit_uses_its_own_hourglass_coefficient() {
+        let solid = Solid::block([0.0; 3], [10.0; 3]).unwrap();
+        let mesh = fem_mesh::mesh(&[&solid], &fem_mesh::Seeds::size(5.0)).unwrap();
+        let used = |method, element| Study { method, ..Study::default() }.model(&mesh, element).unwrap().element;
+        assert_eq!(used(Method::Static, ElementType::C3D8R), ElementType::C3D8R);
+        assert_eq!(used(Method::Explicit, ElementType::C3D8R), ElementType::C3D8R_EXPLICIT);
+        assert_eq!(used(Method::Explicit, ElementType::C3D8), ElementType::C3D8);
     }
 }

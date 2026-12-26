@@ -4,7 +4,7 @@
 //!
 //! - C3D8：2×2×2 高斯積分。體積應變用元素平均值（B-bar），材料接近不可壓縮時才不會過硬。
 //! - C3D8R：只在中心積分一次，使用整個元素的平均梯度。這樣有 12 種變形不產生應變（沙漏模式），
-//!   所以加上 Flanagan–Belytschko 的人工剛度壓制。剛度係數是本程式自己選的，和 Abaqus 的預設值不同。
+//!   所以加上 Flanagan–Belytschko 的人工剛度壓制，大小對齊 Abaqus 的 total stiffness 法，見 `Hourglass`。
 
 use crate::{Elastic, P3, Voigt};
 
@@ -13,13 +13,16 @@ use crate::{Elastic, P3, Voigt};
 pub enum ElementType {
     C3D8,
     C3D8R {
-        /// 沙漏剛度係數，沒有單位。太小會出現鋸齒狀變形，太大會過硬。
+        /// 沙漏剛度係數，沒有單位，等於 Abaqus 手冊的 r_F。太小會出現鋸齒狀變形，太大會過硬。
         hourglass: f64,
     },
 }
 
 impl ElementType {
-    pub const C3D8R: Self = Self::C3D8R { hourglass: 0.05 };
+    /// Abaqus/Standard 的預設值。
+    pub const C3D8R: Self = Self::C3D8R { hourglass: 0.005 };
+    /// 動態分析用的值：Abaqus 理論手冊在殼的章節說 Explicit 用 0.05，這裡假設實體也一樣。
+    pub const C3D8R_EXPLICIT: Self = Self::C3D8R { hourglass: 0.05 };
 }
 
 /// 節點的自然座標，順序和 Abaqus 相同。
@@ -129,11 +132,37 @@ impl Point {
     }
 }
 
+/// 沙漏剛度：第 α 種模式的大小是向量 q_i = Σ_I γ_αI u_iI，抵抗它的力是 K q，
+/// K_ij = r G V (√2/6) Σ_I b_iI b_jI，b 是平均梯度，V 是體積。
+///
+/// 手冊給了 r = 0.005 與「G b b V q」的形式，但沒說 γ 怎麼正規化、b b 怎麼加總。√2/6 與「只用位移方向的梯度」
+/// 是由手冊公布的三組數字反推的（`tests/abaqus.rs`）：單一正方體的最低自然頻率、Getting Started 與 Benchmarks 的懸臂樑。
+/// 這些題目只用到沿位移方向彎曲的模式，其他模式與歪斜元素沿用同一個式子，還沒有 Abaqus 的結果可以確認。
+pub(crate) struct Hourglass {
+    pub(crate) gamma: [[f64; 8]; 4],
+    pub(crate) stiffness: [P3; 3],
+}
+
+/// `Hourglass` 說明的 √2/6。
+const HOURGLASS_SCALE: f64 = std::f64::consts::SQRT_2 / 6.0;
+
+impl Hourglass {
+    /// 各模式的大小 q。
+    pub(crate) fn amplitudes(&self, u: &[P3; 8]) -> [P3; 4] {
+        self.gamma.map(|g| std::array::from_fn(|a| (0..8).map(|i| g[i] * u[i][a]).sum()))
+    }
+
+    /// K q
+    pub(crate) fn resist(&self, q: P3) -> P3 {
+        self.stiffness.map(|row| (0..3).map(|a| row[a] * q[a]).sum())
+    }
+}
+
 /// 算好的一個元素。
 pub struct Hex8 {
     pub(crate) points: Vec<Point>,
-    /// 沙漏模式的 γ 向量與剛度；C3D8 沒有。
-    pub(crate) hourglass: Option<([[f64; 8]; 4], f64)>,
+    /// C3D8 沒有。
+    pub(crate) hourglass: Option<Hourglass>,
     kind: ElementType,
 }
 
@@ -162,10 +191,11 @@ impl Hex8 {
                 kind,
             },
             ElementType::C3D8R { hourglass } => {
-                let stiffness = hourglass * shear * volume * mean.iter().flatten().map(|b| b * b).sum::<f64>();
+                let c = hourglass * shear * volume * HOURGLASS_SCALE;
+                let stiffness = std::array::from_fn(|a| std::array::from_fn(|b| c * mean.iter().map(|g| g[a] * g[b]).sum::<f64>()));
                 Self {
                     points: vec![Point { grad: mean, volumetric: [[0.0; 3]; 8], weight: volume }],
-                    hourglass: Some((hourglass_vectors(x, &mean), stiffness)),
+                    hourglass: Some(Hourglass { gamma: hourglass_vectors(x, &mean), stiffness }),
                     kind,
                 }
             }
@@ -188,11 +218,13 @@ impl Hex8 {
                 }
             }
         }
-        if let Some((gamma, c)) = &self.hourglass {
+        if let Some(h) = &self.hourglass {
             for i in 0..8 {
                 for j in 0..8 {
-                    let v = c * gamma.iter().map(|g| g[i] * g[j]).sum::<f64>();
-                    (0..3).for_each(|a| k[3 * i + a][3 * j + a] += v);
+                    let v = h.gamma.iter().map(|g| g[i] * g[j]).sum::<f64>();
+                    for a in 0..3 {
+                        (0..3).for_each(|b| k[3 * i + a][3 * j + b] += v * h.stiffness[a][b]);
+                    }
                 }
             }
         }
@@ -218,14 +250,11 @@ impl Hex8 {
                 f[2] += p.weight * (z * s[2] + x * s[4] + y * s[5] + v[2] * pressure);
             }
         }
-        if let Some((gamma, c)) = &self.hourglass {
-            for g in gamma {
-                let mut q = [0.0; 3];
-                for (g, u) in g.iter().zip(u) {
-                    (0..3).for_each(|a| q[a] += c * g * u[a]);
-                }
+        if let Some(h) = &self.hourglass {
+            for (g, q) in h.gamma.iter().zip(h.amplitudes(u)) {
+                let s = h.resist(q);
                 for (g, f) in g.iter().zip(&mut f) {
-                    (0..3).for_each(|a| f[a] += q[a] * g);
+                    (0..3).for_each(|a| f[a] += s[a] * g);
                 }
             }
         }
@@ -266,20 +295,19 @@ impl Hex8 {
 
     /// 沙漏剛度吸收的能量。佔總應變能的比例偏高時，表示網格太粗。
     pub fn hourglass_energy(&self, u: &[P3; 8]) -> f64 {
-        self.hourglass.as_ref().map_or(0.0, |(gamma, c)| {
-            gamma.iter().flat_map(|g| (0..3).map(|a| (0..8).map(|i| g[i] * u[i][a]).sum::<f64>()))
-                .map(|q| 0.5 * c * q * q).sum()
+        self.hourglass.as_ref().map_or(0.0, |h| {
+            h.amplitudes(u).into_iter().map(|q| 0.5 * h.resist(q).iter().zip(q).map(|(s, q)| s * q).sum::<f64>()).sum()
         })
     }
 }
 
-/// γ = (h − Σ_a (h·x_a) b_a) / 8。扣掉線性部分後，等應變與剛體運動都不會引發沙漏剛度。
+/// γ = h − Σ_a (h·x_a) b_a。扣掉線性部分後，等應變與剛體運動都不會引發沙漏剛度。
 fn hourglass_vectors(x: &[P3; 8], mean: &Gradient) -> [[f64; 8]; 4] {
     let modes: [fn(P3) -> f64; 4] = [|c| c[1] * c[2], |c| c[0] * c[2], |c| c[0] * c[1], |c| c[0] * c[1] * c[2]];
     modes.map(|mode| {
         let h = CORNERS.map(mode);
         let hx: P3 = std::array::from_fn(|a| (0..8).map(|i| h[i] * x[i][a]).sum());
-        std::array::from_fn(|i| (h[i] - (0..3).map(|a| hx[a] * mean[i][a]).sum::<f64>()) / 8.0)
+        std::array::from_fn(|i| h[i] - (0..3).map(|a| hx[a] * mean[i][a]).sum::<f64>())
     })
 }
 
@@ -521,5 +549,40 @@ mod tests {
             }
             assert!(g.iter().any(|v| v.abs() > 0.1));
         }
+    }
+
+    const BOX: P3 = [4.0, 2.0, 1.0];
+
+    fn boxed(kind: ElementType) -> Hex8 {
+        Hex8::new(kind, &CORNERS.map(|c| std::array::from_fn(|a| 0.5 * BOX[a] * c[a])), 80_000.0).unwrap()
+    }
+
+    /// 長方體的 Σ b_x² 是 1/2a²，不同方向互不影響；γ 就是 ±1 的模式本身。
+    #[test]
+    fn hourglass_stiffness_of_a_box() {
+        let el = boxed(ElementType::C3D8R);
+        let h = el.hourglass.as_ref().unwrap();
+        for a in 0..3 {
+            for b in 0..3 {
+                let want = if a == b { 0.005 * 80_000.0 * 8.0 * 2f64.sqrt() / 12.0 / (BOX[a] * BOX[a]) } else { 0.0 };
+                assert!((h.stiffness[a][b] - want).abs() < 1e-9 * 80_000.0);
+            }
+        }
+        let u = CORNERS.map(|c| [0.1 * c[0] * c[1], 0.0, 0.2 * c[0] * c[1] * c[2]]);
+        let q = h.amplitudes(&u);
+        assert!((q[2][0] - 0.8).abs() < 1e-12 && (q[3][2] - 1.6).abs() < 1e-12 && q[0] == [0.0; 3], "{q:?}");
+        assert!((h.resist([1.0, 0.0, 2.0])[2] - 2.0 * h.stiffness[2][2]).abs() < 1e-9);
+        let energy = 0.5 * (h.stiffness[0][0] * 0.64 + h.stiffness[2][2] * 2.56);
+        assert!((el.hourglass_energy(&u) / energy - 1.0).abs() < 1e-12);
+        assert_eq!(boxed(ElementType::C3D8).hourglass_energy(&u), 0.0);
+    }
+
+    /// 歪斜元素的等應變位移不會引發沙漏力。
+    #[test]
+    fn hourglass_vectors_ignore_linear_motion() {
+        let x: [P3; 8] = std::array::from_fn(|i| std::array::from_fn(|a| CORNERS[i][a] + 0.2 * ((3 * i + a) as f64).sin()));
+        let el = Hex8::new(ElementType::C3D8R, &x, 1.0).unwrap();
+        let u = x.map(|p| [p[0] - 2.0 * p[1] + 3.0, 0.5 * p[2], p[0] + p[1] + p[2]]);
+        assert!(el.hourglass.unwrap().amplitudes(&u).iter().flatten().all(|q| q.abs() < 1e-12));
     }
 }

@@ -143,6 +143,14 @@ impl Model {
         }).collect()
     }
 
+    /// 壓力以外的載重換算成的節點力。
+    pub fn nodal_forces(&self) -> Result<Vec<P3>> {
+        self.check_nodes(self.mesh.nodes.len())?;
+        let mut m = self.clone();
+        m.loads.retain(|l| !matches!(l, Load::Pressure { .. }));
+        Ok(m.load_vector(&m.elements()?))
+    }
+
     pub(crate) fn load_vector(&self, elements: &[Hex8]) -> Vec<P3> {
         let mut f = vec![[0.0; 3]; self.mesh.nodes.len()];
         let mut add = |node: usize, v: P3| (0..3).for_each(|a| f[node][a] += v[a]);
@@ -354,5 +362,19 @@ mod tests {
         assert!(s.nodal_stress.iter().all(|v| (v[0] - 1.0).abs() < 1e-12), "共用的節點要取平均，不是相加");
         assert!((s.strain_energy - 0.02).abs() < 1e-12);
         assert_eq!(s.hourglass_energy, 0.0);
+    }
+
+    #[test]
+    fn nodal_forces_leave_out_pressure() {
+        let mut m = bar();
+        m.loads = vec![
+            Load::Pressure { element: 1, face: 1, pressure: 3.0 },
+            Load::Force { node: 2, force: [1.0, 2.0, 3.0] },
+        ];
+        let f = m.nodal_forces().unwrap();
+        assert!(f.iter().enumerate().all(|(i, f)| *f == if i == 2 { [1.0, 2.0, 3.0] } else { [0.0; 3] }));
+        assert_eq!(m.loads.len(), 2, "模型本身不變");
+        m.loads.push(Load::Force { node: 99, force: [0.0; 3] });
+        assert_eq!(m.nodal_forces(), Err(Error::NoNode(99)));
     }
 }

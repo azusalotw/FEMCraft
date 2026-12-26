@@ -76,12 +76,12 @@ fn patch_test() {
     }
 }
 
-/// 只有 6 種剛體運動不耗能，四個節點不共面時也一樣；拿掉沙漏剛度後多 6 種。
+/// 只有 6 種剛體運動不耗能，四個節點不共面時也一樣；拿掉沙漏剛度後多 4 種。
 #[test]
 fn only_rigid_motion_is_free() {
     let steel = Elastic::new(E, 0.3).unwrap();
     let x = [[0.0, 0.0, 0.0], [10.0, 1.0, 1.0], [11.0, 9.0, 0.0], [-1.0, 8.0, 2.0]];
-    for (hourglass, free) in [(0.05, 6), (0.0, 12)] {
+    for (hourglass, free) in [(0.005, 6), (0.0, 10)] {
         let k = Shell4::new(&x, Section { thickness: 2.0, middle: -0.5 }, hourglass).unwrap().stiffness(&steel);
         let m = faer::Mat::<f64>::from_fn(24, 24, |i, j| k[i][j]);
         for i in 0..24 {

@@ -12,6 +12,16 @@ impl Elastic {
         if e.is_finite() && e > 0.0 && nu > -1.0 && nu < 0.5 { Ok(Self { e, nu }) } else { Err(Error::Material { e, nu }) }
     }
 
+    /// 彈性模數 E。
+    pub fn young(&self) -> f64 {
+        self.e
+    }
+
+    /// Poisson 比 ν。
+    pub fn poisson(&self) -> f64 {
+        self.nu
+    }
+
     pub fn shear(&self) -> f64 {
         self.e / (2.0 * (1.0 + self.nu))
     }

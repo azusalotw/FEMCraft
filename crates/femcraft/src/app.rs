@@ -4,6 +4,7 @@ mod guard;
 mod partition;
 
 use crate::{
+    abaqus,
     camera::Camera,
     contour::{self, Field, State},
     dynamic::{self, Method, Player},
@@ -66,6 +67,8 @@ struct Results {
     range: [f64; 2],
     /// 非線性分析的 [最大位移, 載重比例]，和 `states` 對應。
     curve: Vec<[f64; 2]>,
+    /// 完整的結果，和 Abaqus 比對時要用積分點的值。
+    outcome: Outcome,
 }
 
 pub struct App {
@@ -101,6 +104,8 @@ pub struct App {
     pressure: f64,
     force: P3,
     message: String,
+    /// 和 Abaqus 比對的說明。
+    comparison: Option<String>,
     guard: guard::Guard,
 }
 
@@ -136,6 +141,7 @@ impl App {
             pressure: 10.0,
             force: [0.0, 0.0, -1000.0],
             message: "開啟 STEP 檔，或從範例開始".into(),
+            comparison: None,
             guard: guard::Guard::default(),
         }
     }
@@ -219,6 +225,38 @@ impl App {
         }
     }
 
+    /// 寫出 Abaqus 輸入檔。檔名就是 job 名稱。
+    pub fn export_abaqus(&mut self, path: &Path) {
+        let job = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        self.message = match abaqus::input(&job, &self.study, self.mesh.as_ref(), self.shell.mesh.as_ref()) {
+            Ok(Some(text)) => match std::fs::write(path, text) {
+                Ok(()) => format!("已匯出 {}。{}", path.display(), abaqus::next_step(&self.study, &job)),
+                Err(e) => format!("匯出失敗：{e}"),
+            },
+            Ok(None) => "還沒切網格".into(),
+            Err(e) => format!("匯出失敗：{e}"),
+        };
+    }
+
+    /// 和 Abaqus 的 .dat 或 .csv 逐點比對。
+    pub fn compare_abaqus(&mut self, path: &Path) {
+        let ours = match (&self.results, &self.shell.results) {
+            (Some(r), _) => abaqus::frames(&r.outcome),
+            (None, Some(r)) => r.frames(),
+            (None, None) => {
+                self.message = "還沒有分析結果".into();
+                return;
+            }
+        };
+        match abaqus::compare(&ours, path) {
+            Ok(text) => {
+                self.message = "比對完成，結果列在左邊「和 Abaqus 對照」".into();
+                self.comparison = Some(text);
+            }
+            Err(e) => self.message = e,
+        }
+    }
+
     // 上游一改，下游就作廢：幾何 → 網格 → 結果。
 
     fn model_replaced(&mut self) {
@@ -259,6 +297,7 @@ impl App {
 
     fn study_changed(&mut self) {
         self.results = None;
+        self.comparison = None;
         self.solving = None;
         self.shell.forget_results();
         if self.view == View::Result {
@@ -363,11 +402,12 @@ impl App {
         self.solving = None;
         match answer {
             Ok(outcome) => {
+                self.comparison = None;
                 let largest_of = |s: &State| contour::range(&Field::Displacement.values(s))[1];
                 let mut curve = Vec::new();
-                let (states, shown, largest) = match outcome {
+                let (states, shown, largest) = match &outcome {
                     Outcome::Static(s) => {
-                        let state = State { title: String::new(), displacement: s.displacement, nodal_stress: s.nodal_stress, nodal_plastic: Vec::new() };
+                        let state = State { title: String::new(), displacement: s.displacement.clone(), nodal_stress: s.nodal_stress.clone(), nodal_plastic: Vec::new() };
                         let largest = largest_of(&state);
                         self.message = format!("計算完成，最大位移 {largest:.4} mm");
                         let hourglass = s.hourglass_energy / s.strain_energy;
@@ -377,25 +417,25 @@ impl App {
                         self.message += nonlinear::too_large(largest, self.scene.diagonal());
                         (vec![state], 0, largest)
                     }
-                    Outcome::Nonlinear(mut path) => {
+                    Outcome::Nonlinear(path) => {
                         let plastic = self.study.nonlinear.plastic;
-                        let states: Vec<State> = path.increments.iter_mut().map(|i| State {
+                        let states: Vec<State> = path.increments.iter().map(|i| State {
                             title: format!("載重 {:.1}%", 100.0 * i.load),
-                            displacement: std::mem::take(&mut i.displacement),
-                            nodal_stress: std::mem::take(&mut i.nodal_stress),
+                            displacement: i.displacement.clone(),
+                            nodal_stress: i.nodal_stress.clone(),
                             nodal_plastic: if plastic { i.nodal_plastic.clone() } else { Vec::new() },
                         }).collect();
                         curve = states.iter().zip(&path.increments).map(|(s, i)| [largest_of(s), i.load]).collect();
-                        let shown = self.study.nonlinear.first_shown(&path, &curve);
+                        let shown = self.study.nonlinear.first_shown(path, &curve);
                         let largest = curve[shown][0];
-                        self.message = self.study.nonlinear.describe(&path, &curve, self.scene.diagonal());
+                        self.message = self.study.nonlinear.describe(path, &curve, self.scene.diagonal());
                         (states, shown, largest)
                     }
-                    Outcome::Explicit(mut h) => {
-                        let states: Vec<State> = h.frames.iter_mut().map(|f| State {
+                    Outcome::Explicit(h) => {
+                        let states: Vec<State> = h.frames.iter().map(|f| State {
                             title: format!("t = {:.4} ms", 1e3 * f.time),
-                            displacement: std::mem::take(&mut f.displacement),
-                            nodal_stress: std::mem::take(&mut f.nodal_stress),
+                            displacement: f.displacement.clone(),
+                            nodal_stress: f.nodal_stress.clone(),
                             nodal_plastic: Vec::new(),
                         }).collect();
                         // 先顯示位移最大的時刻。
@@ -403,7 +443,7 @@ impl App {
                             .fold((0, 0.0), |best, (i, u)| if u > best.1 { (i, u) } else { best });
                         self.message = format!("計算完成，共 {} 步，每步 {:.3} µs。最大位移 {largest:.4} mm，在 t = {:.4} ms{}",
                             h.steps, 1e6 * h.increment, 1e3 * h.frames[shown].time,
-                            self.study.dynamic.warnings(&h, largest, self.scene.diagonal()));
+                            self.study.dynamic.warnings(h, largest, self.scene.diagonal()));
                         (states, shown, largest)
                     }
                 };
@@ -411,7 +451,7 @@ impl App {
                 let scale = if largest > 0.0 { nice(0.05 * self.scene.diagonal() / largest) } else { 1.0 };
                 // 大變形要看真正的形狀，除非小到看不出來。
                 let scale = if curve.is_empty() || !self.study.nonlinear.large || scale >= 5.0 { scale } else { 1.0 };
-                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, scale, values: Vec::new(), range: [0.0; 2], curve };
+                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, scale, values: Vec::new(), range: [0.0; 2], curve, outcome };
                 r.choose(Field::Mises);
                 self.results = Some(r);
                 self.show(View::Result);
@@ -475,6 +515,7 @@ impl App {
             CollapsingHeader::new("2. 網格").default_open(true).show(ui, |ui| self.mesh_tools(ui));
             CollapsingHeader::new("3. 拘束與載重").default_open(true).show(ui, |ui| self.condition_tools(ui));
             CollapsingHeader::new("4. 分析").default_open(true).show(ui, |ui| self.solve_tools(ui));
+            CollapsingHeader::new("和 Abaqus 對照").default_open(true).show(ui, |ui| self.abaqus_tools(ui));
         });
     }
 
@@ -736,6 +777,29 @@ impl App {
             if !r.curve.is_empty() {
                 nonlinear::curve(ui, &r.curve, r.shown);
             }
+        }
+    }
+
+    fn abaqus_tools(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let meshed = self.mesh.is_some() || self.shell.mesh.is_some();
+            if ui.add_enabled(meshed, Button::new("匯出 .inp…"))
+                .on_hover_text("網格、材料、拘束與載重都和這裡相同").on_disabled_hover_text("還沒切網格").clicked()
+                && let Some(path) = rfd::FileDialog::new().add_filter("Abaqus 輸入檔", &["inp"])
+                    .set_file_name(format!("{}.inp", abaqus::job_name(&self.name))).save_file()
+            {
+                self.export_abaqus(&path);
+            }
+            let solved = self.results.is_some() || self.shell.results.is_some();
+            if ui.add_enabled(solved, Button::new("比對結果…"))
+                .on_hover_text("選 Abaqus 算完的 .dat，或用 odb_to_csv.py 轉出的 .csv").on_disabled_hover_text("先在這裡算完").clicked()
+                && let Some(path) = rfd::FileDialog::new().add_filter("Abaqus 結果", &["dat", "csv"]).pick_file()
+            {
+                self.compare_abaqus(&path);
+            }
+        });
+        if let Some(text) = &self.comparison {
+            ui.add(egui::Label::new(text).wrap());
         }
     }
 

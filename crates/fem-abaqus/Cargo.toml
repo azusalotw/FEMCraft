@@ -1,0 +1,12 @@
+[package]
+name = "fem-abaqus"
+description = "匯出 Abaqus 輸入檔、讀取 Abaqus 的結果並和 FEMCraft 逐點比對"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+fem-core = { path = "../fem-core" }
+thiserror.workspace = true

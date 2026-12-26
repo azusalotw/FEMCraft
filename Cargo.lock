@@ -1272,6 +1272,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "fem-abaqus"
+version = "0.1.0"
+dependencies = [
+ "fem-core",
+ "thiserror 2.0.24",
+]
+
+[[package]]
 name = "fem-core"
 version = "0.1.0"
 dependencies = [
@@ -1305,6 +1313,7 @@ dependencies = [
  "eframe",
  "egui-wgpu",
  "egui_kittest",
+ "fem-abaqus",
  "fem-core",
  "fem-geom",
  "fem-mesh",

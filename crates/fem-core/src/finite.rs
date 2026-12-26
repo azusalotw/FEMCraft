@@ -9,7 +9,7 @@
 //! 體積變化用整個元素的平均值，等同 `hex8` 的 B-bar，塑性變形不改變體積時才不會過硬。
 //! 內力與切線剛度都是同一個能量的微分，所以切線剛度對稱。
 
-use crate::{Elastic, P3, Voigt, hex8::{Hex8, Stiffness}, plastic::{Hardening, respond}};
+use crate::{Elastic, P3, Voigt, hex8::{Hex8, Hourglass, Stiffness}, plastic::{Hardening, respond}};
 
 type M3 = [P3; 3];
 
@@ -174,33 +174,43 @@ impl Hex8 {
             }
         }
 
-        // 沙漏剛度。γ 和節點位置的線性函數正交，所以剛體轉動不會引發沙漏力，大變形時也能直接用。
-        if let Some((gamma, c)) = &self.hourglass {
-            let c = &(c * hourglass_ratio(material, hardening, memory[0].equivalent));
-            for g in gamma {
-                let q: P3 = std::array::from_fn(|a| (0..8).map(|i| g[i] * u[i][a]).sum());
-                out.hourglass += 0.5 * c * q.iter().map(|q| q * q).sum::<f64>();
-                for i in 0..8 {
-                    (0..3).for_each(|a| out.force[i][a] += c * g[i] * q[a]);
-                    for j in 0..8 {
-                        (0..3).for_each(|a| out.tangent[3 * i + a][3 * j + a] += c * g[i] * g[j]);
-                    }
-                }
-            }
+        // 沙漏剛度和彈性時相同，降伏後也不變（和 Abaqus 相同，它用一開始的剪力模數）。
+        if let Some(h) = &self.hourglass {
+            add_hourglass(&mut out, h, &self.points[0].grad, large, u);
         }
         Some(out)
     }
 }
 
-/// 降伏後材料變軟，沙漏剛度要跟著變小，否則會撐住本來已經撐不住的零件。
-/// 比例取材料目前的割線剛度，也就是彈性應變佔總應變的比例。用這一段開始時的塑性應變，剛度才仍然對稱。
-fn hourglass_ratio(material: &Elastic, hardening: Option<&Hardening>, plastic: f64) -> f64 {
-    /// 再小會壓不住沙漏變形。
-    const LEAST: f64 = 0.05;
-    hardening.map_or(1.0, |h| {
-        let elastic = h.at(plastic).0 / (3.0 * material.shear());
-        (elastic / (elastic + plastic)).max(LEAST)
-    })
+/// 沙漏力與剛度，由能量 ½ Σ_α pᵀ K p 微分得到。
+///
+/// 小變形時 p 就是模式大小 q。大變形時 K 的方向是原來的形狀，所以先把 q 轉回去：p = Fᵀ q，剛體轉動才不影響結果。
+fn add_hourglass(out: &mut Evaluated, h: &Hourglass, grad: &[P3; 8], large: bool, u: &[P3; 8]) {
+    let f: M3 = std::array::from_fn(|i| std::array::from_fn(|j| {
+        f64::from(i == j) + if large { (0..8).map(|n| u[n][i] * grad[n][j]).sum() } else { 0.0 }
+    }));
+    for (g, q) in h.gamma.iter().zip(h.amplitudes(u)) {
+        let p: P3 = std::array::from_fn(|j| (0..3).map(|i| f[i][j] * q[i]).sum());
+        let s = h.resist(p);
+        out.hourglass += 0.5 * (0..3).map(|j| p[j] * s[j]).sum::<f64>();
+        // p 對每個自由度的微分。
+        let d: [P3; 24] = std::array::from_fn(|r| {
+            let (n, i) = (r / 3, r % 3);
+            std::array::from_fn(|j| f[i][j] * g[n] + if large { grad[n][j] * q[i] } else { 0.0 })
+        });
+        // 兩次微分只剩同方向的 γ 與梯度相乘。
+        let turn: [f64; 8] = std::array::from_fn(|n| if large { (0..3).map(|j| s[j] * grad[n][j]).sum() } else { 0.0 });
+        for r in 0..24 {
+            out.force[r / 3][r % 3] += (0..3).map(|j| d[r][j] * s[j]).sum::<f64>();
+            let kd = h.resist(d[r]);
+            for c in 0..24 {
+                out.tangent[r][c] += (0..3).map(|j| kd[j] * d[c][j]).sum::<f64>();
+                if r % 3 == c % 3 {
+                    out.tangent[r][c] += turn[r / 3] * g[c / 3] + g[r / 3] * turn[c / 3];
+                }
+            }
+        }
+    }
 }
 
 /// 加上一個積分點的材料內力與剛度。
@@ -366,6 +376,17 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// 降伏後沙漏剛度不變：只有沙漏變形時，能量和線性元素一樣。
+    #[test]
+    fn hourglass_energy_matches_the_linear_element() {
+        let el = Hex8::new(ElementType::C3D8R, &X, steel().shear()).unwrap();
+        let g = el.hourglass.as_ref().unwrap().gamma[2];
+        let u = g.map(|g| [0.01 * g, 0.0, -0.02 * g]);
+        let h = Hardening::new(vec![[1.0, 0.0]]).unwrap();
+        let got = el.evaluate(&steel(), Some(&h), false, &u, &el.fresh_memory()).unwrap().hourglass;
+        assert!((got / el.hourglass_energy(&u) - 1.0).abs() < 1e-12);
     }
 
     /// 變形很小而且沒有降伏時，兩種描述都要和線性元素一樣。

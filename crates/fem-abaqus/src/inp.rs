@@ -1,0 +1,300 @@
+//! 寫 Abaqus 輸入檔（.inp）。
+//!
+//! 沙漏控制明確指定 `HOURGLASS=STIFFNESS`，不靠 Abaqus 的預設值；係數不同時寫成倍率。
+//! 壓力用 Abaqus 自己的分布載重，其他載重換算成節點力，兩邊的節點力才會完全相同。
+
+use fem_core::{Amplitude, ElementType, Explicit, Load, Model, Nonlinear, Result, ShellLoad, ShellModel};
+use std::{collections::BTreeMap, fmt::Write};
+
+/// 實體模型的分析方式。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Step {
+    Linear,
+    Nonlinear(Nonlinear),
+    Explicit(Explicit),
+}
+
+/// 寫進 `String` 不會失敗。
+macro_rules! line {
+    ($out:expr, $($arg:tt)*) => { let _ = writeln!($out, $($arg)*); };
+}
+
+/// Abaqus 每個數字最多 20 個字，而且要看得出是實數。
+fn number(v: f64) -> String {
+    if v == 0.0 {
+        return "0.".into();
+    }
+    let short = format!("{v:E}");
+    let text = if short.len() > 18 { format!("{v:.11E}") } else { short };
+    if text.contains('.') { text } else { text.replace('E', ".E") }
+}
+
+fn numbers(v: &[f64]) -> String {
+    v.iter().map(|&v| number(v)).collect::<Vec<_>>().join(", ")
+}
+
+/// Abaqus 的輸入檔只保證認得 ASCII。
+fn header(out: &mut String, title: &str) {
+    let title: String = title.chars().filter(|c| c.is_ascii() && !c.is_ascii_control()).collect();
+    line!(out, "*HEADING\n{} (FEMCraft; mm, N, MPa, s, tonne)", title.trim());
+    line!(out, "*PREPRINT, ECHO=NO, MODEL=NO, HISTORY=NO");
+}
+
+fn mesh<const N: usize>(out: &mut String, nodes: &[[f64; 3]], elements: &[[usize; N]], kind: &str) {
+    line!(out, "*NODE, NSET=NALL");
+    for (i, x) in nodes.iter().enumerate() {
+        line!(out, "{}, {}", i + 1, numbers(x));
+    }
+    line!(out, "*ELEMENT, TYPE={kind}, ELSET=EALL");
+    for (e, ids) in elements.iter().enumerate() {
+        let ids: Vec<String> = ids.iter().map(|n| (n + 1).to_string()).collect();
+        line!(out, "{}, {}", e + 1, ids.join(", "));
+    }
+}
+
+/// `scale` 依序是位移、轉角的沙漏剛度倍率。
+fn controls(out: &mut String, scale: [f64; 2]) {
+    line!(out, "*SECTION CONTROLS, NAME=HOURGLASS, HOURGLASS=STIFFNESS\n{}", numbers(&[scale[0], scale[1], 1.0]));
+}
+
+fn elastic(out: &mut String, material: &fem_core::Elastic) {
+    line!(out, "*MATERIAL, NAME=MATERIAL-1\n*ELASTIC\n{}", numbers(&[material.young(), material.poisson()]));
+}
+
+fn boundary(out: &mut String, fixed: &BTreeMap<(usize, usize), f64>) {
+    if !fixed.is_empty() {
+        line!(out, "*BOUNDARY");
+    }
+    for (&(n, d), &v) in fixed {
+        line!(out, "{}, {}, {}, {}", n + 1, d + 1, d + 1, number(v));
+    }
+}
+
+/// 節點力，`option` 是接在關鍵字後面的選項。
+fn forces<const N: usize>(out: &mut String, forces: &[[f64; N]], option: &str) {
+    let all: Vec<_> = forces.iter().enumerate().flat_map(|(n, f)| f.iter().enumerate().map(move |(d, &v)| (n, d, v))).filter(|f| f.2 != 0.0).collect();
+    if !all.is_empty() {
+        line!(out, "*CLOAD{option}");
+    }
+    for (n, d, v) in all {
+        line!(out, "{}, {}, {}", n + 1, d + 1, number(v));
+    }
+}
+
+/// 元素面上的壓力。
+fn pressures(out: &mut String, loads: &[(usize, String, f64)], option: &str) {
+    if !loads.is_empty() {
+        line!(out, "*DLOAD{option}");
+    }
+    for (e, label, v) in loads {
+        line!(out, "{}, {label}, {}", e + 1, number(*v));
+    }
+}
+
+/// `.dat` 裡的表格（積分點與節點），以及 `.odb` 裡的雲圖。
+fn output(out: &mut String, stress: &str, plastic: bool) {
+    let mut element = |name| { line!(out, "*EL PRINT, ELSET=EALL, POSITION=INTEGRATION POINTS, FREQUENCY=1, SUMMARY=NO\n{stress}{name}"); };
+    element("S");
+    if plastic {
+        element("PEEQ");
+    }
+    for name in ["U", "RF"] {
+        line!(out, "*NODE PRINT, NSET=NALL, FREQUENCY=1, SUMMARY=NO\n{name}");
+    }
+    line!(out, "*OUTPUT, FIELD, FREQUENCY=1");
+    field(out, plastic);
+}
+
+fn field(out: &mut String, plastic: bool) {
+    line!(out, "*NODE OUTPUT\nU, RF\n*ELEMENT OUTPUT, DIRECTIONS=YES\n{}", if plastic { "S, PEEQ" } else { "S" });
+}
+
+/// 實體模型。`title` 只留下 ASCII 的部分。
+pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
+    let mut out = String::new();
+    header(&mut out, title);
+    let (kind, control) = match model.element {
+        ElementType::C3D8 => ("C3D8", ""),
+        ElementType::C3D8R { .. } => ("C3D8R", ", CONTROLS=HOURGLASS"),
+    };
+    mesh(&mut out, &model.mesh.nodes, &model.mesh.hexes, kind);
+    line!(out, "*SOLID SECTION, ELSET=EALL, MATERIAL=MATERIAL-1{control}");
+    if let ElementType::C3D8R { hourglass } = model.element {
+        let usual = if matches!(step, Step::Explicit(_)) { ElementType::C3D8R_EXPLICIT } else { ElementType::C3D8R };
+        let ElementType::C3D8R { hourglass: usual } = usual else { unreachable!("兩個都是 C3D8R") };
+        controls(&mut out, [hourglass / usual, 1.0]);
+    }
+    elastic(&mut out, &model.material);
+    match step {
+        Step::Nonlinear(Nonlinear { hardening: Some(h), .. }) => {
+            line!(out, "*PLASTIC");
+            h.points().iter().for_each(|p| { line!(out, "{}", numbers(p)); });
+        }
+        Step::Explicit(e) => { line!(out, "*DENSITY\n{}", number(e.density)); }
+        _ => {}
+    }
+
+    let mut option = "";
+    let mut plastic = false;
+    match step {
+        Step::Linear => { line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*STATIC\n1., 1."); }
+        Step::Nonlinear(n) => {
+            plastic = n.hardening.is_some();
+            // 每一段都和這裡一樣長，塑性的結果才能比較；難收斂時 Abaqus 仍會自動縮短。
+            let first = number(1.0 / n.increments.max(1) as f64);
+            line!(out, "*STEP, NAME=STEP-1, NLGEOM={}, INC=10000\n*STATIC\n{first}, 1., 1.E-6, {first}", if n.large { "YES" } else { "NO" });
+        }
+        Step::Explicit(e) => {
+            if e.amplitude == Amplitude::Smooth {
+                option = ", AMPLITUDE=RISE";
+                line!(out, "*AMPLITUDE, NAME=RISE, DEFINITION=SMOOTH STEP\n0., 0., {}, 1.", number(e.duration));
+            }
+            // 這裡沒有二次的體積黏性。
+            line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*DYNAMIC, EXPLICIT\n, {}\n*BULK VISCOSITY\n0.06, 0.", number(e.duration));
+        }
+    }
+    boundary(&mut out, &model.fixed);
+    let faces: Vec<_> = model.loads.iter().filter_map(|l| match *l {
+        Load::Pressure { element, face, pressure } => Some((element, format!("P{}", face + 1), pressure)),
+        _ => None,
+    }).collect();
+    pressures(&mut out, &faces, option);
+    forces(&mut out, &model.nodal_forces()?, option);
+    if let Step::Explicit(e) = step {
+        line!(out, "*OUTPUT, FIELD, NUMBER INTERVAL={}, TIME MARKS=YES", e.frames.max(1));
+        field(&mut out, false);
+    } else {
+        output(&mut out, "", plastic);
+    }
+    line!(out, "*END STEP");
+    Ok(out)
+}
+
+/// 殼模型（S4R，線性靜力）。`title` 只留下 ASCII 的部分。
+pub fn shell(title: &str, model: &ShellModel) -> Result<String> {
+    let mut out = String::new();
+    header(&mut out, title);
+    mesh(&mut out, &model.mesh.nodes, &model.mesh.quads, "S4R");
+    // Abaqus 的 OFFSET 是網格離中面多遠，正負和 `Section::middle` 相反。
+    line!(out, "*SHELL SECTION, ELSET=EALL, MATERIAL=MATERIAL-1, CONTROLS=HOURGLASS, OFFSET={}", number(-model.section.middle));
+    line!(out, "{}, 5", number(model.section.thickness));
+    let scale = model.hourglass / fem_core::shell4::HOURGLASS;
+    controls(&mut out, [scale, scale]);
+    elastic(&mut out, &model.material);
+    line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*STATIC\n1., 1.");
+    boundary(&mut out, &model.fixed);
+    // Abaqus 殼的壓力沿法線方向為正，這裡往正面內推為正。
+    let faces: Vec<_> = model.loads.iter().filter_map(|l| match *l {
+        ShellLoad::Pressure { element, pressure } => Some((element, "P".to_string(), -pressure)),
+        _ => None,
+    }).collect();
+    pressures(&mut out, &faces, "");
+    forces(&mut out, &model.nodal_forces()?, "");
+    output(&mut out, "1, 5\n", false);
+    line!(out, "*END STEP");
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fem_core::{Elastic, Hardening, Mesh, QuadMesh, Section};
+
+    fn block(element: ElementType) -> Model {
+        let mut m = Model::new(Mesh::block([0.0; 3], [2.0, 1.0, 1.0], [2, 1, 1]), Elastic::new(210_000.0, 0.3).unwrap(), element);
+        m.fix([0], &[0, 2]);
+        m.fixed.insert((3, 1), -0.25);
+        m.loads.push(Load::Pressure { element: 1, face: 3, pressure: 5.0 });
+        m.loads.push(Load::Traction { element: 1, face: 1, traction: [0.0, 0.0, 8.0] });
+        m
+    }
+
+    fn has(text: &str, lines: &str) {
+        assert!(text.contains(lines), "少了\n{lines}\n實際是\n{text}");
+    }
+
+    #[test]
+    fn numbers_fit_the_abaqus_field() {
+        assert_eq!(number(0.0), "0.");
+        assert_eq!(number(-5.0), "-5.E0");
+        assert_eq!(number(0.0125), "1.25E-2");
+        for v in [1.0 / 3.0, -2e-150 / 3.0, 1.234_567_890_123_456_7e200] {
+            assert!(number(v).len() <= 20);
+            assert!((number(v).parse::<f64>().unwrap() / v - 1.0).abs() < 1e-11);
+        }
+    }
+
+    #[test]
+    fn a_linear_model_is_written_in_full() {
+        let t = solid("Beam 樑", &block(ElementType::C3D8R), &Step::Linear).unwrap();
+        assert!(t.is_ascii());
+        has(&t, "*HEADING\nBeam (FEMCraft");
+        has(&t, "*NODE, NSET=NALL\n1, 0., 0., 0.\n2, 1.E0, 0., 0.\n");
+        has(&t, "*ELEMENT, TYPE=C3D8R, ELSET=EALL\n1, 1, 2, 5, 4, 7, 8, 11, 10\n2, ");
+        has(&t, "*SOLID SECTION, ELSET=EALL, MATERIAL=MATERIAL-1, CONTROLS=HOURGLASS\n*SECTION CONTROLS, NAME=HOURGLASS, HOURGLASS=STIFFNESS\n1.E0, 1.E0, 1.E0\n");
+        has(&t, "*ELASTIC\n2.1E5, 3.E-1\n");
+        has(&t, "*BOUNDARY\n1, 1, 1, 0.\n1, 3, 3, 0.\n4, 2, 2, -2.5E-1\n");
+        has(&t, "*DLOAD\n2, P4, 5.E0\n*CLOAD\n");
+        let forces: Vec<Vec<f64>> = t.split("*CLOAD\n").nth(1).unwrap().lines().take_while(|l| !l.starts_with('*'))
+            .map(|l| l.split(',').map(|v| v.trim().parse().unwrap()).collect()).collect();
+        assert_eq!(forces.iter().map(|f| [f[0], f[1]]).collect::<Vec<_>>(), [[8.0, 3.0], [9.0, 3.0], [11.0, 3.0], [12.0, 3.0]]);
+        assert!(forces.iter().all(|f| (f[2] - 2.0).abs() < 1e-12));
+        assert!(!t.contains("*PLASTIC") && !t.contains("PEEQ"));
+        assert!(t.ends_with("*END STEP\n"));
+    }
+
+    #[test]
+    fn full_integration_has_no_hourglass_control() {
+        let t = solid("", &block(ElementType::C3D8), &Step::Linear).unwrap();
+        has(&t, "TYPE=C3D8,");
+        assert!(!t.contains("CONTROLS"));
+    }
+
+    #[test]
+    fn nonlinear_steps_carry_the_curve_and_increments() {
+        let n = Nonlinear { hardening: Some(Hardening::new(vec![[250.0, 0.0], [400.0, 0.2]]).unwrap()), large: true, increments: 4 };
+        let t = solid("", &block(ElementType::C3D8R { hourglass: 0.01 }), &Step::Nonlinear(n)).unwrap();
+        has(&t, "*PLASTIC\n2.5E2, 0.\n4.E2, 2.E-1\n");
+        has(&t, "NLGEOM=YES, INC=10000\n*STATIC\n2.5E-1, 1., 1.E-6, 2.5E-1\n");
+        has(&t, "HOURGLASS=STIFFNESS\n2.E0, 1.E0, 1.E0\n");
+        has(&t, "SUMMARY=NO\nPEEQ\n");
+    }
+
+    #[test]
+    fn explicit_steps_use_the_density_and_amplitude() {
+        let e = Explicit { density: 7.85e-9, duration: 0.002, amplitude: Amplitude::Smooth, frames: 20 };
+        let t = solid("", &block(ElementType::C3D8R_EXPLICIT), &Step::Explicit(e)).unwrap();
+        has(&t, "*DENSITY\n7.85E-9\n");
+        has(&t, "DEFINITION=SMOOTH STEP\n0., 0., 2.E-3, 1.\n*STEP");
+        has(&t, "*DYNAMIC, EXPLICIT\n, 2.E-3\n*BULK VISCOSITY\n0.06, 0.\n");
+        has(&t, "*DLOAD, AMPLITUDE=RISE\n");
+        has(&t, "*CLOAD, AMPLITUDE=RISE\n");
+        has(&t, "HOURGLASS=STIFFNESS\n1.E0,");
+        has(&t, "NUMBER INTERVAL=20, TIME MARKS=YES\n");
+        // Abaqus/Explicit 不能把表格寫到 .dat。
+        assert!(!t.contains("PRINT, NSET") && !t.contains("EL PRINT"));
+        let sudden = Step::Explicit(Explicit { amplitude: Amplitude::Instant, ..e });
+        assert!(!solid("", &block(ElementType::C3D8), &sudden).unwrap().contains("AMPLITUDE"));
+    }
+
+    #[test]
+    fn shells_flip_the_signs_abaqus_defines_differently() {
+        let mesh = QuadMesh { nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], quads: vec![[0, 1, 2, 3]] };
+        let mut m = ShellModel::new(mesh, Elastic::new(1.0, 0.0).unwrap(), Section { thickness: 0.1, middle: -0.5 });
+        m.fix([0], &[5]);
+        m.loads.push(ShellLoad::Pressure { element: 0, pressure: 2.0 });
+        m.loads.push(ShellLoad::Node { node: 2, force: [0.0; 3], moment: [0.0, 3.0, 0.0] });
+        let t = shell("", &m).unwrap();
+        has(&t, "OFFSET=5.E-1\n1.E-1, 5\n");
+        has(&t, "*BOUNDARY\n1, 6, 6, 0.\n");
+        has(&t, "*DLOAD\n1, P, -2.E0\n*CLOAD\n3, 5, 3.E0\n");
+        has(&t, "SUMMARY=NO\n1, 5\nS\n");
+    }
+
+    #[test]
+    fn broken_models_are_refused() {
+        let mut m = block(ElementType::C3D8);
+        m.loads.push(Load::Force { node: 99, force: [0.0; 3] });
+        assert!(solid("", &m, &Step::Linear).is_err());
+    }
+}

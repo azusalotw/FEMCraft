@@ -66,6 +66,8 @@ pub struct Frame {
     /// 有拘束的節點才有非零反力。
     pub reaction: Vec<P3>,
     pub nodal_stress: Vec<Voigt>,
+    /// 每個元素各積分點的應力，不含體積黏性。
+    pub stress: Vec<Vec<Voigt>>,
     pub energy: Energy,
 }
 
@@ -260,6 +262,7 @@ impl Model {
             displacement: s.displacement,
             reaction,
             nodal_stress: s.nodal_stress,
+            stress: s.stress,
             energy: Energy { kinetic, strain: s.strain_energy, hourglass: s.hourglass_energy, ..Default::default() },
         }
     }

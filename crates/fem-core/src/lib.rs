@@ -4,6 +4,7 @@
 //! 動態分析的時間用秒時，密度必須是 公噸/mm³（鋼是 7.85e-9）。
 //! 應力與應變分量的順序和 Abaqus 相同：11、22、33、12、13、23，剪應變用工程剪應變。
 
+mod contact;
 mod explicit;
 mod finite;
 pub mod hex8;
@@ -12,11 +13,13 @@ mod material;
 mod mesh;
 mod nonlinear;
 mod plastic;
+mod search;
 mod shell;
 mod solve;
 mod symmetric;
 mod system;
 
+pub use contact::{Contact, ContactPair};
 pub use explicit::{Amplitude, Energy, Explicit, Frame, History, Progress};
 pub use hex8::ElementType;
 pub use material::Elastic;
@@ -52,6 +55,16 @@ pub enum Error {
     Hardening,
     #[error("第一小段載重就算不出來：載重可能遠超過零件能承受的，請檢查大小與單位")]
     NoProgress,
+    #[error("接觸設定不合理：摩擦係數必須大於或等於 0，而且每個元素都要指定屬於哪個零件")]
+    Friction,
+    #[error("有零件一開始就重疊得太深，請檢查零件的位置，或縮小元素讓曲面更準確")]
+    Overlap,
+    #[error("有零件只靠接觸撐著，還能自由滑動或分開。請固定它會滑動的方向，或設定摩擦；一開始沒有碰到的零件也要先固定")]
+    Loose,
+    #[error("有接觸時不能用線性靜力分析，請用非線性靜力或動態分析")]
+    NeedsNonlinear,
+    #[error("初速度的數量必須和節點一樣多")]
+    Velocity,
     #[error("已停止計算")]
     Stopped,
 }

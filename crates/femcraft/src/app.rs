@@ -6,6 +6,7 @@ mod partition;
 use crate::{
     abaqus,
     camera::Camera,
+    contact,
     contour::{self, Field, State},
     dynamic::{self, Method, Player},
     file::Project,
@@ -17,7 +18,7 @@ use crate::{
     viewport::{self, Drawing},
 };
 use eframe::egui::{self, Align2, Button, Color32, CollapsingHeader, ComboBox, DragValue, FontId, Pos2, Rect, RichText, Sense, Ui, pos2, vec2};
-use fem_core::{ElementType, P3};
+use fem_core::{ElementType, End, P3};
 use fem_geom::{CutPlane, FaceKind};
 use fem_mesh::{HexMesh, Seeds};
 use std::{path::{Path, PathBuf}, sync::{Arc, mpsc::{Receiver, TryRecvError}}};
@@ -28,6 +29,7 @@ const SAMPLES: &[(&str, &str)] = &[
     ("L 型支架", include_str!("../../fem-geom/tests/data/bracket.step")),
     ("H 型鋼", include_str!("../../fem-geom/tests/data/h_beam.step")),
     ("階梯軸", include_str!("../../fem-geom/tests/data/shaft.step")),
+    ("兩個方塊（接觸）", include_str!("../../fem-geom/tests/data/two_blocks.step")),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,8 @@ struct Results {
     shown: usize,
     player: Player,
     field: Field,
+    /// 只畫這個零件。接觸面夾在零件中間，要藏起另一邊才看得到。
+    only: Option<usize>,
     /// 變形放大倍數。
     scale: f64,
     /// 目前顯示的節點值。範圍涵蓋所有時刻，播放時顏色才能互相比較。
@@ -103,6 +107,8 @@ pub struct App {
     clamp: bool,
     pressure: f64,
     force: P3,
+    /// 初速度，m/s。
+    velocity: P3,
     message: String,
     /// 和 Abaqus 比對的說明。
     comparison: Option<String>,
@@ -140,6 +146,7 @@ impl App {
             clamp: true,
             pressure: 10.0,
             force: [0.0, 0.0, -1000.0],
+            velocity: [0.0, 0.0, -1.0],
             message: "開啟 STEP 檔，或從範例開始".into(),
             comparison: None,
             guard: guard::Guard::default(),
@@ -186,6 +193,7 @@ impl App {
                 self.path = None;
                 self.study.conditions.clear();
                 self.study.shell.faces.clear();
+                self.study.contact = contact::Contact::default();
                 self.model_replaced();
                 self.seeds = Seeds::size(nice(self.scene.diagonal() / 40.0));
                 self.mark_saved();
@@ -345,7 +353,7 @@ impl App {
             self.message = built.unwrap_or_else(|e| e.to_string());
             return;
         }
-        self.message = match fem_mesh::mesh(&solids, &self.seeds) {
+        self.message = match fem_mesh::mesh_bodies(&solids, &self.scene.bodies(), !self.study.contact.on, &self.seeds) {
             Ok(m) => {
                 let text = format!("{} 個元素、{} 個節點，最差品質 {:.2}", m.mesh.hexes.len(), m.mesh.nodes.len(), m.worst().0);
                 self.boundary = m.mesh.boundary();
@@ -353,6 +361,9 @@ impl App {
                 self.study_changed();
                 self.show(View::Mesh);
                 text
+            }
+            Err(fem_mesh::Error::PartialContact(a, b)) if self.scene.parts[a].body != self.scene.parts[b].body => {
+                format!("第 {} 塊和第 {} 塊是不同的零件，而且接觸面大小不同，沒辦法黏在一起。請把「零件之間」改成「接觸」，或沿接觸面的邊界切齊", a + 1, b + 1)
             }
             Err(e) => e.to_string(),
         };
@@ -407,7 +418,7 @@ impl App {
                 let mut curve = Vec::new();
                 let (states, shown, largest) = match &outcome {
                     Outcome::Static(s) => {
-                        let state = State { title: String::new(), displacement: s.displacement.clone(), nodal_stress: s.nodal_stress.clone(), nodal_plastic: Vec::new() };
+                        let state = State { title: String::new(), displacement: s.displacement.clone(), nodal_stress: s.nodal_stress.clone(), ..State::default() };
                         let largest = largest_of(&state);
                         self.message = format!("計算完成，最大位移 {largest:.4} mm");
                         let hourglass = s.hourglass_energy / s.strain_energy;
@@ -424,11 +435,16 @@ impl App {
                             displacement: i.displacement.clone(),
                             nodal_stress: i.nodal_stress.clone(),
                             nodal_plastic: if plastic { i.nodal_plastic.clone() } else { Vec::new() },
+                            contact_pressure: i.contact_pressure.clone(),
                         }).collect();
                         curve = states.iter().zip(&path.increments).map(|(s, i)| [largest_of(s), i.load]).collect();
                         let shown = self.study.nonlinear.first_shown(path, &curve);
                         let largest = curve[shown][0];
                         self.message = self.study.nonlinear.describe(path, &curve, self.scene.diagonal());
+                        self.message += &contact::describe(&states);
+                        if self.study.contact.on && path.end == End::Stuck {
+                            self.message += "。也可能是零件開始滑開了，請固定會滑動的方向，或加大摩擦";
+                        }
                         (states, shown, largest)
                     }
                     Outcome::Explicit(h) => {
@@ -436,14 +452,19 @@ impl App {
                             title: format!("t = {:.4} ms", 1e3 * f.time),
                             displacement: f.displacement.clone(),
                             nodal_stress: f.nodal_stress.clone(),
-                            nodal_plastic: Vec::new(),
+                            contact_pressure: f.contact_pressure.clone(),
+                            ..State::default()
                         }).collect();
-                        // 先顯示位移最大的時刻。
-                        let (shown, largest) = states.iter().map(largest_of).enumerate()
+                        let (when, largest) = states.iter().map(largest_of).enumerate()
                             .fold((0, 0.0), |best, (i, u)| if u > best.1 { (i, u) } else { best });
+                        // 整個零件一起移動不算變形。
+                        let moved = self.mesh.as_ref().map_or(largest, |m| contact::distortion(&states, &contact::node_bodies(m)));
                         self.message = format!("計算完成，共 {} 步，每步 {:.3} µs。最大位移 {largest:.4} mm，在 t = {:.4} ms{}",
-                            h.steps, 1e6 * h.increment, 1e3 * h.frames[shown].time,
-                            self.study.dynamic.warnings(h, largest, self.scene.diagonal()));
+                            h.steps, 1e6 * h.increment, 1e3 * h.frames[when].time,
+                            self.study.dynamic.warnings(h, moved, self.scene.diagonal(), self.study.moving()));
+                        self.message += &contact::describe(&states);
+                        // 先顯示撞得最用力的時刻；沒有碰撞時是位移最大的時刻。
+                        let shown = contact::hardest(&states).map_or(when, |x| x.0);
                         (states, shown, largest)
                     }
                 };
@@ -451,7 +472,9 @@ impl App {
                 let scale = if largest > 0.0 { nice(0.05 * self.scene.diagonal() / largest) } else { 1.0 };
                 // 大變形要看真正的形狀，除非小到看不出來。
                 let scale = if curve.is_empty() || !self.study.nonlinear.large || scale >= 5.0 { scale } else { 1.0 };
-                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, scale, values: Vec::new(), range: [0.0; 2], curve, outcome };
+                // 會撞在一起的零件放大後位置就不對了。
+                let scale = if self.study.moving() { 1.0 } else { scale };
+                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, only: None, scale, values: Vec::new(), range: [0.0; 2], curve, outcome };
                 r.choose(Field::Mises);
                 self.results = Some(r);
                 self.show(View::Result);
@@ -468,7 +491,9 @@ impl App {
             (View::Result, Some(m), Some(r)) => {
                 let moved: Vec<P3> = m.mesh.nodes.iter().zip(&r.states[r.shown].displacement)
                     .map(|(x, u)| std::array::from_fn(|a| x[a] + r.scale * u[a])).collect();
-                contour::draw(&m.mesh, &moved, &self.boundary, Some((&r.values, r.range)), part)
+                let shown: Vec<_> = self.boundary.iter().copied()
+                    .filter(|f| r.only.is_none_or(|b| m.bodies[m.element_part[f.0]] == b)).collect();
+                contour::draw(&m.mesh, &moved, &shown, Some((&r.values, r.range)), part)
             }
             (View::Mesh, ..) if self.shell.mesh.is_some() => self.shell.draw(false),
             (View::Result, ..) if self.shell.results.is_some() => self.shell.draw(true),
@@ -580,8 +605,8 @@ impl App {
 
     fn mesh_tools(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            ui.label("元素大小");
-            ui.add(DragValue::new(&mut self.seeds.size).speed(0.1).range(1e-3..=1e6).suffix(" mm"));
+            let label = ui.label("元素大小").id;
+            ui.add(DragValue::new(&mut self.seeds.size).speed(0.1).range(1e-3..=1e6).suffix(" mm")).labelled_by(label);
         });
         ui.horizontal(|ui| {
             ui.label("元素");
@@ -605,6 +630,13 @@ impl App {
                     self.dirty = true;
                 }
                 Some(shell::Changed::Section) => self.study_changed(),
+                None => {}
+            }
+        }
+        if !shell && self.scene.is_assembly() {
+            match contact::settings(ui, &mut self.study.contact) {
+                Some(contact::Changed::Mesh) => self.mesh_outdated(),
+                Some(contact::Changed::Friction) => self.study_changed(),
                 None => {}
             }
         }
@@ -683,6 +715,20 @@ impl App {
                     new = Some(Kind::Force(self.force));
                 }
             });
+            if !shell && self.study.method == Method::Explicit {
+                ui.horizontal(|ui| {
+                    for (c, name) in self.velocity.iter_mut().zip(["Vx", "Vy", "Vz"]) {
+                        let label = ui.label(name).id;
+                        ui.add(DragValue::new(c).speed(0.1)).labelled_by(label);
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("m/s，作用在整個零件");
+                    if ui.button("加初速度").on_hover_text("分析開始時零件已經在動，用來模擬碰撞或掉落").clicked() {
+                        new = Some(Kind::Velocity(self.velocity));
+                    }
+                });
+            }
         });
         if let Some(kind) = new {
             let faces = self.scene.selection.drain(..).map(|s| s.id).collect();
@@ -721,7 +767,7 @@ impl App {
         } else {
             let mut changed = dynamic::settings(ui, &mut self.study.method, &mut self.study.dynamic);
             if self.study.method == Method::Static {
-                changed |= nonlinear::settings(ui, &mut self.study.nonlinear);
+                changed |= nonlinear::settings(ui, &mut self.study.nonlinear, self.study.contact.on);
             }
             if changed {
                 self.study_changed();
@@ -734,12 +780,8 @@ impl App {
         }
         let missing = if self.mesh.is_none() && self.shell.mesh.is_none() {
             Some("還沒切網格")
-        } else if !self.study.conditions.iter().any(|c| c.kind.is_support()) {
-            Some("還沒設定固定的面")
-        } else if self.study.conditions.iter().all(|c| c.kind.is_support()) {
-            Some("還沒設定載重")
         } else {
-            None
+            self.study.missing()
         };
         let solving = self.solving.is_some() || self.shell.solving.is_some();
         ui.horizontal(|ui| {
@@ -748,7 +790,7 @@ impl App {
             }
             if solving {
                 ui.spinner();
-                let stoppable = self.study.method == Method::Explicit || self.study.nonlinear.active();
+                let stoppable = self.study.method == Method::Explicit || self.study.iterates();
                 if self.solving.is_some() && stoppable && ui.button("停止").clicked() {
                     self.solving = None;
                     self.message = "已停止計算".into();
@@ -760,9 +802,8 @@ impl App {
         self.dirty |= self.shell.result_tools(ui);
         if let Some(r) = &mut self.results {
             let mut field = r.field;
-            ComboBox::from_label("顯示").selected_text(field.name()).show_ui(ui, |ui| {
-                let plastic = !r.states[r.shown].nodal_plastic.is_empty();
-                for f in Field::ALL.into_iter().filter(|&f| plastic || f != Field::Plastic) {
+            ComboBox::from_label("顯示").height(400.0).selected_text(field.name()).show_ui(ui, |ui| {
+                for f in Field::ALL.into_iter().filter(|f| f.available(&r.states[r.shown])) {
                     ui.selectable_value(&mut field, f, f.name());
                 }
             });
@@ -770,10 +811,24 @@ impl App {
                 r.choose(field);
                 self.dirty = true;
             }
+            if self.study.contact.on {
+                let name = |b: Option<usize>| b.map_or("全部".into(), |b| format!("只看第 {} 個", b + 1));
+                let before = r.only;
+                ComboBox::from_label("零件").selected_text(name(r.only)).show_ui(ui, |ui| {
+                    let bodies = self.scene.bodies().into_iter().max().map_or(0, |b| b + 1);
+                    for b in std::iter::once(None).chain((0..bodies).map(Some)) {
+                        ui.selectable_value(&mut r.only, b, name(b));
+                    }
+                }).response.on_hover_text("藏起其他零件，才看得到夾在中間的接觸面");
+                self.dirty |= r.only != before;
+            }
             ui.horizontal(|ui| {
                 ui.label("變形放大");
                 self.dirty |= ui.add(DragValue::new(&mut r.scale).range(0.0..=1e9).prefix("×")).changed();
             });
+            if self.study.contact.on && r.scale != 1.0 {
+                ui.weak("放大後零件可能看起來重疊或分開，要看真正的位置請設為 1");
+            }
             if !r.curve.is_empty() {
                 nonlinear::curve(ui, &r.curve, r.shown);
             }
@@ -1052,7 +1107,7 @@ impl eframe::App for App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{BEAM, click, face, painted, panel, window};
+    use crate::testing::{BEAM, BLOCKS, click, face, painted, panel, window};
     use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
     use fem_core::Error;
     use std::sync::mpsc::channel;
@@ -1332,6 +1387,66 @@ mod tests {
         assert!(a.message.contains("步，每步"), "{}", a.message);
     }
 
+    /// 底座底面固定，方塊放在上面。
+    fn blocks(contact: bool) -> App {
+        let mut a = beam().into_state();
+        a.import("blocks", BLOCKS);
+        a.seeds.size = 10.0;
+        a.study.contact.on = contact;
+        a.study.conditions.push(Condition { kind: Kind::Fix([true; 3]), faces: vec![face(&a.scene, [30.0, 30.0, 0.0])] });
+        a.build_mesh();
+        a
+    }
+
+    #[test]
+    fn parts_of_different_size_are_meshed_only_with_contact() {
+        let a = blocks(false);
+        assert!(a.mesh.is_none() && a.message.contains("改成「接觸」"), "{}", a.message);
+        let mut a = blocks(true);
+        assert_eq!(a.mesh.as_ref().unwrap().mesh.hexes.len(), 6 * 6 * 2 + 8, "{}", a.message);
+        // 換零件後要回到預設。
+        a.import("beam", BEAM);
+        assert!(!a.study.contact.on);
+    }
+
+    #[test]
+    fn contact_results_have_the_pressure() {
+        let mut a = blocks(true);
+        let ctx = egui::Context::default();
+        let top = face(&a.scene, [30.0, 30.0, 40.0]);
+        a.study.conditions.push(Condition { kind: Kind::Pressure(10.0), faces: vec![top] });
+        a.study.nonlinear.increments = 2;
+        a.solve(&ctx);
+        wait(&mut a);
+        let r = a.results.as_ref().unwrap_or_else(|| panic!("{}", a.message));
+        assert_eq!((r.states.len(), r.shown), (3, 2));
+        assert!(Field::Contact.available(&r.states[2]) && a.message.contains("。最大接觸壓力 "), "{}", a.message);
+
+        // 只畫一個零件：方塊每面 4 格，共 24 格。
+        a.redraw();
+        let all = a.drawing.surface.len();
+        a.results.as_mut().unwrap().only = Some(1);
+        a.redraw();
+        assert_eq!((all, a.drawing.surface.len()), ((6 * 6 * 2 + 4 * 6 * 2 + 24) * 6, 24 * 6));
+
+        // 往旁邊推，沒有摩擦就會滑走。
+        a.study.conditions[1].kind = Kind::Force([500.0, 0.0, -100.0]);
+        a.solve(&ctx);
+        wait(&mut a);
+        assert!(a.message.contains("滑"), "{}", a.message);
+
+        // 往下撞，再彈開。
+        a.study.conditions[1].kind = Kind::Velocity([0.0, 0.0, -2.0]);
+        a.study.method = Method::Explicit;
+        a.study.dynamic.duration = 0.05;
+        a.solve(&ctx);
+        wait(&mut a);
+        let r = a.results.as_ref().unwrap_or_else(|| panic!("{}", a.message));
+        assert_eq!(r.scale, 1.0);
+        assert_eq!(r.shown, contact::hardest(&r.states).unwrap().0);
+        assert!(a.message.contains("。最大接觸壓力 ") && !a.message.contains("注意"), "{}", a.message);
+    }
+
     #[test]
     fn redraw_follows_the_view() {
         let mut h = solved();
@@ -1410,6 +1525,19 @@ mod tests {
     }
 
     #[test]
+    fn mesh_tools_offer_contact_only_for_several_parts() {
+        let h = only(beam().into_state(), |ui, a| a.mesh_tools(ui));
+        assert!(h.query_by_label("零件之間").is_none());
+        let mut h = only(blocks(true), |ui, a| a.mesh_tools(ui));
+        assert!(h.state().mesh.is_some());
+        click(&mut h, "黏在一起");
+        assert!(!h.state().study.contact.on && h.state().mesh.is_none(), "網格要重切");
+        h.state_mut().study.element = Element::S4R;
+        h.run();
+        assert!(h.query_by_label("零件之間").is_none());
+    }
+
+    #[test]
     fn condition_tools_add_and_remove() {
         let mut h = only(beam().into_state(), |ui, a| a.condition_tools(ui));
         h.get_by_label("先點選面（⌘ 或 Ctrl 可選多個）");
@@ -1430,6 +1558,14 @@ mod tests {
         h.get_all_by_label("刪除").nth(1).unwrap().click();
         h.run();
         assert!(h.state().study.conditions.iter().all(|c| !matches!(c.kind, Kind::Pressure(_))));
+        // 初速度只用在動態分析。
+        select(h.state_mut(), TOP);
+        h.run();
+        assert!(h.query_by_label("加初速度").is_none());
+        h.state_mut().study.method = Method::Explicit;
+        h.run();
+        click(&mut h, "加初速度");
+        assert_eq!(h.state().study.conditions.last().unwrap().kind, Kind::Velocity([0.0, 0.0, -1.0]));
         // 殼的固定端預設連轉角一起固定。
         h.state_mut().study.element = Element::S4R;
         select(h.state_mut(), TOP);
@@ -1464,6 +1600,21 @@ mod tests {
         h.get_by_label("停止").click();
         h.run_steps(2);
         assert!(h.state().solving.is_none() && h.state().message == "已停止計算");
+    }
+
+    #[test]
+    fn solve_tools_hide_the_other_parts() {
+        let mut a = blocks(true);
+        let top = face(&a.scene, [30.0, 30.0, 40.0]);
+        a.study.conditions.push(Condition { kind: Kind::Pressure(10.0), faces: vec![top] });
+        a.study.nonlinear.increments = 1;
+        a.solve(&egui::Context::default());
+        wait(&mut a);
+        let mut h = only(a, |ui, a| a.solve_tools(ui));
+        click(&mut h, "零件");
+        h.state_mut().dirty = false;
+        click(&mut h, "只看第 1 個");
+        assert!(h.state().results.as_ref().unwrap().only == Some(0) && h.state().dirty);
     }
 
     #[test]
@@ -1568,7 +1719,7 @@ mod tests {
     /// 色階要涵蓋所有時刻，播放時顏色才能互相比較。
     #[test]
     fn choose_uses_one_range_for_all_states() {
-        let state = |u: f64| State { title: String::new(), displacement: vec![[u, 0.0, 0.0]], nodal_stress: vec![[0.0; 6]], nodal_plastic: Vec::new() };
+        let state = |u: f64| State { title: String::new(), displacement: vec![[u, 0.0, 0.0]], nodal_stress: vec![[0.0; 6]], ..State::default() };
         let mut h = solved();
         let r = h.state_mut().results.as_mut().unwrap();
         (r.states, r.shown) = (vec![state(1.0), state(5.0), state(3.0)], 2);
@@ -1612,7 +1763,7 @@ mod tests {
         let a = h.state_mut();
         let r = a.results.as_mut().unwrap();
         let n = r.values.len();
-        r.states.insert(0, State { title: "一開始".into(), displacement: vec![[0.0; 3]; n], nodal_stress: vec![[0.0; 6]; n], nodal_plastic: Vec::new() });
+        r.states.insert(0, State { title: "一開始".into(), displacement: vec![[0.0; 3]; n], nodal_stress: vec![[0.0; 6]; n], ..State::default() });
         r.shown = 1;
         h.run();
         click(&mut h, "上一刻");

@@ -31,9 +31,16 @@ pub struct HexMesh {
     pub element_part: Vec<usize>,
     /// `faces[塊][幾何面]` 是貼在那個面上的 (元素, 元素面)，用來把載重與拘束從幾何轉到網格。
     pub faces: Vec<Vec<Vec<(usize, usize)>>>,
+    /// 每塊實體屬於哪個零件。
+    pub bodies: Vec<usize>,
 }
 
 impl HexMesh {
+    /// 每個元素屬於哪個零件。
+    pub fn element_bodies(&self) -> Vec<usize> {
+        self.element_part.iter().map(|&p| self.bodies[p]).collect()
+    }
+
     /// 貼在某個幾何面上的節點。
     pub fn face_nodes(&self, part: usize, face: usize) -> Vec<usize> {
         let mut nodes: Vec<_> = self.faces[part][face].iter().flat_map(|&f| self.mesh.face_nodes(f)).collect();
@@ -93,7 +100,14 @@ pub enum Error {
 /// 避免打錯元素大小時把記憶體用光。
 pub const MAX_ELEMENTS: usize = 500_000;
 
+/// 貼在一起的塊全部連起來。
 pub fn mesh(solids: &[&Solid], seeds: &Seeds) -> Result<HexMesh, Error> {
+    mesh_bodies(solids, &(0..solids.len()).collect::<Vec<_>>(), true, seeds)
+}
+
+/// `bodies` 是每塊屬於哪個零件。`joined` 為 `false` 時，不同零件即使貼在一起也不共用節點，
+/// 接觸面不必切齊；同一個零件切開的塊仍然連在一起。
+pub fn mesh_bodies(solids: &[&Solid], bodies: &[usize], joined: bool, seeds: &Seeds) -> Result<HexMesh, Error> {
     if !(seeds.size.is_finite() && seeds.size > 0.0) {
         return Err(Error::Size);
     }
@@ -102,27 +116,42 @@ pub fn mesh(solids: &[&Solid], seeds: &Seeds) -> Result<HexMesh, Error> {
     if !bad.is_empty() {
         return Err(Error::Unmeshable(bad));
     }
-    if let Some((a, b)) = contact::partial(solids) {
+    let groups = if joined { vec![0; solids.len()] } else { bodies.to_vec() };
+    if let Some((a, b)) = partial_within(solids, &groups) {
         return Err(Error::PartialContact(a, b));
     }
-    build(solids, &checked.into_iter().flatten().collect::<Vec<_>>(), seeds)
+    let built = build(solids, &checked.into_iter().flatten().collect::<Vec<_>>(), &groups, seeds)?;
+    Ok(HexMesh { bodies: bodies.to_vec(), ..built })
 }
 
-fn build(solids: &[&Solid], shapes: &[Shape], seeds: &Seeds) -> Result<HexMesh, Error> {
+/// 同一組的塊之中，只有部分接觸的兩塊。
+fn partial_within(solids: &[&Solid], groups: &[usize]) -> Option<(usize, usize)> {
+    let mut members = BTreeMap::<usize, Vec<usize>>::new();
+    groups.iter().enumerate().for_each(|(p, &g)| members.entry(g).or_default().push(p));
+    members.values().find_map(|parts| {
+        let (a, b) = contact::partial(&parts.iter().map(|&p| solids[p]).collect::<Vec<_>>())?;
+        Some((parts[a], parts[b]))
+    })
+}
+
+/// 同一組（`groups`）的塊共用節點。
+fn build(solids: &[&Solid], shapes: &[Shape], groups: &[usize], seeds: &Seeds) -> Result<HexMesh, Error> {
     let divisions = seeds::divide(solids, shapes, seeds);
     let total = shapes.iter().zip(&divisions).map(|(s, d)| s.element_count(d)).fold(0, usize::saturating_add);
     if total > MAX_ELEMENTS {
         return Err(Error::TooMany(total));
     }
     let mut out = HexMesh::default();
+    let mut owner = Vec::new();
     for (part, ((solid, shape), d)) in solids.iter().zip(shapes).zip(&divisions).enumerate() {
         out.faces.push(vec![Vec::new(); solid.faces().len()]);
         for block in grid::blocks(solid, shape, d) {
             grid::append(&mut out, part, block);
         }
+        owner.resize(out.mesh.nodes.len(), groups[part]);
     }
     let shortest = grid::shortest_side(&out.mesh);
-    let new_id = merge_nodes(&mut out.mesh.nodes, 1e-3 * shortest);
+    let new_id = merge_owned(&mut out.mesh.nodes, 1e-3 * shortest, |i| owner[i]);
     out.mesh.hexes.iter_mut().flatten().for_each(|i| *i = new_id[*i]);
     match out.worst() {
         (q, e) if q <= 0.0 => Err(Error::Distorted(out.element_part[e])),
@@ -138,17 +167,22 @@ fn tolerance(s: &Solid) -> f64 {
 
 /// 合併重疊的節點，相鄰的塊因此連在一起。回傳每個舊節點的新編號。
 fn merge_nodes(nodes: &mut Vec<P3>, tol: f64) -> Vec<usize> {
+    merge_owned(nodes, tol, |_| 0)
+}
+
+/// 和 `merge_nodes` 相同，但只合併 `owner` 相同的節點。
+fn merge_owned(nodes: &mut Vec<P3>, tol: f64, owner: impl Fn(usize) -> usize) -> Vec<usize> {
     // 格子比容許值大，只需要看相鄰的格子。
     let cell = 4.0 * tol;
     let key = |p: P3| p.map(|c| (c / cell).floor() as i64);
-    let mut cells = HashMap::<[i64; 3], Vec<usize>>::new();
+    let mut cells = HashMap::<(usize, [i64; 3]), Vec<usize>>::new();
     let mut kept: Vec<P3> = Vec::new();
-    let new_id = nodes.iter().map(|&p| {
-        let k = key(p);
+    let new_id = nodes.iter().enumerate().map(|(i, &p)| {
+        let (own, k) = (owner(i), key(p));
         for dx in -1..=1 {
             for dy in -1..=1 {
                 for dz in -1..=1 {
-                    let near = cells.get(&[k[0] + dx, k[1] + dy, k[2] + dz]).into_iter().flatten();
+                    let near = cells.get(&(own, [k[0] + dx, k[1] + dy, k[2] + dz])).into_iter().flatten();
                     if let Some(&i) = near.into_iter().find(|&&i| distance(kept[i], p) <= tol) {
                         return i;
                     }
@@ -156,7 +190,7 @@ fn merge_nodes(nodes: &mut Vec<P3>, tol: f64) -> Vec<usize> {
             }
         }
         kept.push(p);
-        cells.entry(k).or_default().push(kept.len() - 1);
+        cells.entry((own, k)).or_default().push(kept.len() - 1);
         kept.len() - 1
     }).collect();
     *nodes = kept;
@@ -213,11 +247,40 @@ mod tests {
     }
 
     #[test]
+    fn mesh_bodies_keeps_nodes_of_other_bodies_apart() {
+        let mut parts = halves();
+        parts.push(Solid::block([4.0, 0.0, 0.0], [5.0, 1.0, 1.0]).unwrap());
+        let refs: Vec<_> = parts.iter().collect();
+        let m = mesh_bodies(&refs, &[0, 0, 1], false, &Seeds::size(1.0)).unwrap();
+        assert_eq!(m.mesh.nodes.len(), 5 * 3 * 2 + 8, "切開的兩半相連，另一個零件分開");
+        assert_eq!(m.bodies, [0, 0, 1]);
+        assert!(matches!(mesh_bodies(&refs, &[0, 0, 1], true, &Seeds::size(1.0)), Err(Error::PartialContact(_, 2))));
+    }
+
+    #[test]
+    fn element_bodies_follow_the_parts() {
+        let parts = halves();
+        let m = mesh_bodies(&parts.iter().collect::<Vec<_>>(), &[1, 0], true, &Seeds::size(2.0)).unwrap();
+        assert_eq!(m.mesh.nodes.len(), 12, "相連");
+        assert_eq!(m.element_bodies(), m.element_part.iter().map(|p| 1 - p).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn partial_within_only_looks_inside_a_group() {
+        let (b, small) = (brick(), Solid::block([4.0, 0.0, 0.0], [5.0, 1.0, 1.0]).unwrap());
+        let far = Solid::block([9.0, 0.0, 0.0], [10.0, 1.0, 1.0]).unwrap();
+        let solids = [&far, &b, &small];
+        assert_eq!(partial_within(&solids, &[0, 0, 0]), Some((1, 2)));
+        assert_eq!(partial_within(&solids, &[0, 3, 3]), Some((1, 2)));
+        assert_eq!(partial_within(&solids, &[0, 0, 3]), None);
+    }
+
+    #[test]
     fn build_limits_the_element_count() {
         let b = brick();
         let shape = || [shape::classify(&b).ok().unwrap()];
-        assert_eq!(build(&[&b], &shape(), &Seeds::size(0.5)).unwrap().mesh.hexes.len(), 8 * 4 * 2);
-        assert!(matches!(build(&[&b], &shape(), &Seeds::size(1e-3)), Err(Error::TooMany(8_000_000_000))));
+        assert_eq!(build(&[&b], &shape(), &[0], &Seeds::size(0.5)).unwrap().mesh.hexes.len(), 8 * 4 * 2);
+        assert!(matches!(build(&[&b], &shape(), &[0], &Seeds::size(1e-3)), Err(Error::TooMany(8_000_000_000))));
     }
 
     #[test]
@@ -234,5 +297,12 @@ mod tests {
         let mut nodes = vec![[0.0; 3], [1.0, 0.0, 0.0], [-1e-4, 1e-4, 0.0], [1.0, 2e-3, 0.0]];
         assert_eq!(merge_nodes(&mut nodes, 1e-3), [0, 1, 0, 2]);
         assert_eq!(nodes, [[0.0; 3], [1.0, 0.0, 0.0], [1.0, 2e-3, 0.0]]);
+    }
+
+    #[test]
+    fn merge_owned_needs_the_same_owner() {
+        let mut nodes = vec![[0.0; 3]; 4];
+        assert_eq!(merge_owned(&mut nodes, 1e-3, |i| i % 2), [0, 1, 0, 1]);
+        assert_eq!(nodes.len(), 2);
     }
 }

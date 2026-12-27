@@ -120,7 +120,7 @@ python3 -m http.server --directory out/web                  # 再打開 http://l
 | `web` | 網頁版的頁面、背景計算的入口，以及瀏覽器測試 |
 | `packaging` | 打包 macOS 與網頁版 |
 | `verification/abaqus` | 要交給 Abaqus 算的題目、轉檔程式，以及算完的結果 |
-| `tools/web-font.py` | 產生網頁版內建的中文字型（Noto Sans TC，SIL OFL 授權） |
+| `tools/web-font.py` | 產生程式內建的中文字型（Noto Sans TC，SIL OFL 授權） |
 | `tools/occt-check` | 用 OpenCASCADE 產生測試零件與對照體積，平常不需要執行 |
 
 ## 測試
@@ -143,4 +143,4 @@ node web/test.mjs out/web      # 在瀏覽器裡操作網頁版，需要 playwri
 
 ## 授權
 
-可任選 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。除非另外聲明，提交到本專案的貢獻也以同樣的雙授權提供。網頁版內建的 Noto Sans TC 字型採用 [SIL OFL 1.1](crates/femcraft/assets/NotoSansTC-OFL.txt)。
+可任選 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。除非另外聲明，提交到本專案的貢獻也以同樣的雙授權提供。內建的 Noto Sans TC 字型採用 [SIL OFL 1.1](crates/femcraft/assets/NotoSansTC-OFL.txt)。

@@ -56,10 +56,10 @@ jobs:
           if-no-files-found: ignore
 
   windows:
-    # 暫時：在這個 PR 上驗證一次
-    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: windows-latest
-    timeout-minutes: 90
+    # GitHub 的 Windows 電腦很慢，沒有快取時光是編譯就要 45 到 90 分鐘。
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v7
       - run: rustup toolchain install stable --profile minimal
@@ -73,9 +73,8 @@ jobs:
         with:
           name: FEMCraft-windows-x64
           path: target/release/femcraft.exe
-      # 介面測試各開一個軟體繪圖裝置，同時開很多個會卡住，所以一次跑一個。
-      - run: cargo test --workspace --locked --release --no-fail-fast -- --test-threads=1
-        timeout-minutes: 20
+      - run: cargo test --workspace --locked --release --no-fail-fast
+        timeout-minutes: 30
       - uses: actions/upload-artifact@v7
         if: always()
         with:

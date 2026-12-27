@@ -66,12 +66,16 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           cache-on-failure: true
-      - run: cargo test --workspace --locked --release --no-fail-fast
-      - run: cargo build -p femcraft --locked --release
+      # 建置一律加 --workspace：只用 -p 會改變相依套件的功能，整個幾何核心要重編。
+      - run: cargo build --workspace --locked --release
+      - run: cargo test --workspace --locked --release --no-run
       - uses: actions/upload-artifact@v7
         with:
           name: FEMCraft-windows-x64
           path: target/release/femcraft.exe
+      # 介面測試各開一個軟體繪圖裝置，同時開很多個會卡住，所以一次跑一個。
+      - run: cargo test --workspace --locked --release --no-fail-fast -- --test-threads=1
+        timeout-minutes: 20
       - uses: actions/upload-artifact@v7
         if: always()
         with:
@@ -88,7 +92,7 @@ jobs:
       - run: rustup toolchain install stable --profile minimal
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked --release
-      - run: cargo build -p femcraft --locked --release
+      - run: cargo build --workspace --locked --release
       # zip 會保留執行權限；上傳工具自己的壓縮不會。
       - run: |
           packaging/macos-app.sh out

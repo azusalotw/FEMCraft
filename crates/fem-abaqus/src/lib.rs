@@ -16,4 +16,4 @@ mod read;
 pub use compare::{Difference, Report, compare};
 pub use frame::Frame;
 pub use inp::{Step, shell, solid};
-pub use read::{Error, csv, dat, file};
+pub use read::{Error, content, csv, dat, file};

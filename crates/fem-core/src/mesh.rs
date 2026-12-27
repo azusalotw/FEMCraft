@@ -1,7 +1,8 @@
 use crate::P3;
+use serde::{Deserialize, Serialize};
 
 /// 六面體網格。節點順序和 Abaqus 的 C3D8 相同：1 到 4 是底面逆時針，5 到 8 在它們正上方（這裡從 0 編號）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Mesh {
     pub nodes: Vec<P3>,
     pub hexes: Vec<[usize; 8]>,

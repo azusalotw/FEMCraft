@@ -134,9 +134,13 @@ pub fn csv(text: &str) -> Result<Vec<Frame>, Error> {
 
 /// 依副檔名決定格式，`.csv` 以外都當成 `.dat`。
 pub fn file(path: &Path) -> Result<Vec<Frame>, Error> {
+    content(path, &std::fs::read(path)?)
+}
+
+/// 已經讀進來的檔案內容，`path` 只用來看副檔名。
+pub fn content(path: &Path, bytes: &[u8]) -> Result<Vec<Frame>, Error> {
     // 使用者名稱或路徑可能讓 .dat 含有非 UTF-8 的字。
-    let bytes = std::fs::read(path)?;
-    let text = String::from_utf8_lossy(&bytes);
+    let text = String::from_utf8_lossy(bytes);
     if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("csv")) { csv(&text) } else { dat(&text) }
 }
 
@@ -230,6 +234,7 @@ mod tests {
         for (name, text) in [("a.CSV", "h\n1.0,U1,1,0,0,2.0\n"), ("a.dat", DAT)] {
             std::fs::write(dir.join(name), text).unwrap();
             assert!(file(&dir.join(name)).unwrap()[0].values.contains_key("U1"));
+            assert!(content(Path::new(name), text.as_bytes()).unwrap()[0].values.contains_key("U1"));
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

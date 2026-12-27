@@ -1,9 +1,9 @@
 //! 和 Abaqus 對照：把目前的模型匯出成 .inp，再把 Abaqus 的結果讀回來比對。
 
+use crate::files::Chosen;
 use crate::study::{Analysis, Element, Outcome, Study};
 use fem_abaqus::{Frame, Step};
 use fem_mesh::{HexMesh, ShellMesh};
-use std::path::Path;
 
 impl From<Analysis> for Step {
     fn from(a: Analysis) -> Self {
@@ -59,8 +59,9 @@ pub fn next_step(study: &Study, job: &str) -> String {
 }
 
 /// 和 Abaqus 的結果檔比對，回傳說明。
-pub fn compare(ours: &[Frame], path: &Path) -> Result<String, String> {
-    let theirs = fem_abaqus::file(path).map_err(|e| format!("無法讀取 {}：{e}", path.display()))?;
+pub fn compare(ours: &[Frame], file: &Chosen) -> Result<String, String> {
+    let theirs = file.read().map_err(fem_abaqus::Error::Io).and_then(|bytes| fem_abaqus::content(&file.path, &bytes))
+        .map_err(|e| format!("無法讀取 {}：{e}", file.path.display()))?;
     let report = fem_abaqus::compare(ours, &theirs);
     Ok(if report.frames > 1 { format!("對到 {} 個時刻\n{report}", report.frames) } else { report.to_string() })
 }
@@ -157,10 +158,10 @@ mod tests {
         }
         let path = std::env::temp_dir().join(format!("femcraft-compare-{}.csv", std::process::id()));
         std::fs::write(&path, text).unwrap();
-        let answer = compare(&ours, &path);
+        let answer = compare(&ours, &path.as_path().into());
         std::fs::remove_file(&path).unwrap();
         let answer = answer.unwrap();
         assert!(answer.contains("積分點應力：最大差 0.00%") && !answer.contains("時刻\n"), "{answer}");
-        assert!(compare(&ours, &path).unwrap_err().contains("無法讀取"));
+        assert!(compare(&ours, &path.as_path().into()).unwrap_err().contains("無法讀取"));
     }
 }

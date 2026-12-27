@@ -1,15 +1,14 @@
 //! 有還沒存的修改時，關閉視窗或換檔之前先問。
 
 use super::App;
-use crate::file::Project;
+use crate::{file::Project, files::Chosen};
 use eframe::egui::{Context, Id, Key, Modal, Modifiers, ViewportCommand};
-use std::path::PathBuf;
 
 /// 問完之後要做的事。
 #[derive(Clone)]
 pub(super) enum Next {
     Close,
-    Open(PathBuf),
+    Open(Chosen),
     Sample(&'static str, &'static str),
 }
 
@@ -30,6 +29,11 @@ impl App {
         serde_json::to_vec(&Project::capture(&self.scene, &self.study, &self.seeds)).unwrap_or_default()
     }
 
+    /// 有還沒存的修改。
+    pub(crate) fn unsaved(&self) -> bool {
+        self.content() != self.guard.saved
+    }
+
     /// 目前的內容不需要再存。
     pub(super) fn mark_saved(&mut self) {
         self.guard.saved = self.content();
@@ -37,10 +41,10 @@ impl App {
 
     /// 換成另一個模型。有修改時先問。
     pub(super) fn replace(&mut self, next: Next) {
-        if self.content() == self.guard.saved {
-            self.proceed(next, None);
-        } else {
+        if self.unsaved() {
             self.guard.waiting = Some(next);
+        } else {
+            self.proceed(next, None);
         }
     }
 
@@ -52,7 +56,7 @@ impl App {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
-            Next::Open(path) => self.open(&path),
+            Next::Open(file) => self.open_file(&file),
             Next::Sample(name, step) => self.import(name, step),
         }
     }
@@ -63,7 +67,7 @@ impl App {
         if cfg!(target_os = "macos") && ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Q)) {
             ctx.send_viewport_cmd(ViewportCommand::Close);
         }
-        if ctx.input(|i| i.viewport().close_requested()) && !self.guard.closing && self.content() != self.guard.saved {
+        if ctx.input(|i| i.viewport().close_requested()) && !self.guard.closing && self.unsaved() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
             self.guard.waiting = Some(Next::Close);
         }
@@ -83,7 +87,7 @@ impl App {
         if save {
             self.save_somewhere();
             // 取消選檔或存檔失敗時留在原地，不能把修改丟掉。
-            discard = self.content() == self.guard.saved;
+            discard = !self.unsaved();
         }
         if save || discard || cancel {
             self.guard.waiting = None;
@@ -112,10 +116,6 @@ mod tests {
         h
     }
 
-    fn unsaved(a: &App) -> bool {
-        a.content() != a.guard.saved
-    }
-
     #[test]
     fn content_is_empty_without_a_model() {
         let mut h = window();
@@ -127,13 +127,13 @@ mod tests {
     }
 
     #[test]
-    fn mark_saved_forgets_changes() {
+    fn unsaved_until_mark_saved() {
         let mut h = edited();
-        assert!(unsaved(h.state()));
+        assert!(h.state().unsaved());
         h.state_mut().mark_saved();
-        assert!(!unsaved(h.state()));
+        assert!(!h.state().unsaved());
         h.state_mut().study.nu = 0.1;
-        assert!(unsaved(h.state()), "設定改了也要存");
+        assert!(h.state().unsaved(), "設定改了也要存");
     }
 
     #[test]
@@ -154,7 +154,7 @@ mod tests {
         let a = h.state_mut();
         a.proceed(Next::Sample("方樑", BEAM), None);
         assert_eq!(a.scene.parts.len(), 1);
-        a.proceed(Next::Open("沒有這個檔案.step".into()), None);
+        a.proceed(Next::Open(std::path::Path::new("沒有這個檔案.step").into()), None);
         assert!(a.message.starts_with("無法開啟"));
         a.proceed(Next::Close, None);
         assert!(a.guard.closing);

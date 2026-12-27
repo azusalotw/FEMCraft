@@ -9,6 +9,7 @@
 
 use crate::{Error, Model, P3, Result, Voigt, hex8::Hex8};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// 線性體積黏性係數，和 Abaqus/Explicit 的預設值相同。只用來壓制元素尺度的高頻振盪。
 const BULK_VISCOSITY: f64 = 0.06;
@@ -16,7 +17,7 @@ const BULK_VISCOSITY: f64 = 0.06;
 const SAFETY: f64 = 0.9;
 
 /// 載重大小隨時間的變化。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Amplitude {
     /// 一開始就是全部的載重，之後不變。
     Instant,
@@ -35,7 +36,7 @@ impl Amplitude {
 }
 
 /// 動態分析的設定。模型從靜止開始。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Explicit {
     pub density: f64,
     /// 要模擬多長的時間。
@@ -46,7 +47,7 @@ pub struct Explicit {
 }
 
 /// 能量收支。外力作的功應該等於其他各項的和。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Energy {
     pub kinetic: f64,
     /// 應變能，包含沙漏能量。
@@ -59,7 +60,7 @@ pub struct Energy {
 }
 
 /// 某一時刻的結果。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Frame {
     pub time: f64,
     pub displacement: Vec<P3>,
@@ -71,7 +72,7 @@ pub struct Frame {
     pub energy: Energy,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct History {
     /// 依時間排列，第一個是 t = 0。
     pub frames: Vec<Frame>,
@@ -167,7 +168,7 @@ impl Model {
         let wanted = frames.clamp(1, steps);
         let (mut work, mut viscous) = (0.0, 0.0);
         // 太頻繁回報會拖慢小模型。
-        let mut reported = std::time::Instant::now();
+        let mut reported = web_time::Instant::now();
 
         for step in 0..=steps {
             let load = amplitude.at(step as f64 / steps as f64);
@@ -198,7 +199,7 @@ impl Model {
                 out.frames.push(frame);
             }
             if step == 0 || step == steps || reported.elapsed().as_millis() >= 100 {
-                reported = std::time::Instant::now();
+                reported = web_time::Instant::now();
                 if !progress(Progress { step, steps }) {
                     return Err(Error::Stopped);
                 }

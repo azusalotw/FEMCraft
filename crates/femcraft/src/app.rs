@@ -9,6 +9,7 @@ use crate::{
     contour::{self, Field, State},
     dynamic::{self, Method, Player},
     file::Project,
+    files::{self, Chosen, Inbox, Purpose},
     fonts,
     nonlinear,
     scene::{Cut, PALETTE, Part, Scene},
@@ -107,6 +108,7 @@ pub struct App {
     /// 和 Abaqus 比對的說明。
     comparison: Option<String>,
     guard: guard::Guard,
+    inbox: Inbox,
 }
 
 impl App {
@@ -143,13 +145,19 @@ impl App {
             message: "開啟 STEP 檔，或從範例開始".into(),
             comparison: None,
             guard: guard::Guard::default(),
+            inbox: Inbox::default(),
         }
     }
 
     /// 開 STEP 檔或專案檔。
     pub fn open(&mut self, path: &Path) {
+        self.open_file(&path.into());
+    }
+
+    fn open_file(&mut self, file: &Chosen) {
+        let path = file.path.as_path();
         let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        let bytes = match std::fs::read(path) {
+        let bytes = match file.read() {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.message = format!("無法開啟 {}：{e}", path.display());
@@ -204,7 +212,7 @@ impl App {
             Ok(()) => {
                 self.path = Some(path.into());
                 self.mark_saved();
-                format!("已存到 {}", path.display())
+                files::written(path)
             }
             Err(e) => format!("存檔失敗：{e}"),
         };
@@ -218,9 +226,7 @@ impl App {
     }
 
     fn save_as(&mut self) {
-        let chosen = rfd::FileDialog::new().add_filter("FEMCraft 專案", &["femcraft"])
-            .set_file_name(format!("{}.femcraft", self.name)).save_file();
-        if let Some(path) = chosen {
+        if let Some(path) = files::ask_where("FEMCraft 專案", "femcraft", format!("{}.femcraft", self.name)) {
             self.save(&path);
         }
     }
@@ -229,8 +235,8 @@ impl App {
     pub fn export_abaqus(&mut self, path: &Path) {
         let job = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
         self.message = match abaqus::input(&job, &self.study, self.mesh.as_ref(), self.shell.mesh.as_ref()) {
-            Ok(Some(text)) => match std::fs::write(path, text) {
-                Ok(()) => format!("已匯出 {}。{}", path.display(), abaqus::next_step(&self.study, &job)),
+            Ok(Some(text)) => match files::write(path, text.as_bytes()) {
+                Ok(()) => format!("{}。{}", files::written(path), abaqus::next_step(&self.study, &job)),
                 Err(e) => format!("匯出失敗：{e}"),
             },
             Ok(None) => "還沒切網格".into(),
@@ -240,6 +246,10 @@ impl App {
 
     /// 和 Abaqus 的 .dat 或 .csv 逐點比對。
     pub fn compare_abaqus(&mut self, path: &Path) {
+        self.compare_file(&path.into());
+    }
+
+    fn compare_file(&mut self, file: &Chosen) {
         let ours = match (&self.results, &self.shell.results) {
             (Some(r), _) => abaqus::frames(&r.outcome),
             (None, Some(r)) => r.frames(),
@@ -248,12 +258,27 @@ impl App {
                 return;
             }
         };
-        match abaqus::compare(&ours, path) {
+        match abaqus::compare(&ours, file) {
             Ok(text) => {
                 self.message = "比對完成，結果列在左邊「和 Abaqus 對照」".into();
                 self.comparison = Some(text);
             }
             Err(e) => self.message = e,
+        }
+    }
+
+    fn ask_file(&self, purpose: Purpose, ctx: &egui::Context) {
+        let ctx = ctx.clone();
+        self.inbox.ask(purpose, move || ctx.request_repaint());
+    }
+
+    /// 處理選好的檔案。
+    fn take_files(&mut self) {
+        while let Some((purpose, file)) = self.inbox.take() {
+            match purpose {
+                Purpose::Open => self.replace(guard::Next::Open(file)),
+                Purpose::Compare => self.compare_file(&file),
+            }
         }
     }
 
@@ -483,17 +508,15 @@ impl App {
         ui.add_space(4.0);
         let save_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
         ui.horizontal(|ui| {
-            if ui.button("開啟…").on_hover_text("STEP 檔或 FEMCraft 專案").clicked()
-                && let Some(path) = rfd::FileDialog::new()
-                    .add_filter("STEP 或 FEMCraft 專案", &["step", "stp", "STEP", "STP", "femcraft"]).pick_file()
-            {
-                self.replace(guard::Next::Open(path));
+            if ui.button("開啟…").on_hover_text("STEP 檔或 FEMCraft 專案").clicked() {
+                self.ask_file(Purpose::Open, ui.ctx());
             }
             let ready = !self.scene.parts.is_empty();
             if ui.add_enabled(ready, Button::new("存檔")).clicked() || (ready && save_key) {
                 self.save_somewhere();
             }
-            if ui.add_enabled(ready, Button::new("另存…")).clicked() {
+            // 瀏覽器每次存檔都是下載新的檔案，沒有另存的分別。
+            if !cfg!(target_arch = "wasm32") && ui.add_enabled(ready, Button::new("另存…")).clicked() {
                 self.save_as();
             }
             ui.menu_button("範例", |ui| {
@@ -785,17 +808,15 @@ impl App {
             let meshed = self.mesh.is_some() || self.shell.mesh.is_some();
             if ui.add_enabled(meshed, Button::new("匯出 .inp…"))
                 .on_hover_text("網格、材料、拘束與載重都和這裡相同").on_disabled_hover_text("還沒切網格").clicked()
-                && let Some(path) = rfd::FileDialog::new().add_filter("Abaqus 輸入檔", &["inp"])
-                    .set_file_name(format!("{}.inp", abaqus::job_name(&self.name))).save_file()
+                && let Some(path) = files::ask_where("Abaqus 輸入檔", "inp", format!("{}.inp", abaqus::job_name(&self.name)))
             {
                 self.export_abaqus(&path);
             }
             let solved = self.results.is_some() || self.shell.results.is_some();
             if ui.add_enabled(solved, Button::new("比對結果…"))
                 .on_hover_text("選 Abaqus 算完的 .dat，或用 odb_to_csv.py 轉出的 .csv").on_disabled_hover_text("先在這裡算完").clicked()
-                && let Some(path) = rfd::FileDialog::new().add_filter("Abaqus 結果", &["dat", "csv"]).pick_file()
             {
-                self.compare_abaqus(&path);
+                self.ask_file(Purpose::Compare, ui.ctx());
             }
         });
         if let Some(text) = &self.comparison {
@@ -1023,8 +1044,17 @@ fn middle([lo, hi]: [P3; 2], axis: usize) -> f64 {
 }
 
 impl eframe::App for App {
+    /// 網頁版離開頁面前，要從外面查有沒有還沒存的修改。
+    #[cfg(target_arch = "wasm32")]
+    fn as_any_mut(&mut self) -> Option<&mut dyn std::any::Any> {
+        Some(self)
+    }
+
     fn ui(&mut self, ui: &mut Ui, _: &mut eframe::Frame) {
         self.receive();
+        self.take_files();
+        #[cfg(target_arch = "wasm32")]
+        crate::web::announce(&self.message);
         self.guard_window(ui.ctx());
         egui::Panel::left("tools").default_size(280.0).show(ui, |ui| self.tools(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
@@ -1153,6 +1183,45 @@ mod tests {
         std::fs::remove_file(&project).unwrap();
         a.open(&step);
         assert!(a.message.starts_with("無法開啟"));
+    }
+
+    /// 瀏覽器選檔時已經讀好內容，硬碟上沒有這個檔案。`ask_file` 會跳出系統視窗，只測後面的流程。
+    #[test]
+    fn take_files_opens_and_compares_given_content() {
+        let mut h = solved();
+        let project = serde_json::to_vec(&Project::capture(&h.state().scene, &h.state().study, &h.state().seeds)).unwrap();
+        let file = |name: &str, bytes: &[u8]| Chosen { path: name.into(), bytes: Some(bytes.to_vec()) };
+        let a = h.state_mut();
+        a.inbox.put(Purpose::Compare, file("a.csv", b"time,component,label,point,section,value\n1.0,U3,1,0,0,5.0\n"));
+        a.take_files();
+        assert!(a.comparison.is_some(), "{}", a.message);
+        a.mark_saved();
+        a.inbox.put(Purpose::Open, file("樑.STEP", BEAM.as_bytes()));
+        h.run();
+        let a = h.state_mut();
+        assert_eq!((a.name.as_str(), a.study.conditions.len()), ("樑", 0));
+        a.open_file(&file("存檔.femcraft", &project));
+        assert_eq!((a.name.as_str(), a.study.conditions.len()), ("存檔", 2));
+        a.study.nu = 0.1;
+        a.inbox.put(Purpose::Open, file("樑.STEP", BEAM.as_bytes()));
+        h.run();
+        h.get_by_label("「存檔」有還沒存的修改");
+    }
+
+    /// `web/test.mjs` 在瀏覽器裡算同樣的題目，也要得到同樣的說明，所以兩邊的結果一致。
+    #[test]
+    fn desktop_and_browser_give_the_same_answers() {
+        let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../../web/cases.json")).unwrap();
+        for mut case in cases {
+            case["project"]["step"] = BEAM.into();
+            let mut h = window();
+            let a = h.state_mut();
+            a.open_file(&Chosen { path: "a.femcraft".into(), bytes: Some(case["project"].to_string().into_bytes()) });
+            a.build_mesh();
+            a.solve(&egui::Context::default());
+            wait(a);
+            assert_eq!(a.message, case["expected"], "{}", case["name"]);
+        }
     }
 
     #[test]
@@ -1629,7 +1698,7 @@ mod tests {
         let mut h = loaded();
         let a = h.state_mut();
         a.export_abaqus(&path);
-        assert!(a.message.starts_with("已匯出") && a.message.contains(".dat"), "{}", a.message);
+        assert!(a.message.starts_with("已存到") && a.message.contains(".dat"), "{}", a.message);
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
         assert!(text.contains("TYPE=C3D8R") && text.contains("*BOUNDARY") && text.contains("*CLOAD"));

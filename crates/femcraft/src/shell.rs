@@ -2,6 +2,7 @@
 
 use crate::{
     app::nice,
+    background::{self, Job},
     contour::{self, Field},
     scene::{PALETTE, Scene},
     study::{self, FaceId, Kind, Study},
@@ -11,7 +12,7 @@ use eframe::egui::{self, Button, Color32, ComboBox, DragValue, RichText, Ui};
 use fem_core::{Elastic, P3, Section, ShellLoad, ShellModel, ShellSolution, mises};
 use fem_geom::Solid;
 use fem_mesh::{Seeds, ShellMesh, check_face, shell_mesh};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+use std::sync::mpsc::{Receiver, TryRecvError};
 
 /// 哪些面是殼，以及截面。
 #[derive(Clone, Debug, PartialEq)]
@@ -178,6 +179,16 @@ impl Results {
     }
 }
 
+impl Job for ShellModel {
+    type Message = fem_core::Result<ShellSolution>;
+    const NAME: &str = "shell";
+
+    fn run(self, send: &(dyn Fn(Self::Message) -> bool + Sync)) {
+        // 使用者可能已經改了模型而不再等這個答案，送不出去也沒關係。
+        send(self.solve());
+    }
+}
+
 /// 目前的殼網格與結果。
 #[derive(Default)]
 pub struct Work {
@@ -203,13 +214,7 @@ impl Work {
         if let Some(mesh) = &self.mesh {
             let model = study.shell_model(mesh)?;
             let ctx = ctx.clone();
-            let (send, receive) = channel();
-            std::thread::spawn(move || {
-                // 使用者可能已經改了模型而不再等這個答案，送不出去也沒關係。
-                let _ = send.send(model.solve());
-                ctx.request_repaint();
-            });
-            self.solving = Some(receive);
+            self.solving = Some(background::start(model, move || ctx.request_repaint()));
         }
         Ok("計算中…".into())
     }
@@ -290,6 +295,7 @@ mod tests {
     use super::*;
     use crate::{study::Condition, testing::{click, panel}};
     use egui_kittest::kittest::Queryable;
+    use std::sync::mpsc::channel;
 
     /// 100×20×10 的樑，上表面當殼。
     fn beam() -> (Scene, ShellMesh, [FaceId; 3], Study) {

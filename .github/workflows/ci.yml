@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-  # macOS 版只在手動啟動時建置：私人 repository 的 macOS 執行時間會以較高倍率扣免費額度。
+  # macOS 與 Windows 版只在手動啟動時建置：私人 repository 會以較高倍率扣免費額度。
   workflow_dispatch:
 
 permissions:
@@ -27,6 +27,55 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: python3 -m unittest discover verification/abaqus
       - run: cargo test --workspace --locked
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --target wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - run: |
+          version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/version = "\(.*\)"/\1/p;}' Cargo.lock)
+          cargo install wasm-bindgen-cli --locked --version "$version"
+      - run: packaging/web.sh out/web
+      # playwright 裝在 repository 外面，不必為了測試多一個 package.json。
+      - run: |
+          npm install --prefix "$RUNNER_TEMP" playwright@1.63.0
+          "$RUNNER_TEMP/node_modules/.bin/playwright" install --with-deps chromium
+          NODE_PATH="$RUNNER_TEMP/node_modules" node web/test.mjs out/web out/screenshots
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FEMCraft-web
+          path: out/web
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: web-screenshots
+          path: out/screenshots
+          if-no-files-found: ignore
+
+  windows:
+    # 暫時：在這個 PR 上驗證一次
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked --release
+      - run: cargo build -p femcraft --locked --release
+      - uses: actions/upload-artifact@v7
+        with:
+          name: FEMCraft-windows-x64
+          path: target/release/femcraft.exe
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: windows-ui-screenshots
+          path: target/tmp/ui
+          if-no-files-found: ignore
 
   macos:
     if: github.event_name == 'workflow_dispatch'

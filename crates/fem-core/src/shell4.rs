@@ -16,6 +16,7 @@
 //! 手冊沒給的係數（沙漏模式的正規化、麥田圈、繞法線轉角）是用手冊公布的標準題結果定出來的，見 `tests/abaqus.rs`。
 
 use crate::{Elastic, P3};
+use serde::{Deserialize, Serialize};
 
 /// 位移的沙漏剛度係數，等於 Abaqus 手冊的 r_F（Abaqus/Standard 的預設值）。
 pub const HOURGLASS: f64 = 0.005;
@@ -37,7 +38,7 @@ const SHEAR_FACTOR: f64 = 5.0 / 6.0;
 const CORNERS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
 
 /// 殼的截面。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Section {
     pub thickness: f64,
     /// 中面離網格所在的面多遠，以厚度為單位，沿法線為正（和 Abaqus 的 offset 正負相反）。

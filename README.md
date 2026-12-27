@@ -1,6 +1,6 @@
 # FEMCraft
 
-用 Rust 寫的開源有限元素分析軟體，操作流程參考 Abaqus：匯入幾何、切割、切網格、選元素、分析、看結果。主要在 macOS 上使用。
+用 Rust 寫的開源有限元素分析軟體，操作流程參考 Abaqus：匯入幾何、切割、切網格、選元素、分析、看結果。可以在 macOS、Windows（以及 Linux）上執行，也有直接在瀏覽器裡計算的網頁版。
 
 ![有孔平板受壓的 Mises 應力](docs/screenshot.png)
 
@@ -69,6 +69,25 @@
 - S4R 的沙漏剛度與繞法線轉角的剛度，是依手冊的係數與標準題數值反推的。扭轉的粗網格位移最多還差 2.5%。應力同樣只在元素中心計算，固定端與孔邊的峰值會偏低，把網格切細就會接近。
 - S4R 的 S11、S22、S12 是沿著面的局部座標，方向和 Abaqus 的預設相同：1 是 X 軸在面上的投影，面垂直於 X 時改用 Z 軸。
 
+## 三種版本
+
+| | 桌面版（macOS、Windows） | 網頁版 |
+| --- | --- | --- |
+| 安裝 | 下載後直接執行 | 不用安裝，打開網頁就能用 |
+| 計算在哪裡 | 自己的電腦 | 也是自己的電腦，在瀏覽器裡算，檔案不會上傳 |
+| 速度 | 用全部的處理器核心 | 只用一個核心，大模型會慢很多 |
+| 模型大小 | 看電腦的記憶體 | 最多用 4 GB 記憶體 |
+| 存檔 | 存回原本的位置 | 下載成新檔案 |
+
+功能與計算結果相同：`web/cases.json` 的四題（靜力、大變形、動態、殼）在桌面版和瀏覽器裡都要得到一樣的答案。
+
+GitHub 的 Actions 會打包三種版本，在執行紀錄最下面的 Artifacts 下載：
+
+- 網頁版（`FEMCraft-web`）：每次更新都會產生。
+- macOS（`FEMCraft-macos-arm64`）與 Windows（`FEMCraft-windows-x64`）：到 Actions > CI > Run workflow 手動啟動才會產生。
+
+程式沒有付費的開發者簽章，第一次打開會被系統攔下。Windows 按「其他資訊」再按「仍要執行」；macOS 到「系統設定 > 隱私權與安全性」按「強制打開」。
+
 ## 執行
 
 需要 [Rust](https://rustup.rs) 1.95 以上。Mac 還要先執行 `xcode-select --install`。
@@ -76,6 +95,15 @@
 ```sh
 cargo run --release -p femcraft
 cargo run --release -p femcraft -- 零件.step   # 直接開檔，也可以是 .femcraft
+```
+
+網頁版要另外裝編譯工具，做好的資料夾放到任何靜態網站空間都能用。不能直接點兩下 `index.html`，瀏覽器會擋。
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --locked --version 0.2.130   # 要和 Cargo.lock 裡的 wasm-bindgen 同版
+packaging/web.sh out/web
+python3 -m http.server --directory out/web                  # 再打開 http://localhost:8000
 ```
 
 第一次編譯要十幾分鐘，因為包含整個幾何核心。沒有 STEP 檔時，可以從「範例」選單開始。
@@ -88,8 +116,11 @@ cargo run --release -p femcraft -- 零件.step   # 直接開檔，也可以是 .
 | `crates/fem-core` | 有限元素核心：C3D8、C3D8R、S4R、線性與非線性靜力求解、explicit 動態求解，已和理論解比對 |
 | `crates/fem-mesh` | 實體的六面體網格、殼的四邊形網格，以及幾何面和元素面的對應 |
 | `crates/fem-abaqus` | 寫 Abaqus 輸入檔、讀 Abaqus 結果、逐點比對，以及比對題目 |
-| `crates/femcraft` | 桌面程式：egui 介面與 wgpu 3D 畫面 |
+| `crates/femcraft` | 桌面版與網頁版共用的程式：egui 介面與 wgpu 3D 畫面 |
+| `web` | 網頁版的頁面、背景計算的入口，以及瀏覽器測試 |
+| `packaging` | 打包 macOS 與網頁版 |
 | `verification/abaqus` | 要交給 Abaqus 算的題目、轉檔程式，以及算完的結果 |
+| `tools/web-font.py` | 產生網頁版內建的中文字型（Noto Sans TC，SIL OFL 授權） |
 | `tools/occt-check` | 用 OpenCASCADE 產生測試零件與對照體積，平常不需要執行 |
 
 ## 測試
@@ -98,6 +129,7 @@ cargo run --release -p femcraft -- 零件.step   # 直接開檔，也可以是 .
 cargo test                     # 全部
 cargo test --workspace --lib   # 只跑單元測試
 python3 -m unittest discover verification/abaqus   # Abaqus 結果的轉檔程式
+node web/test.mjs out/web      # 在瀏覽器裡操作網頁版，需要 playwright
 ```
 
 每個函式都要有單元測試，寫在同一個檔案最後的 `mod tests`；新增函式時一起加上。`crates/*/tests/` 是整合測試，和理論解、OpenCASCADE 或實際畫面比較。
@@ -111,4 +143,4 @@ python3 -m unittest discover verification/abaqus   # Abaqus 結果的轉檔程�
 
 ## 授權
 
-可任選 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。除非另外聲明，提交到本專案的貢獻也以同樣的雙授權提供。
+可任選 [MIT](LICENSE-MIT) 或 [Apache-2.0](LICENSE-APACHE)。除非另外聲明，提交到本專案的貢獻也以同樣的雙授權提供。網頁版內建的 Noto Sans TC 字型採用 [SIL OFL 1.1](crates/femcraft/assets/NotoSansTC-OFL.txt)。

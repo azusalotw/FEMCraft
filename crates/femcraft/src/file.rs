@@ -3,7 +3,7 @@
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
-use crate::{dynamic::{Dynamic, Method}, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
+use crate::{dynamic::{Dynamic, Method}, files, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
@@ -126,13 +126,8 @@ impl Project {
         Ok(serde_json::from_slice(bytes)?)
     }
 
-    /// 先寫到旁邊的暫存檔再換名，中途失敗也不會毀掉原本的檔案。
     pub fn write(&self, path: &Path) -> Result<(), Error> {
-        let mut name = path.file_name().unwrap_or_default().to_owned();
-        name.push(".tmp");
-        let temporary = path.with_file_name(name);
-        std::fs::write(&temporary, serde_json::to_vec_pretty(self)?)?;
-        Ok(std::fs::rename(&temporary, path)?)
+        Ok(files::write(path, &serde_json::to_vec_pretty(self)?)?)
     }
 
     /// 重建模型。最後一個值是找不到對應面或邊的設定數。

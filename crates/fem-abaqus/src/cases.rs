@@ -193,7 +193,7 @@ fn plastic_cylinder(kind: ElementType) -> Problem {
 
 fn nonlinear(table: &[[f64; 2]], large: bool, increments: usize) -> Step {
     let hardening = (!table.is_empty()).then(|| Hardening::new(table.to_vec()).expect("固定的表"));
-    Step::Nonlinear(Nonlinear { hardening, large, increments })
+    Step::Nonlinear(Nonlinear { hardening, large, increments, release: false })
 }
 
 /// 細長的懸臂樑彎到撓度約長度的一半，壓力跟著表面轉向。寬度至少要兩個元素，否則減積分元素側向太軟，會先挫曲。
@@ -208,6 +208,21 @@ fn plastic_bending(kind: ElementType) -> Problem {
     let mut m = beam(kind, [100.0, 10.0, 10.0], [20, 2, 4], 0.0);
     push(&mut m, 0, 100.0, [0.0, 0.0, -900.0]);
     Problem::Solid(Box::new(m), nonlinear(&[[250.0, 0.0], [500.0, 0.2]], true, 20))
+}
+
+fn released(problem: Problem) -> Problem {
+    let Problem::Solid(m, Step::Nonlinear(n)) = problem else { return problem };
+    Problem::Solid(m, Step::Nonlinear(Nonlinear { release: true, ..n }))
+}
+
+/// 用指定位移把樑的端面壓下去，再放手讓它彈回來。
+fn bent_and_let_go(kind: ElementType) -> Problem {
+    let mut m = beam(kind, [100.0, 10.0, 10.0], [20, 2, 4], 0.0);
+    for n in m.mesh.nodes_where(|p| p[0] == 100.0) {
+        m.fixed.insert((n, 2), -8.0);
+        m.let_go.insert((n, 2));
+    }
+    released(Problem::Solid(Box::new(m), nonlinear(&[[250.0, 0.0], [500.0, 0.2]], true, 10)))
 }
 
 fn vibrating_beam(kind: ElementType) -> Problem {
@@ -461,6 +476,8 @@ pub fn all() -> Vec<Case> {
             Case::new(name("plastic"), "厚壁圓筒由內往外降伏", 0.03, plastic_cylinder(kind)),
             Case::new(name("large"), "細長樑大變形，壓力跟著轉向", 0.03, large_deflection(kind)),
             Case::new(name("bending"), "樑受彎，降伏加大變形", 0.05, plastic_bending(kind)),
+            Case::new(name("unload"), "厚壁圓筒受壓降伏後卸載，留下殘留應力", 0.03, released(plastic_cylinder(kind))),
+            Case::new(name("springback"), "把樑的端面壓下去再放手，剩下永久變形", 0.05, bent_and_let_go(kind)),
             Case::new(name("explicit"), "懸臂樑動態受力", 0.05, vibrating_beam(explicit)),
             Case::new(name("contact"), "兩個方塊接觸，網格對不上，往下壓又往旁邊推", 0.05, pressed_blocks(kind)),
             Case::new(name("explicit_impact"), "方塊撞底座", 0.10, impact(explicit)),
@@ -619,6 +636,22 @@ mod tests {
             let last = f.last().unwrap();
             assert!(last.time == 1.0 && last.values["PEEQ"].values().any(|v| *v > 0.01));
         }
+    }
+
+    #[test]
+    fn released_cases_keep_part_of_the_deformation() {
+        let most = |f: &Frame, name: &str| f.values[name].values().map(|v| v.abs()).fold(0.0, f64::max);
+        for kind in ["c3d8", "c3d8r"] {
+            for (name, u) in [("unload", "U1"), ("springback", "U3")] {
+                let f = case(&format!("{name}_{kind}")).solve().unwrap();
+                assert_eq!((f.len(), f.last().unwrap().time), (21, 2.0), "{name}");
+                let (loaded, left) = (&f[10], &f[20]);
+                assert!((0.02..0.95).contains(&(most(left, u) / most(loaded, u))), "{name} {} {}", most(left, u), most(loaded, u));
+                assert!(most(left, "S11") > 1.0, "有殘留應力");
+            }
+        }
+        let linear = coarse_beam();
+        assert!(matches!(released(linear), Problem::Solid(_, Step::Linear)));
     }
 
     #[test]

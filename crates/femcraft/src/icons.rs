@@ -8,7 +8,7 @@ pub enum Icon {
     CutPlane, CutPoints, CutFace, SplitEdge, SplitFace, SplitBody,
     Steel, Aluminium, Elastic, Plastic, Density, Contact,
     Hex, Tet, Shell, Beam, Size, EdgeCount, Mesh,
-    Fix, Pressure, Force, Velocity,
+    Fix, Move, Pressure, Force, Velocity,
     Static, Explicit, Run, Stop, Export, Contour, Curve, Compare,
 }
 
@@ -60,6 +60,7 @@ impl Icon {
             Self::EdgeCount => &[Ink(&[[4.0, 5.0], [20.0, 5.0], [20.0, 18.0], [4.0, 18.0], [4.0, 5.0]]), Accent(&[[4.0, 18.0], [20.0, 18.0]]), Dot([4.0, 18.0], 2.0), Dot([9.3, 18.0], 2.0), Dot([14.7, 18.0], 2.0), Dot([20.0, 18.0], 2.0)],
             Self::Mesh => &[Ink(&[[3.0, 4.0], [21.0, 4.0], [21.0, 20.0], [3.0, 20.0], [3.0, 4.0]]), Accent(&[[9.0, 4.0], [9.0, 20.0]]), Accent(&[[15.0, 4.0], [15.0, 20.0]]), Accent(&[[3.0, 9.3], [21.0, 9.3]]), Accent(&[[3.0, 14.7], [21.0, 14.7]])],
             Self::Fix => &[Accent(&[[12.0, 5.0], [18.0, 17.0], [6.0, 17.0], [12.0, 5.0]]), GROUND, Ink(&[[7.0, 17.0], [4.0, 21.0]]), Ink(&[[12.0, 17.0], [9.0, 21.0]]), Ink(&[[17.0, 17.0], [14.0, 21.0]])],
+            Self::Move => &[Ink(&[[3.0, 4.0], [21.0, 4.0]]), Accent(&[[3.0, 20.0], [21.0, 20.0]]), Accent(&[[12.0, 4.0], [12.0, 17.0]]), Accent(&[[8.0, 13.0], [12.0, 17.0], [16.0, 13.0]])],
             Self::Pressure => &[GROUND, Ink(&[[3.0, 21.0], [21.0, 21.0]]), Accent(&[[5.0, 4.0], [19.0, 4.0]]), Accent(&[[5.0, 4.0], [5.0, 14.0], [3.0, 11.0]]), Accent(&[[12.0, 4.0], [12.0, 14.0], [10.0, 11.0]]), Accent(&[[19.0, 4.0], [19.0, 14.0], [17.0, 11.0]])],
             Self::Force => &[GROUND, Ink(&[[3.0, 21.0], [21.0, 21.0]]), Accent(&[[12.0, 3.0], [12.0, 15.0]]), Accent(&[[7.5, 10.5], [12.0, 15.0], [16.5, 10.5]])],
             Self::Velocity => &[Ink(&[[3.0, 8.0], [10.0, 8.0], [10.0, 16.0], [3.0, 16.0], [3.0, 8.0]]), Accent(&[[13.0, 12.0], [22.0, 12.0]]), Accent(&[[18.5, 8.5], [22.0, 12.0], [18.5, 15.5]])],
@@ -101,10 +102,10 @@ mod tests {
     use super::*;
     use eframe::egui::Context;
 
-    const ALL: [Icon; 34] = [
+    const ALL: [Icon; 35] = [
         Icon::Open, Icon::Save, Icon::Undo, Icon::CutPlane, Icon::CutPoints, Icon::CutFace, Icon::SplitEdge, Icon::SplitFace, Icon::SplitBody,
         Icon::Steel, Icon::Aluminium, Icon::Elastic, Icon::Plastic, Icon::Density, Icon::Contact, Icon::Hex, Icon::Tet, Icon::Shell, Icon::Beam,
-        Icon::Size, Icon::EdgeCount, Icon::Mesh, Icon::Fix, Icon::Pressure, Icon::Force, Icon::Velocity, Icon::Static, Icon::Explicit,
+        Icon::Size, Icon::EdgeCount, Icon::Mesh, Icon::Fix, Icon::Move, Icon::Pressure, Icon::Force, Icon::Velocity, Icon::Static, Icon::Explicit,
         Icon::Run, Icon::Stop, Icon::Export, Icon::Contour, Icon::Curve, Icon::Compare,
     ];
 

@@ -45,9 +45,10 @@ def convert(odb, out):
     out.write("time,component,label,point,section,value\n")
     solid = not any(e.type.startswith("S4") for i in odb.rootAssembly.instances.values() for e in i.elements[:1])
     for step in odb.steps.values():
+        # Total time, so that later steps do not overwrite earlier ones.
         for frame in step.frames:
             for row in rows(frame, solid):
-                out.write("%.9g,%s,%d,%d,%d,%.9g\n" % ((frame.frameValue,) + row))
+                out.write("%.9g,%s,%d,%d,%d,%.9g\n" % ((step.totalTime + frame.frameValue,) + row))
 
 
 def main(paths):

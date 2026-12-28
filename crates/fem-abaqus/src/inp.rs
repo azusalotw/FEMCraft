@@ -81,9 +81,9 @@ fn elastic(out: &mut String, material: &fem_core::Elastic) {
     line!(out, "*MATERIAL, NAME=MATERIAL-1\n*ELASTIC\n{}", numbers(&[material.young(), material.poisson()]));
 }
 
-fn boundary(out: &mut String, fixed: &BTreeMap<(usize, usize), f64>) {
-    if !fixed.is_empty() {
-        line!(out, "*BOUNDARY");
+fn boundary(out: &mut String, fixed: &BTreeMap<(usize, usize), f64>, option: &str) {
+    if !fixed.is_empty() || !option.is_empty() {
+        line!(out, "*BOUNDARY{option}");
     }
     for (&(n, d), &v) in fixed {
         line!(out, "{}, {}, {}, {}", n + 1, d + 1, d + 1, number(v));
@@ -173,6 +173,22 @@ fn velocities(out: &mut String, velocity: &[[f64; 3]]) {
     }
 }
 
+/// 實體元素積分點要輸出的變數。
+fn names(plastic: bool) -> &'static [&'static str] {
+    if plastic { &["S", "PEEQ"] } else { &["S"] }
+}
+
+/// 放開的 step：拿掉全部載重和要放手的拘束，其餘拘束回到 0。
+///
+/// Abaqus 會把拿掉的載重與放手處的反力在這個 step 裡線性減到 0，和這裡的做法相同。
+fn release(out: &mut String, model: &Model, large: &str, first: &str, plastic: bool) {
+    line!(out, "*STEP, NAME=STEP-2, NLGEOM={large}, INC=10000\n*STATIC\n{first}, 1., 1.E-6, {first}");
+    let kept = model.fixed.keys().filter(|k| !model.let_go.contains(k)).map(|&k| (k, 0.0)).collect();
+    boundary(out, &kept, ", OP=NEW");
+    line!(out, "*CLOAD, OP=NEW\n*DLOAD, OP=NEW");
+    output(out, "", names(plastic), plastic);
+}
+
 /// 實體模型。`title` 只留下 ASCII 的部分。
 pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
     let mut out = String::new();
@@ -214,13 +230,18 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
 
     let mut option = "";
     let mut plastic = false;
+    let mut after = String::new();
     match step {
         Step::Linear => { line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*STATIC\n1., 1."); }
         Step::Nonlinear(n) => {
             plastic = n.hardening.is_some();
             // 每一段都和這裡一樣長，塑性的結果才能比較；難收斂時 Abaqus 仍會自動縮短。
             let first = number(1.0 / n.increments.max(1) as f64);
-            line!(out, "*STEP, NAME=STEP-1, NLGEOM={}, INC=10000\n*STATIC\n{first}, 1., 1.E-6, {first}", if n.large { "YES" } else { "NO" });
+            let large = if n.large { "YES" } else { "NO" };
+            line!(out, "*STEP, NAME=STEP-1, NLGEOM={large}, INC=10000\n*STATIC\n{first}, 1., 1.E-6, {first}");
+            if n.release {
+                release(&mut after, model, large, &first, plastic);
+            }
         }
         Step::Explicit(e) => {
             if e.amplitude == Amplitude::Smooth {
@@ -235,7 +256,7 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
             out += &assigned;
         }
     }
-    boundary(&mut out, &model.fixed);
+    boundary(&mut out, &model.fixed, "");
     let faces: Vec<_> = model.loads.iter().filter_map(|l| match *l {
         Load::Pressure { element, face, pressure } => Some((element, format!("P{}", face + 1), pressure)),
         _ => None,
@@ -246,12 +267,13 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
         line!(out, "*OUTPUT, FIELD, NUMBER INTERVAL={}, TIME MARKS=YES", e.frames.max(1));
         field(&mut out, false);
     } else {
-        output(&mut out, "", if plastic { &["S", "PEEQ"] } else { &["S"] }, plastic);
+        output(&mut out, "", names(plastic), plastic);
     }
-    if !pairs.is_empty() {
-        line!(out, "*CONTACT OUTPUT\nCSTRESS");
+    let end = if pairs.is_empty() { "*END STEP" } else { "*CONTACT OUTPUT\nCSTRESS\n*END STEP" };
+    line!(out, "{end}");
+    if !after.is_empty() {
+        line!(out, "{after}{end}");
     }
-    line!(out, "*END STEP");
     Ok(out)
 }
 
@@ -289,7 +311,7 @@ pub fn shell(title: &str, model: &ShellModel) -> Result<String> {
     }
     elastic(&mut out, &model.material);
     line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*STATIC\n1., 1.");
-    boundary(&mut out, &model.fixed);
+    boundary(&mut out, &model.fixed, "");
     // Abaqus 殼的壓力沿法線方向為正，這裡往正面內推為正。
     let faces: Vec<_> = model.loads.iter().filter_map(|l| match *l {
         ShellLoad::Pressure { element, pressure } => Some((element, "P".to_string(), -pressure)),
@@ -327,7 +349,7 @@ pub fn beam(title: &str, model: &BeamModel) -> Result<String> {
     }
     elastic(&mut out, &model.material);
     line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*STATIC\n1., 1.");
-    boundary(&mut out, &model.fixed);
+    boundary(&mut out, &model.fixed, "");
     // 均布載重也寫成節點力，和這裡的算法完全相同。
     forces(&mut out, &model.nodal_forces()?, "");
     output(&mut out, "", &["SF", "SM"], false);
@@ -339,6 +361,11 @@ pub fn beam(title: &str, model: &BeamModel) -> Result<String> {
 mod tests {
     use super::*;
     use fem_core::{BeamLoad, Elastic, Hardening, Mesh, QuadMesh, Section};
+
+    #[test]
+    fn names_add_the_plastic_strain() {
+        assert_eq!((names(false), names(true)), (&["S"][..], &["S", "PEEQ"][..]));
+    }
 
     fn block(element: ElementType) -> Model {
         let mut m = Model::new(Mesh::block([0.0; 3], [2.0, 1.0, 1.0], [2, 1, 1]), Elastic::new(210_000.0, 0.3).unwrap(), element);
@@ -392,12 +419,35 @@ mod tests {
 
     #[test]
     fn nonlinear_steps_carry_the_curve_and_increments() {
-        let n = Nonlinear { hardening: Some(Hardening::new(vec![[250.0, 0.0], [400.0, 0.2]]).unwrap()), large: true, increments: 4 };
+        let n = Nonlinear { hardening: Some(Hardening::new(vec![[250.0, 0.0], [400.0, 0.2]]).unwrap()), large: true, increments: 4, release: false };
         let t = solid("", &block(ElementType::C3D8R { hourglass: 0.01 }), &Step::Nonlinear(n)).unwrap();
         has(&t, "*PLASTIC\n2.5E2, 0.\n4.E2, 2.E-1\n");
         has(&t, "NLGEOM=YES, INC=10000\n*STATIC\n2.5E-1, 1., 1.E-6, 2.5E-1\n");
         has(&t, "HOURGLASS=STIFFNESS\n2.E0, 1.E0, 1.E0\n");
         has(&t, "SUMMARY=NO\nPEEQ\n");
+    }
+
+    #[test]
+    fn release_is_a_second_step_that_removes_everything() {
+        let mut m = block(ElementType::C3D8);
+        let n = |release| Step::Nonlinear(Nonlinear { hardening: None, large: true, increments: 4, release });
+        assert!(!solid("", &m, &n(false)).unwrap().contains("STEP-2"));
+        let second = |m: &Model| solid("", m, &n(true)).unwrap().split("*STEP, NAME=STEP-2").nth(1).unwrap().to_string();
+        // 沒有指定放手時，指定位移回到 0。
+        let t = second(&m);
+        has(&t, ", NLGEOM=YES, INC=10000\n*STATIC\n2.5E-1, 1., 1.E-6, 2.5E-1\n*BOUNDARY, OP=NEW\n1, 1, 1, 0.\n1, 3, 3, 0.\n4, 2, 2, 0.\n*CLOAD, OP=NEW\n*DLOAD, OP=NEW\n*EL PRINT");
+        assert!(t.ends_with("*END STEP\n"));
+        m.let_go.insert((3, 1));
+        has(&second(&m), "OP=NEW\n1, 1, 1, 0.\n1, 3, 3, 0.\n*CLOAD");
+    }
+
+    #[test]
+    fn boundary_can_be_empty_when_it_replaces_the_old_ones() {
+        let mut t = String::new();
+        boundary(&mut t, &BTreeMap::new(), "");
+        assert_eq!(t, "");
+        boundary(&mut t, &BTreeMap::new(), ", OP=NEW");
+        assert_eq!(t, "*BOUNDARY, OP=NEW\n");
     }
 
     #[test]
@@ -433,7 +483,7 @@ mod tests {
     fn static_contact_carries_the_stiffness_and_friction() {
         let m = stacked();
         let k = m.contact_pairs().unwrap()[0].stiffness;
-        let n = |large| Step::Nonlinear(Nonlinear { hardening: None, large, increments: 1 });
+        let n = |large| Step::Nonlinear(Nonlinear { hardening: None, large, increments: 1, release: false });
         let t = solid("", &m, &n(false)).unwrap();
         has(&t, "*SURFACE INTERACTION, NAME=CONTACT-1\n*FRICTION, SLIP TOLERANCE=0.005\n2.E-1\n*SURFACE BEHAVIOR, PENALTY=LINEAR\n");
         has(&t, &format!("PENALTY=LINEAR\n{}\n*CONTACT PAIR, INTERACTION=CONTACT-1, TYPE=SURFACE TO SURFACE, ADJUST=0., SMALL SLIDING\nSLAVE-1, MASTER-1\n*STEP", number(k)));

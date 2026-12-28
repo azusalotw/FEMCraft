@@ -4,6 +4,7 @@ use crate::{
     app::nice,
     background::{self, Job},
     contour::{self, Field},
+    motion,
     scene::{PALETTE, Scene},
     study::{self, FaceId, Kind, Study},
     viewport::Drawing,
@@ -247,6 +248,8 @@ impl Study {
                     }
                     c.faces.iter().for_each(|&f| m.fix(mesh.face_nodes(f), &freedoms));
                 }
+                // 要等所有的固定都設好，最後一起加。
+                Kind::Move(_) => {}
                 Kind::Pressure(_) if on_edges => return Err(Error::EdgePressure(c.describe())),
                 Kind::Pressure(pressure) => {
                     // 壓力往零件內推；加在背面時，相對於元素的法線是反方向。
@@ -277,6 +280,9 @@ impl Study {
                 Kind::Velocity(_) => {}
             }
         }
+        for moved in motion::assigned(&self.conditions, |f| mesh.face_nodes(f)) {
+            m.fixed.extend(moved);
+        }
         Ok(m)
     }
 }
@@ -293,6 +299,14 @@ fn edge_thickness(mesh: &ShellMesh, sections: &[Section]) -> BTreeMap<[usize; 2]
         }
     }
     out
+}
+
+impl Results {
+    /// 節點的反力，不含反力矩。
+    pub fn reaction(&self, node: usize) -> P3 {
+        let r = &self.solution.reaction[node];
+        [r[0], r[1], r[2]]
+    }
 }
 
 pub struct Results {
@@ -534,6 +548,27 @@ mod tests {
         study.conditions[1] = Condition { kind: Kind::Pressure(2.0), faces: vec![top] };
         let s = study.shell_model(&mesh).unwrap().solve().unwrap();
         assert!((s.reaction.iter().map(|r| r[2]).sum::<f64>() - 2.0 * 2000.0).abs() < 1e-5);
+    }
+
+    /// 端面往下移 1 mm：需要的力就是懸臂樑的剛度。
+    #[test]
+    fn a_moved_end_reports_the_force() {
+        let (scene, _, [_, left, right], mut study) = beam();
+        study.conditions = vec![
+            Condition { kind: Kind::Move([None, None, Some(-1.0)]), faces: vec![right] },
+            Condition { kind: Kind::Clamp([true; 3]), faces: vec![left] },
+        ];
+        let mut w = Work::default();
+        w.build(&[&scene.parts[0].solid], &study.shell, false, &Seeds::size(5.0)).unwrap();
+        w.solve(&study, &egui::Context::default()).unwrap();
+        while w.results.is_none() {
+            w.receive(scene.diagonal());
+        }
+        let (r, m) = (w.results.as_ref().unwrap(), w.mesh.as_ref().unwrap());
+        let force = motion::Push::new(&study.conditions, |f| m.face_nodes(f)).unwrap().force(|n| r.reaction(n));
+        let (l, i) = (100.0f64, 20.0 * 1000.0 / 12.0);
+        let flexibility = l.powi(3) / (3.0 * 210_000.0 * i) + l * 2.0 / (5.0 / 6.0 * 200.0 * 210_000.0);
+        assert!((force * flexibility - 1.0).abs() < 2e-3, "{force} 應為 {}", 1.0 / flexibility);
     }
 
     #[test]

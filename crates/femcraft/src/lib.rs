@@ -12,6 +12,7 @@ mod file;
 mod files;
 mod fonts;
 mod icons;
+mod motion;
 mod nonlinear;
 mod scene;
 mod shell;

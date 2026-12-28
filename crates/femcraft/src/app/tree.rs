@@ -143,6 +143,7 @@ impl App {
         self.scene.select(&faces);
         self.open_tool(match kind {
             Kind::Fix(_) | Kind::Clamp(_) => Tool::Fix,
+            Kind::Move(_) => Tool::Move,
             Kind::Pressure(_) => Tool::Pressure,
             Kind::Force(_) => Tool::Force,
             Kind::Velocity(_) => Tool::Velocity,
@@ -300,7 +301,7 @@ mod tests {
     #[test]
     fn show_condition_opens_the_matching_tool() {
         let mut a = loaded().into_state();
-        for (kind, tool) in [(Kind::Clamp([true; 3]), Tool::Fix), (Kind::Pressure(1.0), Tool::Pressure), (Kind::Force([1.0; 3]), Tool::Force), (Kind::Velocity([1.0; 3]), Tool::Velocity)] {
+        for (kind, tool) in [(Kind::Clamp([true; 3]), Tool::Fix), (Kind::Move([None, None, Some(1.0)]), Tool::Move), (Kind::Pressure(1.0), Tool::Pressure), (Kind::Force([1.0; 3]), Tool::Force), (Kind::Velocity([1.0; 3]), Tool::Velocity)] {
             a.study.conditions[1].kind = kind;
             a.show_condition(1);
             assert_eq!((a.tool, a.scene.selection.len()), (tool, 1));

@@ -1,7 +1,7 @@
 //! 左下角的設定面板：每個工具一個，內容是它的說明、設定和「套用」按鈕。
 
 use super::{App, middle, tool::{Item, Tool}};
-use crate::{contact, contour::Field, dynamic::{self, Method}, files::Purpose, nonlinear, scene::Cut, shell, study::{Condition, Element, Kind}, theme};
+use crate::{contact, contour::Field, dynamic::{self, Method}, files::Purpose, motion, nonlinear, scene::Cut, shell, study::{Condition, Element, Kind}, theme};
 use eframe::egui::{Button, ComboBox, DragValue, RichText, ScrollArea, Ui};
 use fem_core::P3;
 
@@ -33,7 +33,7 @@ impl App {
             Tool::Hex | Tool::Tet | Tool::Shell | Tool::Beam => self.element_panel(ui),
             Tool::Size => self.size_panel(ui),
             Tool::EdgeCount => self.edge_count_panel(ui),
-            Tool::Fix | Tool::Pressure | Tool::Force | Tool::Velocity => self.condition_panel(ui),
+            Tool::Fix | Tool::Move | Tool::Pressure | Tool::Force | Tool::Velocity => self.condition_panel(ui),
             Tool::Static | Tool::Explicit => self.solve_panel(ui),
             Tool::Contour => self.contour_panel(ui),
             Tool::Curve => self.curve_panel(ui),
@@ -234,6 +234,7 @@ impl App {
                 });
                 if turns && self.clamp { Kind::Clamp(self.fix) } else { Kind::Fix(self.fix) }
             }
+            Tool::Move => motion::tools(ui, &mut self.motion),
             Tool::Pressure => {
                 ui.horizontal(|ui| {
                     let label = ui.label("大小").id;
@@ -253,7 +254,7 @@ impl App {
         };
         let n = self.scene.selection.len();
         ui.label(if n == 0 { "還沒選面。在畫面上點選，⌘ 或 Ctrl 可選多個".into() } else { format!("已選 {n} 個面") });
-        let something = !matches!(kind, Kind::Fix([false, false, false]));
+        let something = !matches!(kind, Kind::Fix([false, false, false]) | Kind::Move([None, None, None]));
         if ui.add_enabled(n > 0 && something, Button::new("加到選取的面"))
             .on_disabled_hover_text(if something { "先在畫面上點選面" } else { "至少勾選一個方向" }).clicked()
         {
@@ -274,10 +275,11 @@ impl App {
         if self.study.element.linear_only() {
             ui.weak(format!("{} 目前只能做線性靜力分析", self.study.element.name()));
         } else {
+            let moves = self.study.moves();
             let changed = if self.tool == Tool::Explicit {
                 dynamic::settings(ui, &mut self.study.dynamic)
             } else {
-                nonlinear::settings(ui, &mut self.study.nonlinear, self.study.contact.on)
+                nonlinear::settings(ui, &mut self.study.nonlinear, self.study.contact.on, moves)
             };
             if changed {
                 self.study_changed();
@@ -331,7 +333,7 @@ impl App {
 
     fn curve_panel(&mut self, ui: &mut Ui) {
         if let Some(r) = &self.results {
-            nonlinear::curve(ui, &r.curve, r.shown);
+            nonlinear::curve(ui, &r.curve, &r.pushed, r.shown);
         }
     }
 
@@ -525,6 +527,17 @@ mod tests {
             assert!(h.state().scene.selection.is_empty());
             a = h.into_state();
         }
+        // 指定位移只用在靜力分析，至少要勾一個方向。
+        a.study.method = Method::Static;
+        let mut h = tool(a, Tool::Move);
+        select(h.state_mut(), TOP);
+        h.run();
+        click(&mut h, "Uz");
+        assert!(h.get_by_label(ADD).accesskit_node().is_disabled());
+        click(&mut h, "Uz");
+        click(&mut h, ADD);
+        assert_eq!(h.state().study.conditions.last().unwrap().kind, Kind::Move([None, None, Some(-1.0)]));
+        a = h.into_state();
         // 殼的固定端預設連轉角一起固定；一個方向都沒勾就不能加。
         a.study.element = Element::S4R;
         let mut h = tool(a, Tool::Fix);
@@ -627,6 +640,13 @@ mod tests {
             assert!(a.drawing.surface.iter().any(|v| v.value > 0.5));
             let got: f64 = a.message.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
             assert!((got / want - 1.0).abs() < tolerance, "{} {got} 應為 {want}", element.name());
+            // 改成指定位移，需要的力是 1000 N 除以上面的位移。
+            a.study.conditions[1].kind = Kind::Move([None, None, Some(-1.0)]);
+            a.study_changed();
+            a.solve(&egui::Context::default());
+            wait(a);
+            let force: f64 = a.message.split("需要 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            assert!((force * got / 1000.0 - 1.0).abs() < 0.05, "{}：{}", element.name(), a.message);
         }
     }
 

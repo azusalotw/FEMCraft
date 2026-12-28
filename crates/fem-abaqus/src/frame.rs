@@ -13,7 +13,7 @@ const GAUSS: [usize; 8] = [1, 2, 4, 3, 5, 6, 8, 7];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Frame {
-    /// 靜力分析是載重比例，動態分析是秒。
+    /// 靜力分析是載重比例，放開時由 1 增加到 2；動態分析是秒。
     pub time: f64,
     /// 變數名稱（例如 U1、S11）→ 位置 → 值。
     pub values: BTreeMap<String, BTreeMap<Place, f64>>,
@@ -61,7 +61,7 @@ impl Frame {
     }
 
     pub fn nonlinear(p: &Path) -> Vec<Self> {
-        p.increments.iter().map(|i| Self::solid(i.load, &i.displacement, &i.reaction, &i.stress, &i.plastic)).collect()
+        p.increments.iter().map(|i| Self::solid(i.time, &i.displacement, &i.reaction, &i.stress, &i.plastic)).collect()
     }
 
     pub fn explicit(h: &History) -> Vec<Self> {
@@ -123,6 +123,16 @@ mod tests {
         assert_eq!(f.values["RF3"][&(1, 0, 0)], -4.0);
         // 這裡的第 3 點是 Abaqus 的第 4 點。
         assert_eq!((f.values["S11"][&(1, 4, 0)], f.values["S23"][&(1, 3, 0)], f.values["PEEQ"][&(1, 4, 0)]), (2.0, 13.0, 0.25));
+    }
+
+    /// 放開時載重比例會重複，要用時間分辨。
+    #[test]
+    fn released_frames_come_after_the_loaded_ones() {
+        let mut m = fem_core::Model::new(fem_core::Mesh::block([0.0; 3], [1.0; 3], [1; 3]), fem_core::Elastic::new(100.0, 0.0).unwrap(), fem_core::ElementType::C3D8);
+        m.fix(0..4, &[0, 1, 2]);
+        m.loads.push(fem_core::Load::Pressure { element: 0, face: 1, pressure: 1.0 });
+        let path = m.solve_nonlinear(&fem_core::Nonlinear { hardening: None, large: false, increments: 2, release: true }, |_| true).unwrap();
+        assert_eq!(Frame::nonlinear(&path).iter().map(|f| f.time).collect::<Vec<_>>(), [0.0, 0.5, 1.0, 1.5, 2.0]);
     }
 
     #[test]

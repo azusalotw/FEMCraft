@@ -180,6 +180,7 @@ impl App {
                 Tool::SplitBody => unless(self.scene.parts.iter().any(|p| !p.lines.is_empty()), "還沒有線。先用「線切面」畫線"),
                 Tool::Contact => unless(self.scene.is_assembly(), "只有一個零件，不必設定").or_else(linear),
                 Tool::Plastic | Tool::Explicit => linear(),
+                Tool::Move => unless(element.linear_only() || self.study.method == Method::Static, "只用在靜力分析。先到「分析」選「靜力」"),
                 Tool::Velocity => linear().or_else(|| unless(self.study.method == Method::Explicit, "只用在動態分析。先到「分析」選「動態」")),
                 Tool::Contour | Tool::Compare => unless(self.solved(), "還沒有分析結果"),
                 Tool::Curve => unless(self.results.as_ref().is_some_and(|r| !r.curve.is_empty()), "塑性、大變形或接觸的靜力分析算完才有"),
@@ -449,6 +450,10 @@ mod tests {
         }
         a.study.element = Element::C3D10;
         assert_eq!(why(&a, Item::Tool(Tool::Plastic)), "C3D10 目前只能做線性靜力分析");
+        a.study.method = Method::Explicit;
+        assert!(a.blocked(Item::Tool(Tool::Move)).is_none(), "這種元素一定是靜力分析");
+        a.study.element = Element::Solid(fem_core::ElementType::C3D8);
+        assert!(why(&a, Item::Tool(Tool::Move)).starts_with("只用在靜力"));
         let a = solved().into_state();
         assert!([Item::Tool(Tool::Contour), Item::Tool(Tool::Compare), Item::Command(Command::Export), Item::Command(Command::Solve)].iter().all(|&i| a.blocked(i).is_none()));
         assert!(blocks(true).blocked(Item::Tool(Tool::Contact)).is_none());

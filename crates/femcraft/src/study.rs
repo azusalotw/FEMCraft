@@ -1,7 +1,7 @@
 //! 分析設定：材料、元素、拘束、載重。條件設在幾何面上，求解前才轉到網格，
 //! 所以重切網格不必重新設定。
 
-use crate::{background::{self, Job}, contact::Contact, dynamic::{Dynamic, Method}, nonlinear::Nonlinear, shell::Shell};
+use crate::{background::{self, Job}, contact::Contact, dynamic::{Dynamic, Method}, motion, nonlinear::Nonlinear, shell::Shell};
 use fem_core::{Elastic, ElementType, Explicit, History, Load, Model, P3, Path, Result, Solution, Trial};
 use fem_mesh::HexMesh;
 use serde::{Deserialize, Serialize};
@@ -17,6 +17,8 @@ pub enum Kind {
     Fix([bool; 3]),
     /// 固定的方向，加上全部轉角。實體沒有轉角，等於 `Fix`。
     Clamp([bool; 3]),
+    /// 每個方向移動多少 mm；沒有值的方向可以自由移動。
+    Move([Option<f64>; 3]),
     /// MPa，正值往內推。
     Pressure(f64),
     /// 平均分布在所有選取面上的合力，N。
@@ -33,7 +35,16 @@ pub struct Condition {
 
 impl Kind {
     pub fn is_support(&self) -> bool {
-        matches!(self, Self::Fix(_) | Self::Clamp(_))
+        matches!(self, Self::Fix(_) | Self::Clamp(_) | Self::Move(_))
+    }
+
+    /// 會讓靜力分析的零件變形。
+    fn is_load(&self) -> bool {
+        match self {
+            Self::Pressure(_) | Self::Force(_) => true,
+            Self::Move(by) => by.iter().flatten().any(|&v| v != 0.0),
+            _ => false,
+        }
     }
 }
 
@@ -106,6 +117,10 @@ impl Condition {
                 let turn = if matches!(self.kind, Kind::Clamp(_)) { " 轉角" } else { "" };
                 format!("固定 {axes}{turn}（{n} 個面）")
             }
+            Kind::Move(by) => {
+                let parts: Vec<String> = ["X", "Y", "Z"].iter().zip(by).filter_map(|(a, v)| Some(format!("{a} {} mm", v?))).collect();
+                format!("移動 {}（{n} 個面）", parts.join("、"))
+            }
             Kind::Pressure(p) => format!("壓力 {p} MPa（{n} 個面）"),
             Kind::Force([x, y, z]) => format!("合力 ({x}, {y}, {z}) N（{n} 個面）"),
             Kind::Velocity([x, y, z]) => format!("初速度 ({x}, {y}, {z}) m/s（整個零件）"),
@@ -156,6 +171,11 @@ impl Study {
         !self.element.linear_only() && self.contact.on
     }
 
+    /// 有面被指定要移動。
+    pub fn moves(&self) -> bool {
+        self.conditions.iter().any(|c| matches!(c.kind, Kind::Move(_)))
+    }
+
     /// 有零件一開始就在動。
     pub fn moving(&self) -> bool {
         !self.element.linear_only() && self.method == Method::Explicit && self.conditions.iter().any(|c| matches!(c.kind, Kind::Velocity(v) if v != [0.0; 3]))
@@ -164,8 +184,10 @@ impl Study {
     /// 開始分析之前還缺什麼。零件一開始就在動時，不需要固定或載重。
     pub fn missing(&self) -> Option<&'static str> {
         let supports = |c: &Condition| c.kind.is_support();
-        let loads = |c: &Condition| matches!(c.kind, Kind::Pressure(_) | Kind::Force(_));
-        if self.moving() {
+        let loads = |c: &Condition| c.kind.is_load();
+        if self.method == Method::Explicit && !self.element.linear_only() && self.moves() {
+            Some("動態分析還不能指定位移，請刪掉它，或改用靜力")
+        } else if self.moving() {
             None
         } else if !self.conditions.iter().any(supports) {
             Some("還沒設定固定的面")
@@ -211,6 +233,8 @@ impl Study {
                         m.fix(mesh.face_nodes(p, f), &directions);
                     }
                 }
+                // 要等所有的固定都設好，最後一起加。
+                Kind::Move(_) => {}
                 Kind::Pressure(pressure) => {
                     m.loads.extend(on.iter().map(|&(element, face)| Load::Pressure { element, face, pressure }));
                 }
@@ -232,6 +256,12 @@ impl Study {
                     }
                 }
             }
+        }
+        for moved in motion::assigned(&self.conditions, |(p, f)| mesh.face_nodes(p, f)) {
+            if !self.nonlinear.back {
+                m.let_go.extend(moved.keys());
+            }
+            m.fixed.extend(moved);
         }
         Ok(m)
     }
@@ -342,8 +372,10 @@ mod tests {
 
     #[test]
     fn supports_are_not_loads() {
-        let kinds = [Kind::Fix([true; 3]), Kind::Clamp([true; 3]), Kind::Pressure(1.0), Kind::Force([1.0; 3]), Kind::Velocity([1.0; 3])];
-        assert_eq!(kinds.map(|k| k.is_support()), [true, true, false, false, false]);
+        let kinds = [Kind::Fix([true; 3]), Kind::Clamp([true; 3]), Kind::Move([None, None, Some(1.0)]), Kind::Pressure(1.0), Kind::Force([1.0; 3]), Kind::Velocity([1.0; 3])];
+        assert_eq!(kinds.map(|k| k.is_support()), [true, true, true, false, false, false]);
+        assert_eq!(kinds.map(|k| k.is_load()), [false, false, true, true, true, false]);
+        assert!(!Kind::Move([Some(0.0), None, None]).is_load(), "移動 0 就是固定");
     }
 
     #[test]
@@ -351,6 +383,7 @@ mod tests {
         let text = |kind| Condition { kind, faces: vec![(0, 0), (0, 1)] }.describe();
         assert_eq!(text(Kind::Fix([true, false, true])), "固定 XZ（2 個面）");
         assert_eq!(text(Kind::Clamp([false, true, false])), "固定 Y 轉角（2 個面）");
+        assert_eq!(text(Kind::Move([Some(0.0), None, Some(-1.5)])), "移動 X 0 mm、Z -1.5 mm（2 個面）");
         assert_eq!(text(Kind::Pressure(2.5)), "壓力 2.5 MPa（2 個面）");
         assert_eq!(text(Kind::Force([1.0, 0.0, -3.0])), "合力 (1, 0, -3) N（2 個面）");
         assert_eq!(text(Kind::Velocity([0.0, 0.0, -3.0])), "初速度 (0, 0, -3) m/s（整個零件）");
@@ -442,6 +475,38 @@ mod tests {
         assert!(s.missing().is_some());
         s.conditions[1].kind = Kind::Pressure(1.0);
         assert_eq!(s.missing(), None);
+        s.conditions[1].kind = Kind::Move([None, None, Some(-1.0)]);
+        assert!(s.moves());
+        assert_eq!(s.missing(), None, "殼一律用靜力分析");
+        s.element = Element::Solid(ElementType::C3D8);
+        assert!(s.missing().is_some_and(|why| why.contains("還不能指定位移")));
+        s.method = Method::Static;
+        assert_eq!(s.missing(), None);
+        s.conditions.remove(1);
+        assert!(!s.moves());
+    }
+
+    /// 移動的面壓縮 0.01：應力是 E × 0.01 / 2，反力要平衡。
+    #[test]
+    fn model_moves_faces_and_knows_what_to_let_go() {
+        let mesh = block();
+        let end = |x: f64| (0, (0..6).find(|&f| mesh.face_nodes(0, f).iter().all(|&n| (mesh.mesh.nodes[n][0] - x).abs() < 1e-9)).unwrap());
+        let mut s = Study {
+            nu: 0.0,
+            conditions: vec![
+                Condition { kind: Kind::Move([Some(-0.01), None, None]), faces: vec![end(2.0)] },
+                Condition { kind: Kind::Fix([true; 3]), faces: vec![end(0.0)] },
+            ],
+            ..Default::default()
+        };
+        let m = s.model(&mesh, ElementType::C3D8).unwrap();
+        assert_eq!((m.fixed.len(), m.let_go.len()), (4 * 3 + 4, 4));
+        assert!(m.let_go.iter().all(|k| m.fixed[k] == -0.01));
+        let r = m.solve().unwrap().reaction;
+        let push = motion::Push::new(&s.conditions, |(p, f)| mesh.face_nodes(p, f)).unwrap();
+        assert!((push.force(|n| r[n]) - 210_000.0 * 0.005).abs() < 1e-6);
+        s.nonlinear.back = true;
+        assert!(s.model(&mesh, ElementType::C3D8).unwrap().let_go.is_empty());
     }
 
     /// 兩個零件的接觸與初速度要對應到正確的元素和節點，切開的塊也要一起動。
@@ -510,7 +575,7 @@ mod tests {
     #[test]
     fn solve_answers_from_the_background() {
         use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
-        let nonlinear = fem_core::Nonlinear { hardening: None, large: true, increments: 2 };
+        let nonlinear = fem_core::Nonlinear { hardening: None, large: true, increments: 2, release: true };
         let explicit = Explicit { density: 7.85e-9, duration: 1e-5, amplitude: fem_core::Amplitude::Smooth, frames: 2 };
         for (i, analysis) in [Analysis::Linear, Analysis::Nonlinear(nonlinear), Analysis::Explicit(explicit)].into_iter().enumerate() {
             let woken = Arc::new(AtomicUsize::new(0));

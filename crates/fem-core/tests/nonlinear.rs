@@ -11,7 +11,7 @@ fn near(got: f64, want: f64, relative: f64, what: &str) {
 
 fn settings(table: &[[f64; 2]], large: bool, increments: usize) -> Nonlinear {
     let hardening = (!table.is_empty()).then(|| Hardening::new(table.to_vec()).unwrap());
-    Nonlinear { hardening, large, increments }
+    Nonlinear { hardening, large, increments, release: false }
 }
 
 fn block(kind: ElementType, size: P3, n: [usize; 3], nu: f64) -> Model {
@@ -247,4 +247,126 @@ fn bad_models_are_reported() {
     assert_eq!(m.solve_nonlinear(&s, |t| t.iteration < 2).unwrap_err(), Error::Stopped);
     m.loads = vec![Load::Force { node: 26, force: [1e9, 0.0, 0.0] }];
     assert_eq!(m.solve_nonlinear(&settings(&[[250.0, 0.0]], false, 2), |_| true).unwrap_err(), Error::NoProgress);
+}
+
+fn released(table: &[[f64; 2]], large: bool, increments: usize) -> Nonlinear {
+    Nonlinear { release: true, ..settings(table, large, increments) }
+}
+
+/// 拉長到 ε 再放手：彈回 σ/E，剩下的全是塑性應變，應力回到 0。
+/// 改成退回原長時，桿會被壓縮，應力是 −Eε（還沒反向降伏）或硬化後的降伏應力。
+#[test]
+fn a_stretched_bar_springs_back() {
+    let table = [[250.0, 0.0], [350.0, 0.05]];
+    let slope = 100.0 / 0.05;
+    for (kind, large) in KINDS.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+        for (strain, let_go) in [(0.001, true), (0.02, true), (0.0015, false), (0.02, false)] {
+            let mut m = block(kind, [100.0, 20.0, 10.0], [5, 2, 2], 0.3);
+            roller(&mut m);
+            let end = m.mesh.nodes_where(|p| p[0] == 100.0);
+            pull(&mut m, end.clone(), 0, 100.0 * strain);
+            if let_go {
+                m.let_go.extend(end.iter().map(|&n| (n, 0)));
+            }
+            // 降伏與反向時應力轉折很大，段數夠多，用梯形法累加的功才準。
+            let parts = 40;
+            let p = m.solve_nonlinear(&released(&table, large, parts), |_| true).unwrap();
+            assert_eq!((p.end, p.increments.len()), (End::Complete, 2 * parts + 1));
+            for (i, increment) in p.increments.iter().enumerate() {
+                assert!((increment.time - i as f64 / parts as f64).abs() < 1e-12);
+            }
+            let strain = if large { (1.0 + strain).ln() } else { strain };
+            // σ = 250 + H εp，ε = σ/E + εp
+            let plastic = ((strain - 250.0 / E) / (1.0 + slope / E)).max(0.0);
+            let stress = if plastic > 0.0 { 250.0 + slope * plastic } else { E * strain };
+            let last = p.increments.last().unwrap();
+            let left = last.displacement[end[0]][0] / 100.0;
+            // 大變形的硬化曲線用的應力是真實應力乘上體積變化，差不到千分之一。
+            let tolerance = if large { 2e-3 } else { 1e-5 };
+            let what = format!("{kind:?} {large} {strain} {let_go}");
+            p.increments[parts].nodal_stress.iter().for_each(|s| near(s[0], stress, tolerance, &what));
+            if let_go {
+                let want = if large { plastic.exp() - 1.0 } else { plastic };
+                assert!((left - want).abs() < 1e-8, "{what}：剩下 {left}，應為 {want}");
+                assert!(last.nodal_stress.iter().flatten().all(|s| s.abs() < 1e-3), "{what}：應力要放完");
+                // 手上的力逐漸放掉。
+                let hand = |i: usize| end.iter().map(|&n| p.increments[i].reaction[n][0]).sum::<f64>();
+                near(hand(60), 0.5 * hand(40), 1e-9, &what);
+                assert_eq!(hand(80), 0.0);
+            } else {
+                assert!(left.abs() < 1e-12);
+                // 退回去會先彈性卸載，再反向降伏；等向硬化時反向的降伏應力和正向一樣大。
+                let elastic = E * plastic;
+                let want = if elastic <= stress { elastic } else {
+                    let more = (elastic - stress) / (E + slope);
+                    stress + slope * more
+                };
+                last.nodal_stress.iter().for_each(|s| near(-s[0], want, tolerance, &what));
+            }
+            // 完全彈回時作的功是 0，沒有比例可以比。
+            if plastic > 0.0 {
+                balanced(&p, 0.05);
+            }
+        }
+    }
+}
+
+/// 沒有反向降伏時，卸載的變化就是線性分析的答案，所以殘留 = 加載時 − 線性（疊加原理）。
+#[test]
+fn elastic_unloading_subtracts_the_linear_solution() {
+    for kind in KINDS {
+        let mut m = block(kind, [100.0, 10.0, 10.0], [20, 2, 6], 0.3);
+        m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+        for (element, face) in faces_at(&m, 0, 100.0) {
+            m.loads.push(Load::Traction { element, face, traction: [0.0, 0.0, -6.0] });
+        }
+        let p = m.solve_nonlinear(&released(&[[250.0, 0.0], [400.0, 0.1]], false, 5), |_| true).unwrap();
+        assert_eq!(p.end, End::Complete);
+        let (loaded, left) = (&p.increments[5], p.increments.last().unwrap());
+        assert_eq!(loaded.plastic, left.plastic, "卸載時沒有再降伏");
+        let linear = m.solve().unwrap();
+        let tip = m.mesh.nodes_where(|p| p == [100.0, 0.0, 10.0])[0];
+        assert!(left.displacement[tip][2] < -0.02, "有永久變形 {}", left.displacement[tip][2]);
+        let most = loaded.displacement.iter().flatten().fold(0.0f64, |a, v| a.max(v.abs()));
+        for n in 0..m.mesh.nodes.len() {
+            for a in 0..3 {
+                let want = loaded.displacement[n][a] - linear.displacement[n][a];
+                assert!((left.displacement[n][a] - want).abs() < 1e-4 * most, "位移 {n} {a}：{} {want}", left.displacement[n][a]);
+            }
+            for r in 0..6 {
+                let want = loaded.nodal_stress[n][r] - linear.nodal_stress[n][r];
+                assert!((left.nodal_stress[n][r] - want).abs() < 0.05, "應力 {n} {r}：{} {want}", left.nodal_stress[n][r]);
+            }
+        }
+        assert!(left.reaction.iter().flatten().sum::<f64>().abs() < 0.05);
+    }
+}
+
+/// 沒有塑性時放開會回到原狀，大變形也一樣。
+#[test]
+fn an_elastic_part_returns_to_its_shape() {
+    let mut m = block(ElementType::C3D8R, [100.0, 2.0, 2.0], [40, 2, 4], 0.3);
+    m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+    let top = faces_at(&m, 2, 2.0);
+    pressure(&mut m, top, 1.0);
+    let p = m.solve_nonlinear(&released(&[], true, 5), |_| true).unwrap();
+    assert_eq!(p.end, End::Complete);
+    let most = |i: usize| p.increments[i].displacement.iter().flatten().fold(0.0f64, |a, v| a.max(v.abs()));
+    assert!(most(5) > 40.0 && most(10) < 1e-3 * most(5), "{} {}", most(5), most(10));
+}
+
+/// 放手後沒有別的支撐，要保留加載的結果並說明，不能算出亂飛的位移。
+#[test]
+fn letting_go_of_the_only_support_is_reported() {
+    for large in [false, true] {
+        let mut m = block(ElementType::C3D8, [10.0; 3], [2; 3], 0.3);
+        m.fix(m.mesh.nodes_where(|p| p[2] == 0.0), &[2]);
+        let top = m.mesh.nodes_where(|p| p[2] == 10.0);
+        for (d, v) in [(0, 0.0), (1, 0.0), (2, -0.01)] {
+            pull(&mut m, top.clone(), d, v);
+            m.let_go.extend(top.iter().map(|&n| (n, d)));
+        }
+        let p = m.solve_nonlinear(&released(&[], large, 2), |_| true).unwrap();
+        assert_eq!((p.end, p.increments.len()), (End::Loose, 3), "{large}");
+    }
 }

@@ -80,7 +80,8 @@ pub fn respond(material: &Elastic, hardening: Option<&Hardening>, strain: &Voigt
     // β 是應力縮小的比例，γ 是沿流動方向再少掉的剛度；彈性時是 1 與 0。
     let (mut beta, mut gamma, mut n) = (1.0, 0.0, [0.0; 6]);
     if let Some(h) = hardening
-        && trial > h.at(plastic).0
+        // 剛好在降伏面上時，捨入誤差不能算成降伏，否則一開始卸載會用到降伏後的剛度。
+        && trial > h.at(plastic).0 * (1.0 + 1e-10)
     {
         increment = h.increment(trial, g, plastic);
         n = stress.map(|s| s / norm);
@@ -171,6 +172,17 @@ mod tests {
             let d = h.increment(trial, g, from);
             assert!(d > 0.0 && (trial - 3.0 * g * d - h.at(from + d).0).abs() < 1e-9, "{trial} {from}");
         }
+    }
+
+    /// 從降伏面上開始卸載，要用彈性的剛度。
+    #[test]
+    fn respond_is_elastic_exactly_on_the_yield_surface() {
+        let h = Hardening::new(vec![[250.0, 0.0], [400.0, 0.1]]).unwrap();
+        let shear = 250.0 / 3f64.sqrt() / steel().shear();
+        let at = |size: f64| respond(&steel(), Some(&h), &[0.0, 0.0, 0.0, size * shear, 0.0, 0.0], 0.0);
+        let r = at(1.0 + 1e-13);
+        assert_eq!((r.increment, r.tangent[3][3]), (0.0, steel().shear()));
+        assert!(at(1.0 + 1e-6).increment > 0.0);
     }
 
     #[test]

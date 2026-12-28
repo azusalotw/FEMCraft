@@ -4,6 +4,7 @@ use crate::{
     app::nice,
     background::{self, Job},
     contour::{self, Field},
+    motion,
     scene::PALETTE,
     study::{self, Kind, Study},
     viewport::{Drawing, Vertex},
@@ -37,6 +38,8 @@ impl Study {
                     }
                     on.iter().for_each(|(_, on)| m.fix(on.nodes.iter().copied(), &freedoms));
                 }
+                // 要等所有的固定都設好，最後一起加。
+                Kind::Move(_) => {}
                 Kind::Pressure(p) => on.iter().for_each(|(part, on)| push(&mut m, mesh, *part, on, on.area.map(|a| -p * a))),
                 Kind::Force(force) => {
                     let total: f64 = on.iter().map(|(_, on)| on.size).sum();
@@ -45,6 +48,9 @@ impl Study {
                 // 樑只有靜力分析，用不到。
                 Kind::Velocity(_) => {}
             }
+        }
+        for moved in motion::assigned(&self.conditions, |f| mesh.face_nodes(f)) {
+            m.fixed.extend(moved);
         }
         Ok(m)
     }
@@ -101,6 +107,12 @@ impl Results {
     /// 用 Abaqus 的名稱與編號整理的結果。
     pub fn frames(&self) -> Vec<fem_abaqus::Frame> {
         fem_abaqus::Frame::beam(&self.solution)
+    }
+
+    /// 節點的反力，不含反力矩。
+    pub fn reaction(&self, node: usize) -> P3 {
+        let r = &self.solution.reaction[node];
+        [r[0], r[1], r[2]]
     }
 
     /// 元素 `e` 第 `end` 端、斷面上 `x` 這一點的值。
@@ -374,6 +386,21 @@ mod tests {
         let (_, w, study) = bar(Kind::Force([10.0, 0.0, 0.0]), RIGHT);
         let m = study.beam_model(w.mesh.as_ref().unwrap()).unwrap();
         assert!(matches!(m.loads[..], [BeamLoad::Node { force: [10.0, ..], moment, .. }] if length(&moment) < 1e-9));
+    }
+
+    /// 指定端點往下 2 mm，需要的力要和樑理論一致。
+    #[test]
+    fn moving_the_end_needs_the_theoretical_force() {
+        let (_, mut w, study) = bar(Kind::Move([None, None, Some(-2.0)]), RIGHT);
+        w.solve(&study, &egui::Context::default()).unwrap();
+        while w.results.is_none() {
+            w.receive(100.0);
+            std::thread::yield_now();
+        }
+        let (mesh, r) = (w.mesh.as_ref().unwrap(), w.results.as_ref().unwrap());
+        let push = motion::Push::new(&study.conditions, |f| mesh.face_nodes(f)).unwrap();
+        let per_newton = 100f64.powi(3) / (3.0 * 210_000.0 * 20.0 * 1000.0 / 12.0) + 100.0 / (0.85 * 200.0 * 210_000.0 / 2.6);
+        assert!((push.force(|n| r.reaction(n)) * per_newton / 2.0 - 1.0).abs() < 0.01);
     }
 
     #[test]

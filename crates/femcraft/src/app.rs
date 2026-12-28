@@ -18,6 +18,7 @@ use crate::{
     file::Project,
     files::{self, Chosen, Inbox, Purpose},
     fonts,
+    motion::{self, Motion},
     nonlinear,
     scene::{Cut, PALETTE, Part, Scene},
     shell,
@@ -80,6 +81,8 @@ struct Results {
     range: [f64; 2],
     /// 非線性分析的 [最大位移, 載重比例]，和 `states` 對應。
     curve: Vec<[f64; 2]>,
+    /// 有指定位移時，每個狀態需要的力 N，和 `states` 對應。
+    pushed: Vec<f64>,
     /// 完整的結果，和 Abaqus 比對時要用積分點的值。
     outcome: Outcome,
 }
@@ -122,6 +125,7 @@ pub struct App {
     force: P3,
     /// 初速度，m/s。
     velocity: P3,
+    motion: Motion,
     message: String,
     /// 和 Abaqus 比對的說明。
     comparison: Option<String>,
@@ -164,6 +168,7 @@ impl App {
             pressure: 10.0,
             force: [0.0, 0.0, -1000.0],
             velocity: [0.0, 0.0, -1.0],
+            motion: Motion::default(),
             message: "開啟 STEP 檔，或從範例開始".into(),
             comparison: None,
             guard: guard::Guard::default(),
@@ -479,6 +484,15 @@ impl App {
                 self.open_tool(Tool::Contour);
             }
             self.message = answer;
+            let conditions = &self.study.conditions;
+            let force = if let (Some(r), Some(m)) = (&self.shell.results, &self.shell.mesh) {
+                motion::Push::new(conditions, |f| m.face_nodes(f)).map(|p| p.force(|n| r.reaction(n)))
+            } else if let (Some(r), Some(m)) = (&self.beam.results, &self.beam.mesh) {
+                motion::Push::new(conditions, |f| m.face_nodes(f)).map(|p| p.force(|n| r.reaction(n)))
+            } else {
+                None
+            };
+            self.message += &force.map(motion::describe).unwrap_or_default();
         }
         let Some(waiting) = &self.solving else { return };
         let answer = match waiting.try_recv() {
@@ -504,6 +518,8 @@ impl App {
                 self.comparison = None;
                 let largest_of = |s: &State| contour::range(&Field::Displacement.values(s))[1];
                 let mut curve = Vec::new();
+                let push = self.mesh.as_ref().and_then(|m| motion::Push::new(&self.study.conditions, |(p, f)| m.face_nodes(p, f)));
+                let mut pushed = Vec::new();
                 let (states, shown, largest) = match &outcome {
                     Outcome::Static(s) => {
                         let state = State { title: String::new(), displacement: s.displacement.clone(), nodal_stress: s.nodal_stress.clone(), ..State::default() };
@@ -513,13 +529,16 @@ impl App {
                         if hourglass > 0.05 {
                             self.message += &format!("。注意：沙漏能量佔 {:.0}%，網格太粗，請縮小元素", 100.0 * hourglass);
                         }
+                        if let Some(push) = &push {
+                            self.message += &motion::describe(push.force(|n| s.reaction[n]));
+                        }
                         self.message += nonlinear::too_large(largest, self.scene.diagonal());
                         (vec![state], 0, largest)
                     }
                     Outcome::Nonlinear(path) => {
                         let plastic = self.study.nonlinear.plastic;
                         let states: Vec<State> = path.increments.iter().map(|i| State {
-                            title: format!("載重 {:.1}%", 100.0 * i.load),
+                            title: nonlinear::title(i),
                             displacement: i.displacement.clone(),
                             nodal_stress: i.nodal_stress.clone(),
                             nodal_plastic: if plastic { i.nodal_plastic.clone() } else { Vec::new() },
@@ -527,8 +546,13 @@ impl App {
                         }).collect();
                         curve = states.iter().zip(&path.increments).map(|(s, i)| [largest_of(s), i.load]).collect();
                         let shown = self.study.nonlinear.first_shown(path, &curve);
-                        let largest = curve[shown][0];
+                        // 放開後可能完全彈回，要用變形最大的時候決定放大倍數。
+                        let largest = curve[..=shown].iter().map(|c| c[0]).fold(0.0, f64::max);
                         self.message = self.study.nonlinear.describe(path, &curve, self.scene.diagonal());
+                        if let Some(push) = &push {
+                            pushed = path.increments.iter().map(|i| push.force(|n| i.reaction[n])).collect();
+                            self.message += &motion::describe(pushed.iter().copied().fold(0.0, f64::max));
+                        }
                         self.message += &contact::describe(&states);
                         if self.study.touching() && path.end == End::Stuck {
                             self.message += "。也可能是零件開始滑開了，請固定會滑動的方向，或加大摩擦";
@@ -562,7 +586,7 @@ impl App {
                 let scale = if curve.is_empty() || !self.study.nonlinear.large || scale >= 5.0 { scale } else { 1.0 };
                 // 會撞在一起的零件放大後位置就不對了。
                 let scale = if self.study.moving() { 1.0 } else { scale };
-                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, only: None, scale, values: Vec::new(), range: [0.0; 2], curve, outcome };
+                let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, only: None, scale, values: Vec::new(), range: [0.0; 2], curve, pushed, outcome };
                 r.choose(Field::Mises);
                 self.results = Some(r);
                 self.open_tool(Tool::Contour);
@@ -1204,6 +1228,32 @@ mod tests {
         assert!(a.message.contains("步，每步"), "{}", a.message);
     }
 
+    /// 把端面壓下去再放手：要說明剩下多少變形和需要的力，並顯示放開後的樣子。
+    #[test]
+    fn pressing_and_letting_go_shows_what_is_left() {
+        let mut h = loaded();
+        let a = h.state_mut();
+        a.study.conditions[1].kind = Kind::Move([None, None, Some(-4.0)]);
+        let ctx = egui::Context::default();
+        a.solve(&ctx);
+        wait(a);
+        assert!(a.message.starts_with("計算完成，最大位移 4.") && a.message.contains("N 的力"), "{}", a.message);
+        a.study.nonlinear = nonlinear::Nonlinear { plastic: true, increments: 5, release: true, ..Default::default() };
+        a.solve(&ctx);
+        wait(a);
+        let r = a.results.as_ref().unwrap();
+        assert_eq!((r.states.len(), r.shown, r.states[10].title.as_str()), (11, 10, "完全放開"));
+        assert!(r.curve[10][0] > 0.5 && r.curve[10][0] < 0.9 * r.curve[5][0], "{:?}", r.curve);
+        assert!(r.pushed[5] > 100.0 && r.pushed[10].abs() < 1e-9 && r.pushed[7] < r.pushed[5], "{:?}", r.pushed);
+        assert!(a.message.contains("放開後剩下") && a.message.contains("N 的力"), "{}", a.message);
+        // 退回原位要往回拉。
+        a.study.nonlinear.back = true;
+        a.solve(&ctx);
+        wait(a);
+        let r = a.results.as_ref().unwrap();
+        assert!(r.pushed[10] < -100.0, "{:?}", r.pushed);
+    }
+
     /// 底座底面固定，方塊放在上面。
     pub(super) fn blocks(contact: bool) -> App {
         let mut a = beam().into_state();
@@ -1477,6 +1527,10 @@ mod tests {
         a.compare_abaqus(&path);
         assert!(a.comparison.as_ref().is_some_and(|t| t.starts_with("位移：最大差")), "{}", a.message);
         std::fs::remove_file(&path).unwrap();
+        a.study.conditions[1] = Condition { kind: Kind::Move([None, None, Some(-1.0)]), faces: vec![face(&a.scene, RIGHT)] };
+        a.solve(&egui::Context::default());
+        wait(a);
+        assert!(a.message.contains("最大位移 1.") && a.message.contains("N 的力"), "{}", a.message);
     }
 
 }

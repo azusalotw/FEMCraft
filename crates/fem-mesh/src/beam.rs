@@ -60,6 +60,11 @@ pub struct BeamMesh {
 }
 
 impl BeamMesh {
+    /// 面涵蓋的節點，端面只有一個。
+    pub fn face_nodes(&self, face: FaceId) -> Vec<usize> {
+        self.faces.get(&face).map_or(Vec::new(), |on| on.nodes.clone())
+    }
+
     /// 分成幾個不相連的部分。
     pub fn pieces(&self) -> usize {
         let mut links = Groups::new(self.nodes.len());
@@ -560,6 +565,8 @@ mod tests {
         near(end.area[0], 200.0, 1e-9);
         let top = on([50.0, 5.0, 20.0]);
         assert_eq!((top.nodes.len(), top.elements.len()), (11, 10));
+        assert_eq!(m.face_nodes((0, face_at(&b, [50.0, 5.0, 20.0]))), top.nodes);
+        assert!(m.face_nodes((9, 9)).is_empty());
         near(top.elements.iter().map(|e| e.1).sum(), 1.0, 1e-12);
         assert!(distance(top.centre, [50.0, 5.0, 20.0]) < 1e-9 && (top.area[2] - 1000.0).abs() < 1e-9 && (top.size - 1000.0).abs() < 1e-9);
         // 只涵蓋一段的面。

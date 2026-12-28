@@ -1,7 +1,7 @@
 //! 靜力分析的塑性與大變形：設定、進度、結果說明、載重–位移曲線。
 
 use eframe::egui::{self, Align2, Button, Color32, DragValue, FontId, Grid, Sense, Stroke, Ui, pos2, vec2};
-use fem_core::{End, Hardening, Path, Result, Trial};
+use fem_core::{End, Hardening, Increment, Path, Result, Trial};
 use serde::{Deserialize, Serialize};
 
 /// 兩個開關都沒開時就是線性分析。
@@ -12,12 +12,18 @@ pub struct Nonlinear {
     pub table: Vec<[f64; 2]>,
     pub large: bool,
     pub increments: usize,
+    /// 全部加完後再放開。
+    #[serde(default)]
+    pub release: bool,
+    /// 放開時，指定位移的面退回原位；否則是放手，不再施力。
+    #[serde(default)]
+    pub back: bool,
 }
 
 impl Default for Nonlinear {
     fn default() -> Self {
         // 一般結構鋼的大概數字。
-        Self { plastic: false, table: vec![[250.0, 0.0], [400.0, 0.2]], large: false, increments: 10 }
+        Self { plastic: false, table: vec![[250.0, 0.0], [400.0, 0.2]], large: false, increments: 10, release: false, back: false }
     }
 }
 
@@ -28,17 +34,24 @@ impl Nonlinear {
 
     pub fn settings(&self) -> Result<fem_core::Nonlinear> {
         let hardening = if self.plastic { Some(Hardening::new(self.table.clone())?) } else { None };
-        Ok(fem_core::Nonlinear { hardening, large: self.large, increments: self.increments })
+        Ok(fem_core::Nonlinear { hardening, large: self.large, increments: self.increments, release: self.release })
     }
 
     /// 先顯示哪一段載重的結果：通常是最後一段，但撐不住之後的位移沒有意義，要顯示之前的那一段。
     pub fn first_shown(&self, path: &Path, curve: &[[f64; 2]]) -> usize {
-        runaway(curve).filter(|_| self.plastic && path.end == End::Complete).unwrap_or(curve.len() - 1)
+        // 放開時載重和位移都往回走，只看加載的部分。
+        let loading = &curve[..=loaded(path, curve)];
+        let finished = matches!(path.end, End::Complete | End::Loose) || loading.len() < curve.len();
+        runaway(loading).filter(|_| self.plastic && finished).unwrap_or(curve.len() - 1)
     }
 
     /// 說明結果。`curve` 是載重–位移曲線，`diagonal` 是模型的大小。
     pub fn describe(&self, path: &Path, curve: &[[f64; 2]], diagonal: f64) -> String {
-        let (Some(last), Some(&[largest, _])) = (path.increments.last(), curve.last()) else { return String::new() };
+        let (Some(last), Some(&[left, _])) = (path.increments.last(), curve.last()) else { return String::new() };
+        // 加載時最大的位移；放開後看 `left`。
+        let top = loaded(path, curve);
+        let largest = curve[top][0];
+        let released = top + 1 < curve.len();
         let shown = self.first_shown(path, curve);
         if shown + 1 < curve.len() {
             let [largest, load] = curve[shown];
@@ -46,6 +59,9 @@ impl Nonlinear {
         }
         let percent = 100.0 * last.load;
         let mut out = match path.end {
+            End::Complete if released => format!("計算完成，全部加上時最大位移 {largest:.4} mm，放開後剩下 {left:.4} mm"),
+            End::Loose => format!("加到全部時最大位移 {largest:.4} mm，但放手後零件沒有足夠的支撐，或會自己彈開，算不出最後的樣子。請多固定幾個方向，或改選「退回原位」"),
+            _ if released => format!("加到全部時最大位移 {largest:.4} mm，但放開到剩 {percent:.1}% 時就算不下去，可能是零件開始滑動或分開。此時最大位移 {left:.4} mm"),
             End::Complete => format!("計算完成，最大位移 {largest:.4} mm"),
             End::Stuck if self.plastic => format!("只加到載重的 {percent:.1}%：再加就撐不住了，可能整個截面都已降伏。此時最大位移 {largest:.4} mm"),
             End::Stuck => format!("只加到載重的 {percent:.1}%：再加就找不到平衡，請增加段數或縮小元素。此時最大位移 {largest:.4} mm"),
@@ -58,7 +74,8 @@ impl Nonlinear {
                 out += "。注意：塑性應變超出表的最後一列，之後當作不再硬化";
             }
         }
-        let e = last.energy;
+        // 放開後幾乎沒有能量，比例沒有意義。
+        let e = path.increments.iter().rfind(|i| i.time <= 1.0).unwrap_or(last).energy;
         let hourglass = e.hourglass / (e.elastic + e.plastic + e.hourglass);
         if hourglass > 0.05 {
             out += &format!("。注意：沙漏能量佔 {:.0}%，網格太粗，請縮小元素", 100.0 * hourglass);
@@ -67,6 +84,22 @@ impl Nonlinear {
             out += too_large(largest, diagonal);
         }
         out
+    }
+}
+
+/// 曲線上哪一點是加載的最後，後面的都是放開。
+fn loaded(path: &Path, curve: &[[f64; 2]]) -> usize {
+    curve.len() - 1 - path.increments.iter().filter(|i| i.time > 1.0).count()
+}
+
+/// 每一段的標題。
+pub fn title(i: &Increment) -> String {
+    if i.time <= 1.0 {
+        format!("載重 {:.1}%", 100.0 * i.load)
+    } else if i.load == 0.0 {
+        "完全放開".into()
+    } else {
+        format!("放開，剩 {:.1}%", 100.0 * i.load)
     }
 }
 
@@ -96,8 +129,8 @@ pub fn plasticity(ui: &mut Ui, n: &mut Nonlinear) -> bool {
     before != *n
 }
 
-/// 靜力分析的設定：大變形與載重分段。`contact` 是有沒有設定接觸。有改動時回傳 `true`。
-pub fn settings(ui: &mut Ui, n: &mut Nonlinear, contact: bool) -> bool {
+/// 靜力分析的設定：大變形與載重分段。`contact` 是有沒有設定接觸，`moves` 是有沒有指定位移。有改動時回傳 `true`。
+pub fn settings(ui: &mut Ui, n: &mut Nonlinear, contact: bool, moves: bool) -> bool {
     let before = n.clone();
     ui.checkbox(&mut n.large, "大變形（NLGEOM）").on_hover_text(
         "沒勾時，用原本的形狀算平衡，只適合變形看不太出來的情況。\n勾選後，用變形後的形狀算，壓力會跟著表面轉向，也能發現細長零件突然彎折（挫曲）。\n適合：薄而長、彎很多、受壓的零件。");
@@ -108,8 +141,22 @@ pub fn settings(ui: &mut Ui, n: &mut Nonlinear, contact: bool) -> bool {
                 "變形和載重不成正比，所以要一段一段加，每段反覆修正到平衡。\n每一段都會存下結果，可以播放。算不出來時程式會自己再細分。");
             ui.label("段慢慢加上");
         });
+        release(ui, n, moves);
     }
     before != *n
+}
+
+/// 卸載的設定。
+fn release(ui: &mut Ui, n: &mut Nonlinear, moves: bool) {
+    ui.checkbox(&mut n.release, "加完後再放開（卸載）").on_hover_text(
+        "全部加上之後，再把壓力、合力慢慢減到 0，看零件彈回多少、剩下多少永久變形。\n有降伏的地方才會留下變形，所以要打開「會降伏（塑性）」。");
+    if n.release && moves {
+        ui.horizontal(|ui| {
+            ui.label("指定位移的面");
+            ui.selectable_value(&mut n.back, false, "放手").on_hover_text("不再推它，讓零件自己彈回來。要另外有固定的面撐住零件。");
+            ui.selectable_value(&mut n.back, true, "退回原位").on_hover_text("把面移回一開始的位置。\n適合當成模具的零件：先壓下去，再退開。");
+        });
+    }
 }
 
 fn table(ui: &mut Ui, rows: &mut Vec<[f64; 2]>) {
@@ -145,17 +192,25 @@ fn table(ui: &mut Ui, rows: &mut Vec<[f64; 2]>) {
 
 /// 計算中顯示的文字。
 pub fn progress(t: &Trial) -> String {
+    if t.target < t.done {
+        return format!("計算中… 正在放開，載重剩 {:.0}%，正在算 {:.0}%（第 {} 次修正）", 100.0 * t.done, 100.0 * t.target, t.iteration);
+    }
     format!("計算中… 已加到載重的 {:.0}%，正在算 {:.0}%（第 {} 次修正）", 100.0 * t.done, 100.0 * t.target, t.iteration)
 }
 
 /// 載重–位移曲線，`points` 是 [最大位移 mm, 載重比例]，`shown` 是目前顯示的一點。
-pub fn curve(ui: &mut Ui, points: &[[f64; 2]], shown: usize) {
+/// 有指定位移時載重比例沒有意義，`pushed` 是改畫的力（N），和 `points` 對應；沒有時是空的。
+pub fn curve(ui: &mut Ui, points: &[[f64; 2]], pushed: &[f64], shown: usize) {
+    let points: Vec<[f64; 2]> = points.iter().enumerate().map(|(i, p)| [p[0], pushed.get(i).copied().unwrap_or(p[1])]).collect();
     let widest = points.iter().map(|p| p[0]).fold(0.0, f64::max);
     let highest = points.iter().map(|p| p[1]).fold(0.0, f64::max);
-    if widest <= 0.0 || highest <= 0.0 {
+    // 往回拉時力是負的。
+    let lowest = points.iter().map(|p| p[1]).fold(0.0, f64::min);
+    if widest <= 0.0 || highest <= lowest {
         return;
     }
-    ui.label("載重–位移曲線").on_hover_text("直線表示還是彈性；線變平，表示加一點點力就會變形很多，快撐不住了。");
+    let amount = |v: f64| if pushed.is_empty() { format!("{:.0}%", 100.0 * v) } else { format!("{v:.0}") };
+    ui.label(if pushed.is_empty() { "載重–位移曲線" } else { "力–位移曲線 (N)" }).on_hover_text("直線表示還是彈性；線變平，表示加一點點力就會變形很多，快撐不住了。\n放開時會沿另一條線回來，最後停在永久變形的位置。");
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width().min(260.0), 130.0), Sense::hover());
     let plot = egui::Rect::from_min_max(rect.min + vec2(38.0, 8.0), rect.max - vec2(10.0, 32.0));
     let (painter, font, ink) = (ui.painter(), FontId::proportional(11.0), ui.visuals().text_color());
@@ -163,13 +218,13 @@ pub fn curve(ui: &mut Ui, points: &[[f64; 2]], shown: usize) {
     let axis = Stroke::new(1.0, Color32::from_gray(150));
     painter.line_segment([plot.left_top(), plot.left_bottom()], axis);
     painter.line_segment([plot.left_bottom(), plot.right_bottom()], axis);
-    painter.text(plot.left_top() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, format!("{:.0}%", 100.0 * highest), font.clone(), ink);
-    painter.text(plot.left_bottom() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, "0", font.clone(), ink);
+    painter.text(plot.left_top() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, amount(highest), font.clone(), ink);
+    painter.text(plot.left_bottom() - vec2(4.0, 0.0), Align2::RIGHT_CENTER, if lowest < 0.0 { amount(lowest) } else { "0".into() }, font.clone(), ink);
     painter.text(plot.right_bottom() + vec2(0.0, 3.0), Align2::RIGHT_TOP, format!("{widest:.3}"), font.clone(), ink);
     painter.text(plot.center_bottom() + vec2(0.0, 16.0), Align2::CENTER_TOP, "最大位移 (mm)", font, ink);
     let at = |p: &[f64; 2]| pos2(
         plot.left() + (p[0] / widest) as f32 * plot.width(),
-        plot.bottom() - (p[1] / highest) as f32 * plot.height(),
+        plot.bottom() - ((p[1] - lowest) / (highest - lowest)) as f32 * plot.height(),
     );
     let blue = Color32::from_rgb(30, 100, 180);
     painter.line(points.iter().map(at).collect(), Stroke::new(2.0, blue));
@@ -206,6 +261,7 @@ mod tests {
     fn path(end: End, load: f64, plastic: f64, hourglass: f64) -> Path {
         let increment = fem_core::Increment {
             load,
+            time: load,
             displacement: Vec::new(),
             reaction: Vec::new(),
             nodal_stress: Vec::new(),
@@ -219,9 +275,56 @@ mod tests {
         Path { increments: vec![increment], end, iterations: 1 }
     }
 
+    /// 加到全部，再放開到剩 `load`。
+    fn released(end: End, load: f64, plastic: f64) -> Path {
+        let mut p = path(end, 1.0, plastic, 0.0);
+        let mut last = p.increments[0].clone();
+        (last.load, last.time) = (load, 2.0 - load);
+        p.increments.insert(0, path(End::Complete, 0.0, 0.0, 0.0).increments.remove(0));
+        p.increments.push(last);
+        p
+    }
+
     const STRAIGHT: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.5], [2.0, 1.0]];
     /// 最後一段位移暴增。
     const FLAT: [[f64; 2]; 3] = [[0.0, 0.0], [1.0, 0.5], [90.0, 1.0]];
+
+    /// 放開後剩下 0.5。
+    const BACK: [[f64; 2]; 3] = [[0.0, 0.0], [2.0, 1.0], [0.5, 0.0]];
+
+    #[test]
+    fn describe_compares_before_and_after_the_release() {
+        let run = |p: Path| plastic().describe(&p, &BACK, 100.0);
+        assert_eq!(run(released(End::Complete, 0.0, 0.05)), "計算完成，全部加上時最大位移 2.0000 mm，放開後剩下 0.5000 mm，最大塑性應變 5.000%");
+        assert!(run(released(End::Stuck, 0.1, 0.05)).contains("放開到剩 10.0% 時就算不下去"));
+        let mut p = released(End::Loose, 0.0, 0.05);
+        p.increments.pop();
+        let text = plastic().describe(&p, &BACK[..2], 100.0);
+        assert!(text.starts_with("加到全部時最大位移 2.0000 mm，但放手後"), "{text}");
+        assert_eq!(plastic().first_shown(&released(End::Complete, 0.0, 0.05), &BACK), 2, "顯示放開後的樣子");
+    }
+
+    #[test]
+    fn loaded_and_title_separate_loading_from_release() {
+        let p = released(End::Complete, 0.25, 0.0);
+        assert_eq!((loaded(&p, &BACK), loaded(&path(End::Complete, 1.0, 0.0, 0.0), &STRAIGHT)), (1, 2));
+        assert_eq!(p.increments.iter().map(title).collect::<Vec<_>>(), ["載重 0.0%", "載重 100.0%", "放開，剩 25.0%"]);
+        assert_eq!(title(&released(End::Complete, 0.0, 0.0).increments[2]), "完全放開");
+    }
+
+    #[test]
+    fn release_asks_what_moved_faces_do() {
+        let mut h = panel([400.0, 200.0], |ui, (n, moves): &mut (Nonlinear, bool)| release(ui, n, *moves), (Nonlinear::default(), false));
+        h.run();
+        click(&mut h, "加完後再放開（卸載）");
+        assert!(h.state().0.release && h.query_by_label("放手").is_none(), "沒有指定位移就不用選");
+        h.state_mut().1 = true;
+        h.run();
+        click(&mut h, "退回原位");
+        assert!(h.state().0.back);
+        click(&mut h, "放手");
+        assert!(!h.state().0.back);
+    }
 
     fn plastic() -> Nonlinear {
         Nonlinear { plastic: true, ..Nonlinear::default() }
@@ -287,7 +390,7 @@ mod tests {
 
     #[test]
     fn settings_show_increments_when_needed() {
-        let mut h = panel([800.0, 600.0], |ui, (n, contact, changed): &mut (Nonlinear, bool, bool)| *changed |= settings(ui, n, *contact), (Nonlinear::default(), false, false));
+        let mut h = panel([800.0, 600.0], |ui, (n, contact, changed): &mut (Nonlinear, bool, bool)| *changed |= settings(ui, n, *contact, false), (Nonlinear::default(), false, false));
         h.run();
         assert!(h.query_by_label("段慢慢加上").is_none() && !h.state().2);
         click(&mut h, "大變形（NLGEOM）");
@@ -322,11 +425,13 @@ mod tests {
     fn progress_names_the_trial() {
         let t = Trial { done: 0.2, target: 0.3, iteration: 4 };
         assert_eq!(progress(&t), "計算中… 已加到載重的 20%，正在算 30%（第 4 次修正）");
+        let back = Trial { done: 0.7, target: 0.6, iteration: 1 };
+        assert_eq!(progress(&back), "計算中… 正在放開，載重剩 70%，正在算 60%（第 1 次修正）");
     }
 
     #[test]
     fn curve_labels_its_ends() {
-        let mut h = panel([800.0, 600.0], |ui, points: &mut Vec<[f64; 2]>| curve(ui, points, 1), STRAIGHT.to_vec());
+        let mut h = panel([800.0, 600.0], |ui, points: &mut Vec<[f64; 2]>| curve(ui, points, &[], 1), STRAIGHT.to_vec());
         h.run();
         h.get_by_label("載重–位移曲線");
         let text = painted(&h);
@@ -334,5 +439,15 @@ mod tests {
         *h.state_mut() = vec![[0.0, 0.0]];
         h.run();
         assert!(h.query_by_label("載重–位移曲線").is_none(), "還沒有位移就不畫");
+    }
+
+    /// 有指定位移時畫力，放開後往回拉的力是負的。
+    #[test]
+    fn curve_shows_forces_when_faces_are_moved() {
+        let mut h = panel([800.0, 600.0], |ui, points: &mut Vec<[f64; 2]>| curve(ui, points, &[0.0, 1500.0, -200.0], 1), BACK.to_vec());
+        h.run();
+        h.get_by_label("力–位移曲線 (N)");
+        let text = painted(&h);
+        assert!(["1500", "-200"].iter().all(|t| text.iter().any(|p| p == t)), "{text:?}");
     }
 }

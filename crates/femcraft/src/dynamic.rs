@@ -1,4 +1,4 @@
-//! 動態（explicit）分析的介面：選方法、填設定、說明結果、播放不同時刻。
+//! 動態（explicit）分析的介面：填設定、說明結果、播放不同時刻。
 
 use crate::contour::State;
 use eframe::egui::{self, Button, ComboBox, DragValue, Slider, Ui};
@@ -68,37 +68,30 @@ impl Dynamic {
     }
 }
 
-/// 方法與動態設定。有改動時回傳 `true`。
-pub fn settings(ui: &mut Ui, method: &mut Method, d: &mut Dynamic) -> bool {
-    let before = (*method, *d);
+/// 密度。有改動時回傳 `true`。
+pub fn density(ui: &mut Ui, d: &mut Dynamic) -> bool {
     ui.horizontal(|ui| {
-        ui.selectable_value(method, Method::Static, "靜力（implicit）").on_hover_text(
-            "找出受力平衡、完全靜止時的樣子。要解一次很大的聯立方程式，不需要密度和時間。\n適合：慢慢壓、掛重物、長期受力。");
-        ui.selectable_value(method, Method::Explicit, "動態（explicit）").on_hover_text(
-            "把時間切成很多小步，一步一步算出零件怎麼動。每一步很快，但步數常常上萬。\n適合：敲擊、突然受力、振動。");
+        // 面板的標題也是「密度」，所以這裡用符號。
+        let label = ui.label("ρ").id;
+        ui.add(DragValue::new(&mut d.density).speed(10.0).range(1e-3..=1e6).suffix(" kg/m³")).labelled_by(label)
+            .on_hover_text("鋼 7850、鋁 2700").changed()
+    }).inner
+}
+
+/// 動態分析的設定。有改動時回傳 `true`。
+pub fn settings(ui: &mut Ui, d: &mut Dynamic) -> bool {
+    let before = *d;
+    ui.horizontal(|ui| {
+        let label = ui.label("分析時間").id;
+        ui.add(DragValue::new(&mut d.duration).speed(0.05).range(1e-6..=1e6).max_decimals(6).suffix(" ms")).labelled_by(label)
+            .on_hover_text("從開始受力算起，要看多久。1 ms 是千分之一秒。\n時間越長、元素越小，步數越多，算得越久。\n不確定時先算短一點，看到振動不完整再加長。");
     });
-    ui.weak(match method {
-        Method::Static => "算受力後靜止下來的樣子",
-        Method::Explicit => "算受力後每一刻怎麼動",
-    });
-    if *method == Method::Explicit {
-        ui.horizontal(|ui| {
-            let label = ui.label("密度").id;
-            ui.add(DragValue::new(&mut d.density).speed(10.0).range(1e-3..=1e6).suffix(" kg/m³")).labelled_by(label)
-                .on_hover_text("越重動得越慢。鋼 7850、鋁 2700");
-        });
-        ui.horizontal(|ui| {
-            let label = ui.label("分析時間").id;
-            ui.add(DragValue::new(&mut d.duration).speed(0.05).range(1e-6..=1e6).max_decimals(6).suffix(" ms")).labelled_by(label)
-                .on_hover_text("從開始受力算起，要看多久。1 ms 是千分之一秒。\n時間越長、元素越小，步數越多，算得越久。\n不確定時先算短一點，看到振動不完整再加長。");
-        });
-        ComboBox::from_label("加力方式").selected_text(amplitude(d.gradual)).show_ui(ui, |ui| {
-            for gradual in [false, true] {
-                ui.selectable_value(&mut d.gradual, gradual, amplitude(gradual));
-            }
-        }).response.on_hover_text("瞬間加上：零件會來回振動，最大位移約是靜力的兩倍。\n慢慢加上：在整段分析時間內加到全部，時間夠長時結果接近靜力。");
-    }
-    before != (*method, *d)
+    ComboBox::from_label("加力方式").selected_text(amplitude(d.gradual)).show_ui(ui, |ui| {
+        for gradual in [false, true] {
+            ui.selectable_value(&mut d.gradual, gradual, amplitude(gradual));
+        }
+    }).response.on_hover_text("瞬間加上：零件會來回振動，最大位移約是靜力的兩倍。\n慢慢加上：在整段分析時間內加到全部，時間夠長時結果接近靜力。");
+    before != *d
 }
 
 fn amplitude(gradual: bool) -> &'static str {
@@ -214,20 +207,28 @@ mod tests {
     }
 
     #[test]
-    fn settings_show_time_only_for_explicit() {
-        let state = (Method::Static, Dynamic::default(), false);
-        let mut h = panel([800.0, 600.0], |ui, (method, d, changed): &mut (Method, Dynamic, bool)| *changed |= settings(ui, method, d), state);
+    fn settings_report_changes() {
+        let mut h = panel([800.0, 600.0], |ui, (d, changed): &mut (Dynamic, bool)| *changed |= settings(ui, d), (Dynamic::default(), false));
         h.run();
-        assert!(h.query_by_label("分析時間").is_none() && !h.state().2);
-        click(&mut h, "動態（explicit）");
-        assert_eq!((h.state().0, h.state().2), (Method::Explicit, true));
         assert!(h.query_all_by_label("分析時間").next().is_some());
-        h.state_mut().2 = false;
-        h.run();
-        assert!(!h.state().2, "沒有操作就沒有改動");
+        assert!(!h.state().1, "沒有操作就沒有改動");
         click(&mut h, "加力方式");
         click(&mut h, "慢慢加上");
-        assert!(h.state().1.gradual && h.state().2);
+        assert!(h.state().0.gradual && h.state().1);
+    }
+
+    #[test]
+    fn density_reports_changes() {
+        let mut h = panel([400.0, 200.0], |ui, (d, changed): &mut (Dynamic, bool)| *changed |= density(ui, d), (Dynamic::default(), false));
+        h.run();
+        assert!(!h.state().1);
+        let at = h.get_by_role_and_label(egui::Role::SpinButton, "ρ").rect().center();
+        h.drag_at(at);
+        h.run();
+        h.hover_at(at + egui::vec2(30.0, 0.0));
+        h.drop_at(at + egui::vec2(30.0, 0.0));
+        h.run();
+        assert!(h.state().0.density > 7850.0 && h.state().1);
     }
 
     #[test]

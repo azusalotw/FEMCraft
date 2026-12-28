@@ -1,7 +1,12 @@
-//! 主視窗：左邊依序是模型、切割、網格、條件、分析，中間是 3D 畫面。
+//! 主視窗：上方是分類的工具列，左邊是模型樹與目前工具的設定，中間是 3D 畫面。
 
 mod guard;
+mod panel;
 mod partition;
+mod ribbon;
+mod tool;
+mod tree;
+mod view;
 
 use crate::{
     abaqus,
@@ -9,20 +14,22 @@ use crate::{
     camera::Camera,
     contact,
     contour::{self, Field, State},
-    dynamic::{self, Method, Player},
+    dynamic::{self, Player},
     file::Project,
     files::{self, Chosen, Inbox, Purpose},
     fonts,
     nonlinear,
     scene::{Cut, PALETTE, Part, Scene},
     shell,
-    study::{self, Condition, Element, Kind, Outcome, Study, Update},
+    study::{self, Element, Outcome, Study, Update},
+    theme,
     viewport::{self, Drawing},
 };
-use eframe::egui::{self, Align2, Button, Color32, CollapsingHeader, ComboBox, DragValue, FontId, Pos2, Rect, RichText, Sense, Ui, pos2, vec2};
+use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Ui, pos2, vec2};
 use fem_core::{ElementType, End, P3};
 use fem_geom::{CutPlane, FaceKind};
 use fem_mesh::{HexMesh, Seeds};
+use tool::{Tab, Tool};
 use std::{path::{Path, PathBuf}, sync::{Arc, mpsc::{Receiver, TryRecvError}}};
 
 const SAMPLES: &[(&str, &str)] = &[
@@ -99,6 +106,8 @@ pub struct App {
     /// 切割平面垂直於哪個軸，以及位置（mm）。
     axis: usize,
     offset: f64,
+    /// 目前的工具，決定顯示哪一頁和哪個設定面板。
+    tool: Tool,
     pick: Pick,
     seeds: Seeds,
     /// 要指定給選取邊的份數。
@@ -123,6 +132,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         fonts::install(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
         cc.egui_ctx.set_theme(egui::Theme::Light);
         if let Some(rs) = &cc.wgpu_render_state {
             viewport::install(rs);
@@ -143,6 +153,7 @@ impl App {
             dirty: false,
             axis: 0,
             offset: 0.0,
+            tool: Tool::CutPlane,
             pick: Pick::Face,
             seeds: Seeds::size(5.0),
             count: 4,
@@ -275,8 +286,9 @@ impl App {
         };
         match abaqus::compare(&ours, file) {
             Ok(text) => {
-                self.message = "比對完成，結果列在左邊「和 Abaqus 對照」".into();
                 self.comparison = Some(text);
+                self.open_tool(Tool::Compare);
+                self.message = "比對完成，結果列在左邊".into();
             }
             Err(e) => self.message = e,
         }
@@ -300,6 +312,7 @@ impl App {
     // 上游一改，下游就作廢：幾何 → 網格 → 結果。
 
     fn model_replaced(&mut self) {
+        self.open_tool(Tool::CutPlane);
         self.geometry_changed();
         if let Some(b) = self.scene.bounds() {
             self.camera.fit(b);
@@ -312,8 +325,13 @@ impl App {
         self.seeds.edges.clear();
         self.shell.plates = None;
         self.beam.members = None;
-        self.pick = Pick::Face;
+        // 切割後可以接著再點，不必重按工具；線切完就沒有了，要換回一般的切割。
+        if self.tool.tab() == Tab::Model && self.blocked(tool::Item::Tool(self.tool)).is_some() {
+            self.tool = Tool::CutPlane;
+        }
+        self.pick = self.tool.pick();
         self.mesh_outdated();
+        self.find_shapes();
         self.show(View::Geometry);
     }
 
@@ -458,7 +476,7 @@ impl App {
         let diagonal = self.scene.diagonal();
         if let Some(answer) = self.shell.receive(diagonal).or_else(|| self.beam.receive(diagonal)) {
             if self.solved() {
-                self.show(View::Result);
+                self.open_tool(Tool::Contour);
             }
             self.message = answer;
         }
@@ -547,7 +565,7 @@ impl App {
                 let mut r = Results { states, shown, player: Player::default(), field: Field::Mises, only: None, scale, values: Vec::new(), range: [0.0; 2], curve, outcome };
                 r.choose(Field::Mises);
                 self.results = Some(r);
-                self.show(View::Result);
+                self.open_tool(Tool::Contour);
             }
             Err(e) => self.message = e.to_string(),
         }
@@ -576,383 +594,9 @@ impl App {
         self.drawing = Arc::new(d);
     }
 
-    fn tools(&mut self, ui: &mut Ui) {
-        ui.add_space(4.0);
-        let save_key = ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::S));
-        ui.horizontal(|ui| {
-            if ui.button("開啟…").on_hover_text("STEP 檔或 FEMCraft 專案").clicked() {
-                self.ask_file(Purpose::Open, ui.ctx());
-            }
-            let ready = !self.scene.parts.is_empty();
-            if ui.add_enabled(ready, Button::new("存檔")).clicked() || (ready && save_key) {
-                self.save_somewhere();
-            }
-            // 瀏覽器每次存檔都是下載新的檔案，沒有另存的分別。
-            if !cfg!(target_arch = "wasm32") && ui.add_enabled(ready, Button::new("另存…")).clicked() {
-                self.save_as();
-            }
-            ui.menu_button("範例", |ui| {
-                for (name, step) in SAMPLES {
-                    if ui.button(*name).clicked() {
-                        self.replace(guard::Next::Sample(name, step));
-                        ui.close();
-                    }
-                }
-            });
-        });
-        ui.separator();
-        egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-            if self.scene.parts.is_empty() {
-                ui.weak("還沒有模型");
-                return;
-            }
-            CollapsingHeader::new("1. 切割").default_open(true).show(ui, |ui| self.cut_tools(ui));
-            CollapsingHeader::new("2. 網格").default_open(true).show(ui, |ui| self.mesh_tools(ui));
-            CollapsingHeader::new("3. 拘束與載重").default_open(true).show(ui, |ui| self.condition_tools(ui));
-            CollapsingHeader::new("4. 分析").default_open(true).show(ui, |ui| self.solve_tools(ui));
-            CollapsingHeader::new("和 Abaqus 對照").default_open(true).show(ui, |ui| self.abaqus_tools(ui));
-        });
-    }
-
-    fn cut_tools(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            ui.label("垂直於");
-            for (i, name) in ["X", "Y", "Z"].iter().enumerate() {
-                if ui.selectable_value(&mut self.axis, i, *name).clicked()
-                    && let Some(b) = self.scene.bounds()
-                {
-                    self.offset = middle(b, i);
-                }
-            }
-            ui.add(DragValue::new(&mut self.offset).speed(0.5).suffix(" mm"));
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui.button("在此切割").clicked() {
-                let unit: P3 = std::array::from_fn(|i| f64::from(i == self.axis));
-                self.cut(Cut::Plane { origin: unit.map(|u| u * self.offset), normal: unit });
-            }
-            let picking = matches!(self.pick, Pick::Vertex(_));
-            if ui.selectable_label(picking, "點三個頂點切割").clicked() {
-                self.pick = if picking { Pick::Face } else { Pick::Vertex(Vec::new()) };
-                if !picking {
-                    self.show(View::Geometry);
-                    self.message = "請在畫面上點三個頂點".into();
-                }
-            }
-            let cut = self.scene.cut_along_selection();
-            if ui.add_enabled(cut.is_some(), Button::new("沿選取的面切割"))
-                .on_hover_text("把選取的平面、圓柱面或圓錐面延伸出去切割")
-                .on_disabled_hover_text("先在畫面上點一個平面、圓柱面或圓錐面").clicked()
-                && let Some(cut) = cut
-            {
-                self.cut(cut);
-            }
-            if ui.add_enabled(self.scene.can_undo(), Button::new("復原切割")).clicked() {
-                let old = self.scene.parts.clone();
-                if matches!(self.scene.cuts.last(), Some(Cut::EdgePoint { .. })) {
-                    self.scene.undo();
-                    self.points_changed();
-                } else {
-                    self.scene.undo();
-                    self.carry_conditions(&old);
-                    self.geometry_changed();
-                }
-                self.message = "已復原".into();
-            }
-        });
-        self.partition_tools(ui);
-        for (i, p) in self.scene.parts.iter().enumerate() {
-            let mut label = RichText::new(format!("第 {} 塊：{:.1} mm³", i + 1, p.volume));
-            if self.scene.selection.iter().any(|s| s.id.0 == i) {
-                label = label.strong();
-            }
-            ui.label(label);
-            let warning = |text: String| RichText::new(text).color(Color32::from_rgb(176, 72, 16));
-            if matches!(self.study.element, Element::Solid(_)) && let Err(why) = &p.meshable {
-                ui.label(warning(format!("　要再切割：{why}")));
-            }
-            if self.study.element == Element::B31 && let Some((text, good)) = self.beam.describe(i) {
-                let text = format!("　{text}");
-                ui.label(if good { RichText::new(text) } else { warning(text) });
-            }
-        }
-    }
-
-    fn mesh_tools(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let label = ui.label("元素大小").id;
-            ui.add(DragValue::new(&mut self.seeds.size).speed(0.1).range(1e-3..=1e6).suffix(" mm")).labelled_by(label);
-        });
-        ui.horizontal(|ui| {
-            let label = ui.label("元素").id;
-            let before = self.study.element;
-            ComboBox::from_id_salt("element").selected_text(before.name()).height(400.0).show_ui(ui, |ui| {
-                for e in Element::ALL {
-                    ui.selectable_value(&mut self.study.element, e, format!("{}：{}", e.name(), e.about()));
-                }
-            }).response.on_hover_text(before.about()).labelled_by(label);
-            if self.study.element != before {
-                // 兩種六面體共用網格，其他都要重切。
-                if self.study.element.linear_only() || before.linear_only() {
-                    self.mesh_outdated();
-                }
-                self.study_changed();
-                self.dirty = true;
-            }
-        });
-        if self.study.element == Element::B31 {
-            self.beam.find_members(self.scene.parts.iter().map(|p| &p.solid));
-        }
-        let (shell, free) = (self.study.element.is_shell(), self.study.element == Element::S3R);
-        if shell {
-            if self.study.shell.middle && self.shell.plates.is_none() {
-                self.shell.find_plates(&self.scene.parts.iter().map(|p| &p.solid).collect::<Vec<_>>());
-                self.dirty = true;
-            }
-            match self.study.shell.tools(ui, &mut self.scene, self.shell.plates.as_ref(), free) {
-                Some(shell::Changed::Faces) => {
-                    self.mesh_outdated();
-                    self.dirty = true;
-                }
-                Some(shell::Changed::Section) => {
-                    self.study_changed();
-                    self.dirty = true;
-                }
-                None => {}
-            }
-        }
-        if !self.study.element.linear_only() && self.scene.is_assembly() {
-            match contact::settings(ui, &mut self.study.contact) {
-                Some(contact::Changed::Mesh) => self.mesh_outdated(),
-                Some(contact::Changed::Friction) => self.study_changed(),
-                None => {}
-            }
-        }
-        ui.horizontal(|ui| {
-            let picking = matches!(self.pick, Pick::Edge(_));
-            if ui.selectable_label(picking, "選邊指定份數").on_hover_text("對面平行的邊、相鄰塊共用的邊會跟著一樣").clicked() {
-                self.pick = if picking { Pick::Face } else { Pick::Edge(Vec::new()) };
-                if !picking {
-                    self.show(View::Geometry);
-                    self.message = "請在畫面上點一條邊（⌘ 或 Ctrl 可選多條）".into();
-                }
-            }
-            if let Pick::Edge(edges) = &mut self.pick {
-                let label = ui.label("份數").id;
-                ui.add(DragValue::new(&mut self.count).range(1..=1000)).labelled_by(label);
-                if ui.add_enabled(!edges.is_empty(), Button::new("設定")).clicked() {
-                    self.message = format!("{} 條邊各切 {} 份，請重新切網格", edges.len(), self.count);
-                    self.seeds.edges.extend(edges.drain(..).map(|e| (e, self.count)));
-                }
-            }
-        });
-        if !self.seeds.edges.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(format!("已指定 {} 條邊", self.seeds.edges.len()));
-                if ui.small_button("清除").clicked() {
-                    self.seeds.edges.clear();
-                }
-            });
-        }
-        let (ready, why) = if self.study.element.is_tet() {
-            (true, "")
-        } else if self.study.element == Element::B31 {
-            (self.beam.ready(), "上面標示的塊不能用樑，請切開或改用其他元素")
-        } else if shell {
-            (self.study.shell.ready(&self.scene, self.shell.plates.as_ref(), free), if self.study.shell.middle { "這個零件還不能自動抽中面" } else { "先指定殼面；標示的面要再切割" })
-        } else {
-            (self.scene.parts.iter().all(|p| p.meshable.is_ok()), "上面標示的塊要先再切割")
-        };
-        if ui.add_enabled(ready, Button::new("切網格")).on_disabled_hover_text(why).clicked() {
-            self.build_mesh();
-        }
-    }
-
-    fn condition_tools(&mut self, ui: &mut Ui) {
-        let n = self.scene.selection.len();
-        ui.weak(if n == 0 { "先點選面（⌘ 或 Ctrl 可選多個）".into() } else { format!("已選 {n} 個面") });
-        let turns = self.study.element.turns();
-        if self.study.element == Element::B31 {
-            ui.weak("端面的條件作用在桿件的端點，側面的條件分布在那一段");
-        } else if turns {
-            ui.weak("沒有切網格的面（例如端面），條件會作用在它和殼面的交線上");
-        }
-        let mut new = None;
-        ui.add_enabled_ui(n > 0, |ui| {
-            ui.horizontal(|ui| {
-                for (on, name) in self.fix.iter_mut().zip(["X 向", "Y 向", "Z 向"]) {
-                    ui.checkbox(on, name);
-                }
-                if turns {
-                    ui.checkbox(&mut self.clamp, "轉角").on_hover_text("勾選是固定端，不勾是鉸接");
-                }
-                let clamp = turns && self.clamp;
-                if ui.add_enabled(clamp || self.fix.contains(&true), Button::new("固定")).clicked() {
-                    new = Some(if clamp { Kind::Clamp(self.fix) } else { Kind::Fix(self.fix) });
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add(DragValue::new(&mut self.pressure).suffix(" MPa"));
-                if ui.button("加壓力").clicked() {
-                    new = Some(Kind::Pressure(self.pressure));
-                }
-            });
-            ui.horizontal(|ui| {
-                for (c, name) in self.force.iter_mut().zip(["Fx", "Fy", "Fz"]) {
-                    let label = ui.label(name).id;
-                    ui.add(DragValue::new(c).speed(10.0)).labelled_by(label);
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.label("N，平均分布在選取的面");
-                if ui.button("加合力").clicked() {
-                    new = Some(Kind::Force(self.force));
-                }
-            });
-            if !self.study.element.linear_only() && self.study.method == Method::Explicit {
-                ui.horizontal(|ui| {
-                    for (c, name) in self.velocity.iter_mut().zip(["Vx", "Vy", "Vz"]) {
-                        let label = ui.label(name).id;
-                        ui.add(DragValue::new(c).speed(0.1)).labelled_by(label);
-                    }
-                });
-                ui.horizontal(|ui| {
-                    ui.label("m/s，作用在整個零件");
-                    if ui.button("加初速度").on_hover_text("分析開始時零件已經在動，用來模擬碰撞或掉落").clicked() {
-                        new = Some(Kind::Velocity(self.velocity));
-                    }
-                });
-            }
-        });
-        if let Some(kind) = new {
-            let faces = self.scene.selection.drain(..).map(|s| s.id).collect();
-            self.study.conditions.push(Condition { kind, faces });
-            self.study_changed();
-            self.dirty = true;
-        }
-        let mut remove = None;
-        for (i, c) in self.study.conditions.iter().enumerate() {
-            ui.horizontal(|ui| {
-                if ui.small_button("刪除").clicked() {
-                    remove = Some(i);
-                }
-                ui.label(c.describe());
-            });
-        }
-        if let Some(i) = remove {
-            self.study.conditions.remove(i);
-            self.study_changed();
-        }
-    }
-
-    fn solve_tools(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let label = ui.label("E").id;
-            let e = ui.add(DragValue::new(&mut self.study.e).speed(100.0).suffix(" MPa")).labelled_by(label);
-            let label = ui.label("ν").id;
-            let nu = ui.add(DragValue::new(&mut self.study.nu).speed(0.005).range(0.0..=0.4999).max_decimals(4)).labelled_by(label);
-            if e.changed() || nu.changed() {
-                self.study_changed();
-            }
-        });
-        let mut wrong = None;
-        if self.study.element.linear_only() {
-            ui.weak(format!("{} 目前只能做線性靜力分析", self.study.element.name()));
-        } else {
-            let mut changed = dynamic::settings(ui, &mut self.study.method, &mut self.study.dynamic);
-            if self.study.method == Method::Static {
-                changed |= nonlinear::settings(ui, &mut self.study.nonlinear, self.study.contact.on);
-            }
-            if changed {
-                self.study_changed();
-            }
-            // 說明很長，放在按鈕旁邊會擠不下。
-            wrong = self.study.analysis().err();
-            if let Some(e) = &wrong {
-                ui.label(RichText::new(e.to_string()).color(Color32::from_rgb(176, 72, 16)));
-            }
-        }
-        let missing = if !self.meshed() {
-            Some("還沒切網格")
-        } else {
-            self.study.missing()
-        };
-        let solving = self.solving.is_some() || self.shell.solving.is_some() || self.beam.solving.is_some();
-        ui.horizontal(|ui| {
-            if ui.add_enabled(missing.is_none() && wrong.is_none() && !solving, Button::new("開始分析")).clicked() {
-                self.solve(ui.ctx());
-            }
-            if solving {
-                ui.spinner();
-                let stoppable = self.study.method == Method::Explicit || self.study.iterates();
-                if self.solving.is_some() && stoppable && ui.button("停止").clicked() {
-                    self.solving = None;
-                    self.message = "已停止計算".into();
-                }
-            } else if let Some(why) = missing {
-                ui.weak(why);
-            }
-        });
-        self.dirty |= self.shell.result_tools(ui, self.study.shell.middle);
-        self.dirty |= self.beam.result_tools(ui);
-        if let Some(r) = &mut self.results {
-            let mut field = r.field;
-            ComboBox::from_label("顯示").height(400.0).selected_text(field.name()).show_ui(ui, |ui| {
-                for f in Field::ALL.into_iter().filter(|f| f.available(&r.states[r.shown])) {
-                    ui.selectable_value(&mut field, f, f.name());
-                }
-            });
-            if field != r.field {
-                r.choose(field);
-                self.dirty = true;
-            }
-            if self.study.touching() {
-                let name = |b: Option<usize>| b.map_or("全部".into(), |b| format!("只看第 {} 個", b + 1));
-                let before = r.only;
-                ComboBox::from_label("零件").selected_text(name(r.only)).show_ui(ui, |ui| {
-                    let bodies = self.scene.bodies().into_iter().max().map_or(0, |b| b + 1);
-                    for b in std::iter::once(None).chain((0..bodies).map(Some)) {
-                        ui.selectable_value(&mut r.only, b, name(b));
-                    }
-                }).response.on_hover_text("藏起其他零件，才看得到夾在中間的接觸面");
-                self.dirty |= r.only != before;
-            }
-            ui.horizontal(|ui| {
-                ui.label("變形放大");
-                self.dirty |= ui.add(DragValue::new(&mut r.scale).range(0.0..=1e9).prefix("×")).changed();
-            });
-            if self.study.touching() && r.scale != 1.0 {
-                ui.weak("放大後零件可能看起來重疊或分開，要看真正的位置請設為 1");
-            }
-            if !r.curve.is_empty() {
-                nonlinear::curve(ui, &r.curve, r.shown);
-            }
-        }
-    }
-
-    fn abaqus_tools(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
-            let meshed = self.meshed();
-            if ui.add_enabled(meshed, Button::new("匯出 .inp…"))
-                .on_hover_text("網格、材料、拘束與載重都和這裡相同").on_disabled_hover_text("還沒切網格").clicked()
-                && let Some(path) = files::ask_where("Abaqus 輸入檔", "inp", format!("{}.inp", abaqus::job_name(&self.name)))
-            {
-                self.export_abaqus(&path);
-            }
-            let solved = self.solved();
-            if ui.add_enabled(solved, Button::new("比對結果…"))
-                .on_hover_text("選 Abaqus 算完的 .dat，或用 odb_to_csv.py 轉出的 .csv").on_disabled_hover_text("先在這裡算完").clicked()
-            {
-                self.ask_file(Purpose::Compare, ui.ctx());
-            }
-        });
-        if let Some(text) = &self.comparison {
-            ui.add(egui::Label::new(text).wrap());
-        }
-    }
-
     fn viewport(&mut self, ui: &mut Ui) {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Canvas, true, "3D 畫面"));
         if rect.width() < 1.0 || rect.height() < 1.0 {
             return;
         }
@@ -975,7 +619,8 @@ impl App {
             let [x, y, _] = camera.project(p, aspect);
             pos2(rect.left() + ((x + 1.0) * 0.5 * w) as f32, rect.top() + ((1.0 - y) * 0.5 * h) as f32)
         };
-        if response.clicked()
+        // 看結果時點一下不選面，否則會跳回幾何畫面。
+        if response.clicked() && self.tool.tab() != Tab::Result
             && let Some(p) = response.interact_pointer_pos()
         {
             // 選的一律是幾何，所以在網格或結果畫面點選時先切回幾何。
@@ -998,6 +643,9 @@ impl App {
             self.redraw();
         }
         viewport::paint(ui.painter(), rect, self.drawing.clone(), camera.view_proj(aspect), camera.axes()[2]);
+        if self.tool == Tool::CutPlane && self.view == View::Geometry {
+            self.paint_plane(ui.painter(), &to_screen);
+        }
         let accent = Color32::from_rgb(230, 80, 20);
         match &self.pick {
             Pick::Face => {}
@@ -1029,22 +677,8 @@ impl App {
                 legend(ui, rect, r.field.name(), r.range);
             }
         }
-        self.view_buttons(ui, rect);
-    }
-
-    fn view_buttons(&mut self, ui: &mut Ui, rect: Rect) {
-        let area = Rect::from_min_size(rect.right_top() + vec2(-190.0, 8.0), vec2(182.0, 24.0));
-        ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
-            for (view, name, ready) in [
-                (View::Result, "結果", self.solved()),
-                (View::Mesh, "網格", self.meshed()),
-                (View::Geometry, "幾何", true),
-            ] {
-                if ui.add_enabled(ready, Button::selectable(self.view == view, name)).clicked() {
-                    self.show(view);
-                }
-            }
-        });
+        self.view_tools(ui, rect);
+        view::triad(ui.painter(), rect, self.camera.axes());
     }
 
     fn pick_vertex(&mut self, at: Pos2, to_screen: &impl Fn(P3) -> Pos2) {
@@ -1186,13 +820,24 @@ impl eframe::App for App {
         #[cfg(target_arch = "wasm32")]
         crate::web::announce(&self.message);
         self.guard_window(ui.ctx());
-        egui::Panel::left("tools").default_size(280.0).show(ui, |ui| self.tools(ui));
+        self.find_shapes();
+        egui::Panel::top("bar").frame(ribbon::bar_frame()).show_separator_line(false).show(ui, |ui| {
+            self.top_bar(ui);
+            self.tabs(ui);
+        });
+        egui::Panel::top("ribbon").frame(ribbon::ribbon_frame()).show(ui, |ui| self.ribbon(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
                 ui.weak("拖曳：旋轉　Shift+拖曳：平移　捲動：縮放");
                 // 說明太長時換行，不要蓋到右邊的字。
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| ui.add(egui::Label::new(&self.message).wrap()));
             });
+        });
+        egui::Panel::left("side").default_size(300.0).size_range(220.0..=520.0).show(ui, |ui| {
+            // 高度固定，換工具時上下兩塊才不會跳動；中間的線可以拖。
+            let height = ui.available_height();
+            egui::Panel::top("tree").resizable(true).default_size(0.5 * height).size_range(90.0..=(height - 120.0).max(91.0)).show(ui, |ui| self.tree(ui));
+            egui::CentralPanel::default_margins().show(ui, |ui| self.panel(ui));
         });
         if self.view == View::Result
             && let Some(r) = &mut self.results
@@ -1205,7 +850,7 @@ impl eframe::App for App {
                 }
             });
         }
-        egui::CentralPanel::no_frame().show(ui, |ui| self.viewport(ui));
+        egui::CentralPanel::no_frame().show(ui, |ui| if self.scene.parts.is_empty() { self.welcome(ui) } else { self.viewport(ui) });
     }
 }
 
@@ -1222,19 +867,19 @@ fn too_many(nodes: usize, size: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testing::{BEAM, BLOCKS, click, face, painted, panel, window};
-    use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
+    use crate::{dynamic::Method, study::{Condition, Kind}, testing::{BEAM, BLOCKS, click, face, painted, panel, window}};
+    use egui_kittest::{Harness, kittest::Queryable};
     use fem_core::Error;
     use std::sync::mpsc::channel;
 
-    type Window = Harness<'static, App>;
+    pub(super) type Window = Harness<'static, App>;
 
-    const TOP: P3 = [50.0, 10.0, 10.0];
-    const LEFT: P3 = [0.0, 10.0, 5.0];
-    const RIGHT: P3 = [100.0, 10.0, 5.0];
+    pub(super) const TOP: P3 = [50.0, 10.0, 10.0];
+    pub(super) const LEFT: P3 = [0.0, 10.0, 5.0];
+    pub(super) const RIGHT: P3 = [100.0, 10.0, 5.0];
 
     /// 載入 100×20×10 的方樑。
-    fn beam() -> Window {
+    pub(super) fn beam() -> Window {
         let mut h = window();
         h.state_mut().import("方樑", BEAM);
         h.run();
@@ -1242,7 +887,7 @@ mod tests {
     }
 
     /// 左端固定、右端受力，元素大小 5。
-    fn loaded() -> Window {
+    pub(super) fn loaded() -> Window {
         let mut h = beam();
         let a = h.state_mut();
         a.seeds.size = 5.0;
@@ -1256,14 +901,14 @@ mod tests {
         h
     }
 
-    fn wait(a: &mut App) {
+    pub(super) fn wait(a: &mut App) {
         while a.solving.is_some() || a.shell.solving.is_some() || a.beam.solving.is_some() {
             a.receive();
             std::thread::yield_now();
         }
     }
 
-    fn solved() -> Window {
+    pub(super) fn solved() -> Window {
         let mut h = loaded();
         h.state_mut().solve(&egui::Context::default());
         wait(h.state_mut());
@@ -1272,25 +917,18 @@ mod tests {
     }
 
     /// 在工具列外單獨顯示一部分介面，不會捲到看不見。
-    fn only(app: App, show: impl FnMut(&mut Ui, &mut App) + 'static) -> Window {
-        let mut h = panel([400.0, 900.0], show, app);
+    pub(super) fn only(app: App, show: impl FnMut(&mut Ui, &mut App) + 'static) -> Window {
+        let mut h = panel([700.0, 900.0], show, app);
         h.run();
         h
     }
 
-    /// 從選單換元素。
-    fn choose(h: &mut Window, element: Element) {
-        h.get_by_role(egui::accesskit::Role::ComboBox).click();
-        h.run();
-        click(h, &format!("{}：{}", element.name(), element.about()));
-    }
-
-    fn select(a: &mut App, at: P3) {
+    pub(super) fn select(a: &mut App, at: P3) {
         let id = face(&a.scene, at);
         a.scene.selection = vec![crate::scene::Selection { id, point: at, normal: [0.0, 0.0, 1.0] }];
     }
 
-    fn x(at: f64) -> Cut {
+    pub(super) fn x(at: f64) -> Cut {
         Cut::Plane { origin: [at, 0.0, 0.0], normal: [1.0, 0.0, 0.0] }
     }
 
@@ -1567,7 +1205,7 @@ mod tests {
     }
 
     /// 底座底面固定，方塊放在上面。
-    fn blocks(contact: bool) -> App {
+    pub(super) fn blocks(contact: bool) -> App {
         let mut a = beam().into_state();
         a.import("blocks", BLOCKS);
         a.seeds.size = 10.0;
@@ -1651,211 +1289,9 @@ mod tests {
     }
 
     #[test]
-    fn tools_load_samples_and_list_the_steps() {
-        let mut h = only(window().into_state(), |ui, a| a.tools(ui));
-        h.get_by_label("還沒有模型");
-        click(&mut h, "範例");
-        click(&mut h, "方樑");
-        assert_eq!(h.state().name, "方樑");
-        ["1. 切割", "2. 網格", "3. 拘束與載重", "4. 分析"].iter().for_each(|t| { h.get_by_label(t); });
-    }
-
-    #[test]
-    fn cut_tools_cut_and_undo() {
-        let mut h = only(beam().into_state(), |ui, a| a.cut_tools(ui));
-        click(&mut h, "Y");
-        assert_eq!((h.state().axis, h.state().offset), (1, 10.0));
-        click(&mut h, "在此切割");
-        assert_eq!(h.state().scene.parts.len(), 2);
-        h.get_by_label("第 2 塊：10000.0 mm³");
-        click(&mut h, "復原切割");
-        assert_eq!((h.state().scene.parts.len(), h.state().message.as_str()), (1, "已復原"));
-        click(&mut h, "點三個頂點切割");
-        assert!(h.state().pick == Pick::Vertex(Vec::new()));
-        click(&mut h, "點三個頂點切割");
-        assert!(h.state().pick == Pick::Face);
-        let a = h.state_mut();
-        a.cut(x(40.0));
-        a.scene.undo();
-        select(a, TOP);
-        a.scene.selection[0].point = [50.0, 10.0, 4.0];
-        h.run();
-        click(&mut h, "沿選取的面切割");
-        assert_eq!(h.state().scene.parts.len(), 2);
-    }
-
-    #[test]
-    fn mesh_tools_seed_edges_and_mesh() {
-        let mut h = only(beam().into_state(), |ui, a| a.mesh_tools(ui));
-        h.state_mut().seeds.size = 5.0;
-        click(&mut h, "選邊指定份數");
-        assert!(h.state().pick == Pick::Edge(Vec::new()));
-        h.state_mut().pick = Pick::Edge(vec![(0, 0)]);
-        h.run();
-        click(&mut h, "設定");
-        assert_eq!(h.state().seeds.edges, [((0, 0), 4)].into());
-        click(&mut h, "清除");
-        assert!(h.state().seeds.edges.is_empty());
-        click(&mut h, "切網格");
-        assert!(h.state().mesh.is_some());
-        choose(&mut h, Element::S4R);
-        assert!(h.state().study.element == Element::S4R && h.state().mesh.is_none(), "換成殼要重切");
-        h.get_by_label("已指定 0 個殼面");
-    }
-
-    /// 新元素從選單、切網格、分析到結果畫面都要能用，撓度也要接近樑理論。
-    #[test]
-    fn every_new_element_reaches_a_result() {
-        // 1000·100³/3EI 加上剪力變形，EI = 210000·20·1000/12。
-        let want = 0.9524 + 0.0074;
-        for (element, tolerance) in [(Element::C3D10, 0.02), (Element::C3D4, 0.5), (Element::S3R, 0.03), (Element::B31, 0.01)] {
-            let mut h = only(loaded().into_state(), |ui, a| a.mesh_tools(ui));
-            choose(&mut h, element);
-            let a = h.state_mut();
-            assert!(a.study.element == element && !a.meshed(), "要重切");
-            a.study.shell = shell::Shell { thickness: 10.0, faces: vec![face(&a.scene, TOP)], ..Default::default() };
-            a.study.conditions[0].kind = Kind::Clamp([true; 3]);
-            h.run();
-            click(&mut h, "切網格");
-            let a = h.state_mut();
-            assert!(a.meshed() && a.view == View::Mesh, "{}", a.message);
-            a.redraw();
-            assert!(!a.drawing.surface.is_empty());
-            a.solve(&egui::Context::default());
-            wait(a);
-            assert!(a.solved() && a.view == View::Result, "{}", a.message);
-            a.redraw();
-            assert!(a.drawing.surface.iter().any(|v| v.value > 0.5));
-            let got: f64 = a.message.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
-            assert!((got / want - 1.0).abs() < tolerance, "{} {got} 應為 {want}", element.name());
-        }
-    }
-
-    /// 階梯軸不必切割就能切四面體；當成樑則要說明原因。
-    #[test]
-    fn free_meshing_and_members_are_explained() {
-        let mut h = only(window().into_state(), |ui, a| { a.cut_tools(ui); a.mesh_tools(ui) });
-        h.state_mut().import("軸", crate::testing::SHAFT);
-        h.run();
-        h.get_by_label_contains("要再切割");
-        assert!(h.get_by_label("切網格").accesskit_node().is_disabled());
-        choose(&mut h, Element::C3D4);
-        assert!(h.query_by_label_contains("要再切割").is_none() && !h.get_by_label("切網格").accesskit_node().is_disabled());
-        choose(&mut h, Element::B31);
-        h.run();
-        h.get_by_label_contains("不是等斷面的直桿");
-        assert!(h.get_by_label("切網格").accesskit_node().is_disabled());
-        h.state_mut().import("樑", BEAM);
-        h.run();
-        h.get_by_label_contains("矩形 ");
-    }
-
-    #[test]
-    fn mesh_tools_offer_contact_only_for_several_parts() {
-        let h = only(beam().into_state(), |ui, a| a.mesh_tools(ui));
-        assert!(h.query_by_label("零件之間").is_none());
-        let mut h = only(blocks(true), |ui, a| a.mesh_tools(ui));
-        assert!(h.state().mesh.is_some());
-        click(&mut h, "黏在一起");
-        assert!(!h.state().study.contact.on && h.state().mesh.is_none(), "網格要重切");
-        h.state_mut().study.element = Element::S4R;
-        h.run();
-        assert!(h.query_by_label("零件之間").is_none());
-    }
-
-    #[test]
-    fn condition_tools_add_and_remove() {
-        let mut h = only(beam().into_state(), |ui, a| a.condition_tools(ui));
-        h.get_by_label("先點選面（⌘ 或 Ctrl 可選多個）");
-        for (button, want) in [
-            ("固定", Kind::Fix([true, false, true])),
-            ("加壓力", Kind::Pressure(10.0)),
-            ("加合力", Kind::Force([0.0, 0.0, -1000.0])),
-        ] {
-            select(h.state_mut(), TOP);
-            h.run();
-            if button == "固定" {
-                click(&mut h, "Y 向");
-            }
-            click(&mut h, button);
-            assert_eq!(h.state().study.conditions.last().unwrap().kind, want);
-            assert!(h.state().scene.selection.is_empty());
-        }
-        h.get_all_by_label("刪除").nth(1).unwrap().click();
-        h.run();
-        assert!(h.state().study.conditions.iter().all(|c| !matches!(c.kind, Kind::Pressure(_))));
-        // 初速度只用在動態分析。
-        select(h.state_mut(), TOP);
-        h.run();
-        assert!(h.query_by_label("加初速度").is_none());
-        h.state_mut().study.method = Method::Explicit;
-        h.run();
-        click(&mut h, "加初速度");
-        assert_eq!(h.state().study.conditions.last().unwrap().kind, Kind::Velocity([0.0, 0.0, -1.0]));
-        // 殼的固定端預設連轉角一起固定。
-        h.state_mut().study.element = Element::S4R;
-        select(h.state_mut(), TOP);
-        h.run();
-        click(&mut h, "固定");
-        assert!(matches!(h.state().study.conditions.last().unwrap().kind, Kind::Clamp(_)));
-    }
-
-    #[test]
-    fn solve_tools_say_what_is_missing() {
-        let mut h = only(beam().into_state(), |ui, a| a.solve_tools(ui));
-        h.get_by_label("還沒切網格");
-        let a = h.state_mut();
-        a.seeds.size = 5.0;
-        a.build_mesh();
-        h.run();
-        h.get_by_label("還沒設定固定的面");
-        let a = h.state_mut();
-        a.study.conditions.push(Condition { kind: Kind::Fix([true; 3]), faces: vec![face(&a.scene, LEFT)] });
-        h.run();
-        h.get_by_label("還沒設定載重");
-        let a = h.state_mut();
-        a.study.conditions.push(Condition { kind: Kind::Pressure(1.0), faces: vec![face(&a.scene, TOP)] });
-        a.study.nonlinear = nonlinear::Nonlinear { plastic: true, table: Vec::new(), ..Default::default() };
-        h.run();
-        h.get_by_label_contains("降伏應力表不合理");
-        h.state_mut().study.nonlinear = nonlinear::Nonlinear { large: true, ..Default::default() };
-        h.run();
-        h.get_by_label("開始分析").click();
-        h.run_steps(2);
-        assert!(h.state().solving.is_some());
-        h.get_by_label("停止").click();
-        h.run_steps(2);
-        assert!(h.state().solving.is_none() && h.state().message == "已停止計算");
-    }
-
-    #[test]
-    fn solve_tools_hide_the_other_parts() {
-        let mut a = blocks(true);
-        let top = face(&a.scene, [30.0, 30.0, 40.0]);
-        a.study.conditions.push(Condition { kind: Kind::Pressure(10.0), faces: vec![top] });
-        a.study.nonlinear.increments = 1;
-        a.solve(&egui::Context::default());
-        wait(&mut a);
-        let mut h = only(a, |ui, a| a.solve_tools(ui));
-        click(&mut h, "零件");
-        h.state_mut().dirty = false;
-        click(&mut h, "只看第 1 個");
-        assert!(h.state().results.as_ref().unwrap().only == Some(0) && h.state().dirty);
-    }
-
-    #[test]
-    fn solve_tools_switch_the_field() {
-        let mut h = only(solved().into_state(), |ui, a| a.solve_tools(ui));
-        click(&mut h, "顯示");
-        assert!(h.query_by_label("塑性應變 PEEQ").is_none(), "沒有塑性就不列出來");
-        click(&mut h, "位移大小 (mm)");
-        assert!(h.state().results.as_ref().unwrap().field == Field::Displacement && h.state().dirty);
-    }
-
-    #[test]
     fn viewport_picks_and_turns() {
         let mut h = beam();
-        let at = pos2(740.0, 330.0);
+        let at = h.get_by_label("3D 畫面").rect().center() - vec2(0.0, 28.0);
         h.hover_at(at);
         h.drag_at(at);
         h.drop_at(at);
@@ -1870,21 +1306,6 @@ mod tests {
         h.run();
         assert!(h.state().camera.yaw < yaw);
         assert_eq!(h.state().scene.selection.len(), 1, "拖曳不是點選");
-    }
-
-    #[test]
-    fn view_buttons_wait_for_content() {
-        let show = |ui: &mut Ui, a: &mut App| a.view_buttons(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(300.0, 100.0)));
-        let mut h = only(beam().into_state(), show);
-        click(&mut h, "網格");
-        assert!(h.state().view == View::Geometry, "還沒有網格");
-        let mut h = only(solved().into_state(), show);
-        click(&mut h, "網格");
-        assert!(h.state().view == View::Mesh);
-        click(&mut h, "結果");
-        assert!(h.state().view == View::Result);
-        click(&mut h, "幾何");
-        assert!(h.state().view == View::Geometry);
     }
 
     #[test]
@@ -2058,19 +1479,4 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
     }
 
-    #[test]
-    fn abaqus_tools_wait_for_a_mesh_and_results() {
-        let mut h = only(solved().into_state(), |ui, a| a.abaqus_tools(ui));
-        let disabled = |h: &Window, label: &str| h.get_by_label(label).accesskit_node().is_disabled();
-        assert!(!disabled(&h, "匯出 .inp…") && !disabled(&h, "比對結果…"));
-        h.state_mut().comparison = Some("位移：最大差 0.10%".into());
-        h.run();
-        h.get_by_label("位移：最大差 0.10%");
-        h.state_mut().study_changed();
-        h.run();
-        assert!(!disabled(&h, "匯出 .inp…") && disabled(&h, "比對結果…"));
-        h.state_mut().mesh_outdated();
-        h.run();
-        assert!(disabled(&h, "匯出 .inp…"));
-    }
 }

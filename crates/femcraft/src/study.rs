@@ -49,7 +49,8 @@ pub enum Element {
 }
 
 impl Element {
-    /// 選單的順序。
+    /// 全部的元素，測試用。
+    #[cfg(test)]
     pub const ALL: [Self; 7] = [Self::Solid(ElementType::C3D8R), Self::Solid(ElementType::C3D8), Self::C3D10, Self::C3D4, Self::S4R, Self::S3R, Self::B31];
 
     pub fn name(self) -> &'static str {

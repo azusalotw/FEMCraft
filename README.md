@@ -83,7 +83,7 @@
 
 GitHub 的 Actions 會打包三種版本，在執行紀錄最下面的 Artifacts 下載：
 
-- 網頁版（`FEMCraft-web`）：每次更新都會產生。
+- 網頁版（`FEMCraft-web`）：每次更新都會產生。`main` 更新且測試通過後，也會自動放上 GitHub Pages：<https://azusalotw.github.io/FEMCraft/>（repository 要公開，並在 Settings > Pages 把 Source 設為 GitHub Actions）。
 - macOS（`FEMCraft-macos-arm64`）與 Windows（`FEMCraft-windows-x64`）：到 Actions > CI > Run workflow 手動啟動才會產生。
 
 程式沒有付費的開發者簽章，第一次打開會被系統攔下。Windows 按「其他資訊」再按「仍要執行」；macOS 到「系統設定 > 隱私權與安全性」按「強制打開」。

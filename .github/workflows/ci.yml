@@ -54,6 +54,26 @@ jobs:
           name: web-screenshots
           path: out/screenshots
           if-no-files-found: ignore
+      - uses: actions/upload-pages-artifact@v4
+        if: github.event_name == 'push' && !github.event.repository.private
+        with:
+          path: out/web
+
+  # main 更新且測試都通過後，把網頁版放上 GitHub Pages。免費方案只有公開的 repository 能用。
+  deploy:
+    if: github.event_name == 'push' && !github.event.repository.private
+    needs: [test, web]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
 
   windows:
     if: github.event_name == 'workflow_dispatch'

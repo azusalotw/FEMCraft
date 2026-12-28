@@ -1,7 +1,7 @@
 //! 比對題目：每題都不到 1000 個節點，Abaqus Learning Edition 也能算。
 
-use crate::{Frame, Step, shell, solid};
-use fem_core::{Amplitude, Contact, Elastic, ElementType, Explicit, Hardening, Load, Mesh, Model, Nonlinear, P3, QuadMesh, Result, Section, ShellLoad, ShellModel, hex8};
+use crate::{Frame, Step, beam as beam_inp, shell, solid};
+use fem_core::{Amplitude, BeamLoad, BeamModel, Contact, Elastic, ElementType, Explicit, Hardening, Load, Mesh, Model, Nonlinear, P3, Profile, QuadMesh, Result, Section, ShellLoad, ShellModel, hex8};
 use std::f64::consts::FRAC_PI_2;
 
 const ALL: [usize; 6] = [0, 1, 2, 3, 4, 5];
@@ -11,6 +11,7 @@ const E: f64 = 210_000.0;
 pub enum Problem {
     Solid(Box<Model>, Step),
     Shell(Box<ShellModel>),
+    Beam(Box<BeamModel>),
 }
 
 #[derive(Clone, Debug)]
@@ -32,6 +33,7 @@ impl Case {
         match &self.problem {
             Problem::Solid(m, step) => solid(&self.name, m, step),
             Problem::Shell(m) => shell(&self.name, m),
+            Problem::Beam(m) => beam_inp(&self.name, m),
         }
     }
 
@@ -42,6 +44,7 @@ impl Case {
             Problem::Solid(m, Step::Nonlinear(n)) => Frame::nonlinear(&m.solve_nonlinear(n, |_| true)?),
             Problem::Solid(m, Step::Explicit(e)) => Frame::explicit(&m.solve_explicit(e, |_| true)?),
             Problem::Shell(m) => Frame::shell(&m.solve()?),
+            Problem::Beam(m) => Frame::beam(&m.solve()?),
         })
     }
 
@@ -323,6 +326,115 @@ fn h_beam() -> Problem {
     Problem::Shell(Box::new(m))
 }
 
+/// 每個元素一個歪斜的四面體，每次只移動一個節點的一個方向，反力就是剛度矩陣的一行。
+/// 另外有一個能自由變形的元素，Abaqus 才有方程式可解。
+fn single_tets(quadratic: bool) -> Problem {
+    let mut mesh = Mesh::default();
+    let n = if quadratic { 10 } else { 4 };
+    for e in 0..=3 * n {
+        let first = mesh.nodes.len();
+        let shape: [P3; 4] = [[0.0, 0.0, 0.0], [2.0, 0.2, 0.1], [0.3, 1.5, -0.2], [0.4, 0.5, 1.8]];
+        mesh.nodes.extend(shape.map(|x| [x[0] + 5.0 * e as f64, x[1], x[2]]));
+        mesh.tet4.push(std::array::from_fn(|i| first + i));
+    }
+    if quadratic {
+        mesh = mesh.into_tet10();
+    }
+    let mut m = Model::new(mesh, steel(), ElementType::C3D8);
+    for e in 0..3 * n {
+        for (i, node) in m.mesh.element(e).to_vec().into_iter().enumerate() {
+            (0..3).for_each(|d| { m.fixed.insert((node, d), if 3 * i + d == e { 0.001 } else { 0.0 }); });
+        }
+    }
+    let free = m.mesh.element(3 * n).to_vec();
+    let base: Vec<usize> = if quadratic { [0, 1, 2, 4, 5, 6].map(|i| free[i]).to_vec() } else { free[..3].to_vec() };
+    m.fix(base, &[0, 1, 2]);
+    m.loads.push(Load::Force { node: free[3], force: [100.0, 0.0, 50.0] });
+    Problem::Solid(Box::new(m), Step::Linear)
+}
+
+/// 四面體切的懸臂樑，壓力加合力。
+fn tet_beam(quadratic: bool) -> Problem {
+    let mut m = beam(ElementType::C3D8, [100.0, 20.0, 10.0], [12, 2, 2], 0.2);
+    m.mesh = m.mesh.into_tet4();
+    if quadratic {
+        m.mesh = m.mesh.into_tet10();
+        m.fixed.clear();
+        m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+    }
+    let on = |m: &Model, axis: usize, at: f64| -> Vec<(usize, usize)> {
+        m.mesh.boundary().into_iter().filter(|&f| m.mesh.facet(f).iter().all(|&n| m.mesh.nodes[n][axis] == at)).collect()
+    };
+    m.loads.extend(on(&m, 2, 10.0).into_iter().map(|(element, face)| Load::Pressure { element, face, pressure: 0.5 }));
+    let traction = [10.0, 1.5, -2.5];
+    m.loads.extend(on(&m, 0, 100.0).into_iter().map(|(element, face)| Load::Traction { element, face, traction }));
+    Problem::Solid(Box::new(m), Step::Linear)
+}
+
+/// 和 `single_shells` 相同，但用 S3R：每次只移動一個節點的一個自由度。
+fn single_triangles() -> Problem {
+    let mut mesh = QuadMesh::default();
+    let corners = [[0.0, 0.0], [2.0, 0.3], [0.4, 1.6]];
+    for e in 0..=18 {
+        let first = mesh.nodes.len();
+        mesh.nodes.extend(corners.map(|[x, y]| [x + 5.0 * f64::from(e), y, 0.0]));
+        mesh.tris.push([first, first + 1, first + 2]);
+    }
+    let mut m = ShellModel::new(mesh, steel(), Section { thickness: 0.5, middle: 0.0 });
+    for e in 0..18 {
+        (0..18).for_each(|r| { m.fixed.insert((3 * e + r / 6, r % 6), if r == e { 0.001 } else { 0.0 }); });
+    }
+    m.fix([54, 55], &ALL);
+    m.loads.push(ShellLoad::Node { node: 56, force: [100.0, 0.0, 5.0], moment: [0.0; 3] });
+    Problem::Shell(Box::new(m))
+}
+
+/// 每個四邊形切成兩個三角形，載重與拘束不變。只能用在沒有壓力的題目。
+fn halved(p: Problem) -> Problem {
+    let Problem::Shell(mut m) = p else { return p };
+    m.mesh.tris = std::mem::take(&mut m.mesh.quads).iter().flat_map(|&[a, b, c, d]| [[a, b, c], [a, c, d]]).collect();
+    m.sections = m.sections.iter().flat_map(|&s| [s; 2]).collect();
+    Problem::Shell(m)
+}
+
+const PROFILES: [Profile; 5] = [
+    Profile::Rect { a: 20.0, b: 40.0 }, Profile::Circ { r: 15.0 }, Profile::Pipe { r: 15.0, t: 3.0 },
+    Profile::Box { a: 40.0, b: 60.0, t: 3.0 }, Profile::I { h: 80.0, b: 50.0, tf: 6.0, tw: 4.0 },
+];
+
+/// 每種斷面一根斜的懸臂樑，端點同時受力與力矩。
+fn cantilevers() -> Problem {
+    const N: usize = 10;
+    let (mut nodes, mut lines, mut sections, mut loads) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for (i, p) in PROFILES.into_iter().enumerate() {
+        let first = nodes.len();
+        nodes.extend((0..=N).map(|k| [48.0 * k as f64, 200.0 * i as f64 + 36.0 * k as f64, 0.0]));
+        lines.extend((first..first + N).map(|k| [k, k + 1]));
+        sections.extend([(p, [-0.6, 0.8, 0.0]); N]);
+        loads.push(BeamLoad::Node { node: first + N, force: [300.0, -200.0, -500.0], moment: [2e4, 0.0, 1e4] });
+    }
+    let mut m = BeamModel { nodes, lines, sections, material: steel(), loads, fixed: Default::default() };
+    m.fix((0..PROFILES.len()).map(|i| i * (N + 1)), &ALL);
+    Problem::Beam(Box::new(m))
+}
+
+/// 兩根柱子撐著一根橫樑的門形架，橫樑受均布載重，柱頂受側推。
+fn portal() -> Problem {
+    const N: usize = 10;
+    let mut nodes: Vec<P3> = (0..=N).map(|k| [0.0, 0.0, 100.0 * k as f64]).collect();
+    nodes.extend((1..=N).map(|k| [200.0 * k as f64, 0.0, 1000.0]));
+    nodes.extend((0..N).rev().map(|k| [2000.0, 0.0, 100.0 * k as f64]));
+    let lines: Vec<[usize; 2]> = (0..3 * N).map(|i| [i, i + 1]).collect();
+    let column = (Profile::Box { a: 100.0, b: 100.0, t: 5.0 }, [0.0, 1.0, 0.0]);
+    let beam = (Profile::I { h: 200.0, b: 100.0, tf: 8.0, tw: 5.5 }, [0.0, 1.0, 0.0]);
+    let sections = (0..3 * N).map(|i| if i / N == 1 { beam } else { column }).collect();
+    let mut loads: Vec<BeamLoad> = (N..2 * N).map(|element| BeamLoad::Line { element, force: [0.0, 1.0, -10.0], moment: [0.0; 3] }).collect();
+    loads.push(BeamLoad::Node { node: N, force: [3000.0, 0.0, 0.0], moment: [0.0; 3] });
+    let mut m = BeamModel { nodes, lines, sections, material: steel(), loads, fixed: Default::default() };
+    m.fix([0, 3 * N], &ALL);
+    Problem::Beam(Box::new(m))
+}
+
 /// 全部題目。
 pub fn all() -> Vec<Case> {
     let mut out = vec![
@@ -331,6 +443,14 @@ pub fn all() -> Vec<Case> {
         Case::new("cylinder_s4r", "受壓圓柱，薄殼彎曲", 0.01, pinched_cylinder()),
         Case::new("twist_s4r", "扭轉的板，元素不是平面，網格在外表面", 0.03, twisted_strip()),
         Case::new("hbeam_s4r", "H 型鋼，翼板與腹板厚度不同、共用交線", 0.03, h_beam()),
+        Case::new("single_c3d4", "單一四面體逐一移動節點，反力就是剛度矩陣", 0.01, single_tets(false)),
+        Case::new("single_c3d10", "單一四面體逐一移動節點，反力就是剛度矩陣", 0.01, single_tets(true)),
+        Case::new("linear_c3d4", "四面體切的懸臂樑，壓力加合力", 0.01, tet_beam(false)),
+        Case::new("linear_c3d10", "四面體切的懸臂樑，壓力加合力", 0.01, tet_beam(true)),
+        Case::new("single_s3r", "單一三角形逐一移動節點，反力就是剛度矩陣", 0.01, single_triangles()),
+        Case::new("cylinder_s3r", "受壓圓柱，用三角形切", 0.03, halved(pinched_cylinder())),
+        Case::new("cantilever_b31", "五種斷面的斜懸臂樑，受力與力矩", 0.02, cantilevers()),
+        Case::new("portal_b31", "門形架，方管柱加 I 形樑", 0.02, portal()),
     ];
     for kind in [ElementType::C3D8, ElementType::C3D8R] {
         let name = |what: &str| format!("{what}_{}", solid_name(kind));
@@ -362,6 +482,7 @@ mod tests {
         match p {
             Problem::Solid(m, _) => &m.mesh.nodes,
             Problem::Shell(m) => &m.mesh.nodes,
+            Problem::Beam(m) => &m.nodes,
         }
     }
 
@@ -381,7 +502,7 @@ mod tests {
     /// 每題都要真的算完，而且真的測到想測的行為。
     #[test]
     fn linear_cases_solve() {
-        for c in all().iter().filter(|c| matches!(c.problem, Problem::Shell(_) | Problem::Solid(_, Step::Linear))) {
+        for c in all().iter().filter(|c| matches!(c.problem, Problem::Shell(_) | Problem::Beam(_) | Problem::Solid(_, Step::Linear))) {
             let f = c.solve().unwrap();
             assert_eq!((f.len(), f[0].time), (1, 1.0), "{}", c.name);
             assert!(f[0].values["U1"].values().any(|v| *v != 0.0));
@@ -432,6 +553,56 @@ mod tests {
 
     fn nodes_per(name: &str) -> usize {
         if name == "single_s4r" { 4 } else { 8 }
+    }
+
+    /// 每個元素只移動一個自由度，自己那一格的反力是剛度矩陣的對角線，一定是正的。
+    #[test]
+    fn single_triangles_and_tets_cover_every_freedom() {
+        for (name, nodes, dofs) in [("single_c3d4", 4, 3), ("single_c3d10", 10, 3), ("single_s3r", 3, 6)] {
+            let c = case(name);
+            let Some(f) = c.solve().unwrap().pop() else { panic!("{name}") };
+            for r in 0..nodes * dofs {
+                let label = match &c.problem {
+                    Problem::Solid(m, _) => m.mesh.element(r)[r / dofs],
+                    Problem::Shell(m) => m.mesh.element(r)[r / dofs],
+                    Problem::Beam(_) => panic!("沒有樑"),
+                } + 1;
+                let component = if r % dofs < 3 { format!("RF{}", r % dofs + 1) } else { format!("RM{}", r % dofs - 2) };
+                assert!(f.values[&component][&(label, 0, 0)] > 0.0, "{name} 第 {} 個自由度", r + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn halved_shells_keep_the_area() {
+        let (Problem::Shell(quads), Problem::Shell(tris)) = (pinched_cylinder(), halved(pinched_cylinder())) else { panic!() };
+        let area = |m: &ShellModel| (0..m.mesh.count()).map(|e| m.mesh.area(e)).sum::<f64>();
+        assert_eq!((tris.mesh.tris.len(), tris.sections.len(), tris.mesh.quads.len()), (288, 288, 0));
+        assert!((area(&quads) / area(&tris) - 1.0).abs() < 1e-3);
+    }
+
+    /// 反力要和載重平衡，而且五種斷面、門形架的梁都真的受力。
+    #[test]
+    fn beam_cases_are_in_balance() {
+        for (name, want) in [("cantilever_b31", [-1500.0, 1000.0, 2500.0]), ("portal_b31", [-3000.0, -2000.0, 20_000.0])] {
+            let f = case(name).solve().unwrap().remove(0);
+            for (component, want) in ["RF1", "RF2", "RF3"].iter().zip(want) {
+                let sum: f64 = f.values[*component].values().sum();
+                assert!((sum - want).abs() < 1e-5, "{name} {component} {sum}");
+            }
+            assert!(f.values["SM1"].values().any(|m| m.abs() > 1e4));
+        }
+    }
+
+    /// 二次四面體的懸臂樑接近樑理論；一次的明顯過硬。
+    #[test]
+    fn tet_beams_solve() {
+        let tip = |name: &str| case(name).solve().unwrap()[0].values["U3"].values().copied().fold(0.0, f64::min);
+        // 端點力 500 N，加上 0.5 MPa 乘寬度 20 的均布力。
+        let ei = E * 20.0 * 1000.0 / 12.0;
+        let want = -(500.0 * 1e6 / (3.0 * ei) + 10.0 * 1e8 / (8.0 * ei));
+        let (good, stiff) = (tip("linear_c3d10"), tip("linear_c3d4"));
+        assert!((good / want - 1.0).abs() < 0.03 && stiff > 0.8 * good, "{good} {stiff} {want}");
     }
 
     #[test]

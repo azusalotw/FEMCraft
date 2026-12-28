@@ -5,6 +5,7 @@ mod partition;
 
 use crate::{
     abaqus,
+    beam,
     camera::Camera,
     contact,
     contour::{self, Field, State},
@@ -85,6 +86,8 @@ pub struct App {
     solving: Option<Receiver<Update>>,
     /// 殼的網格與結果。用殼時，上面四項都是空的。
     shell: shell::Work,
+    /// 樑的網格與結果，和殼一樣另外存放。
+    beam: beam::Work,
 
     camera: Camera,
     view: View,
@@ -132,6 +135,7 @@ impl App {
             results: None,
             solving: None,
             shell: shell::Work::default(),
+            beam: beam::Work::default(),
             camera: Camera::default(),
             view: View::Geometry,
             drawing: Arc::default(),
@@ -243,7 +247,7 @@ impl App {
     /// 寫出 Abaqus 輸入檔。檔名就是 job 名稱。
     pub fn export_abaqus(&mut self, path: &Path) {
         let job = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        self.message = match abaqus::input(&job, &self.study, self.mesh.as_ref(), self.shell.mesh.as_ref()) {
+        self.message = match abaqus::input(&job, &self.study, self.mesh.as_ref(), self.shell.mesh.as_ref(), self.beam.mesh.as_ref()) {
             Ok(Some(text)) => match files::write(path, text.as_bytes()) {
                 Ok(()) => format!("{}。{}", files::written(path), abaqus::next_step(&self.study, &job)),
                 Err(e) => format!("匯出失敗：{e}"),
@@ -259,13 +263,15 @@ impl App {
     }
 
     fn compare_file(&mut self, file: &Chosen) {
-        let ours = match (&self.results, &self.shell.results) {
-            (Some(r), _) => abaqus::frames(&r.outcome),
-            (None, Some(r)) => r.frames(),
-            (None, None) => {
-                self.message = "還沒有分析結果".into();
-                return;
-            }
+        let ours = if let Some(r) = &self.results {
+            abaqus::frames(&r.outcome)
+        } else if let Some(r) = &self.shell.results {
+            r.frames()
+        } else if let Some(r) = &self.beam.results {
+            r.frames()
+        } else {
+            self.message = "還沒有分析結果".into();
+            return;
         };
         match abaqus::compare(&ours, file) {
             Ok(text) => {
@@ -305,6 +311,7 @@ impl App {
     fn geometry_changed(&mut self) {
         self.seeds.edges.clear();
         self.shell.plates = None;
+        self.beam.members = None;
         self.pick = Pick::Face;
         self.mesh_outdated();
         self.show(View::Geometry);
@@ -314,6 +321,7 @@ impl App {
     fn mesh_outdated(&mut self) {
         self.mesh = None;
         self.shell.mesh = None;
+        self.beam.mesh = None;
         self.study_changed();
         if self.view == View::Mesh {
             self.show(View::Geometry);
@@ -338,9 +346,18 @@ impl App {
         self.comparison = None;
         self.solving = None;
         self.shell.forget_results();
+        self.beam.forget_results();
         if self.view == View::Result {
             self.show(View::Mesh);
         }
+    }
+
+    fn meshed(&self) -> bool {
+        self.mesh.is_some() || self.shell.mesh.is_some() || self.beam.mesh.is_some()
+    }
+
+    fn solved(&self) -> bool {
+        self.results.is_some() || self.shell.results.is_some() || self.beam.results.is_some()
     }
 
     fn show(&mut self, view: View) {
@@ -374,8 +391,12 @@ impl App {
     fn build_mesh(&mut self) {
         self.seeds.points = self.scene.points().collect();
         let solids: Vec<_> = self.scene.parts.iter().map(|p| &p.solid).collect();
-        if self.study.element == Element::S4R {
-            let built = self.shell.build(&solids, &self.study.shell, &self.seeds);
+        if self.study.element.turns() {
+            let built = if self.study.element == Element::B31 {
+                self.beam.build(&solids, &self.seeds)
+            } else {
+                self.shell.build(&solids, &self.study.shell, self.study.element == Element::S3R, &self.seeds)
+            };
             self.study_changed();
             if built.is_ok() {
                 self.show(View::Mesh);
@@ -383,16 +404,25 @@ impl App {
             self.message = built.unwrap_or_else(|e| e.to_string());
             return;
         }
-        self.message = match fem_mesh::mesh_bodies(&solids, &self.scene.bodies(), !self.study.contact.on, &self.seeds) {
+        let (bodies, joined) = (self.scene.bodies(), !self.study.touching());
+        let built = if self.study.element.is_tet() {
+            fem_mesh::tet_mesh(&solids, &bodies, joined, self.study.element == Element::C3D10, &self.seeds)
+        } else {
+            fem_mesh::mesh_bodies(&solids, &bodies, joined, &self.seeds)
+        };
+        self.message = match built {
             Ok(m) => {
-                let text = format!("{} 個元素、{} 個節點，最差品質 {:.2}", m.mesh.hexes.len(), m.mesh.nodes.len(), m.worst().0);
+                let mut text = format!("{} 個元素、{} 個節點，最差品質 {:.2}", m.mesh.count(), m.mesh.nodes.len(), m.worst().0);
+                if self.study.element.is_tet() {
+                    text += &too_many(m.mesh.nodes.len(), self.seeds.size);
+                }
                 self.boundary = m.mesh.boundary();
                 self.mesh = Some(m);
                 self.study_changed();
                 self.show(View::Mesh);
                 text
             }
-            Err(fem_mesh::Error::PartialContact(a, b)) if self.scene.parts[a].body != self.scene.parts[b].body => {
+            Err(fem_mesh::Error::PartialContact(a, b)) if self.scene.parts[a].body != self.scene.parts[b].body && !self.study.element.linear_only() => {
                 format!("第 {} 塊和第 {} 塊是不同的零件，而且接觸面大小不同，沒辦法黏在一起。請把「零件之間」改成「接觸」，或沿接觸面的邊界切齊", a + 1, b + 1)
             }
             Err(e) => e.to_string(),
@@ -400,9 +430,18 @@ impl App {
     }
 
     fn solve(&mut self, ctx: &egui::Context) {
-        let Element::Solid(element) = self.study.element else {
-            self.message = self.shell.solve(&self.study, ctx).unwrap_or_else(|e| e.to_string());
-            return;
+        let element = match self.study.element {
+            Element::Solid(element) => element,
+            // 四面體的網格不看這個值。
+            Element::C3D10 | Element::C3D4 => ElementType::C3D8,
+            Element::S4R | Element::S3R => {
+                self.message = self.shell.solve(&self.study, ctx).unwrap_or_else(|e| e.to_string());
+                return;
+            }
+            Element::B31 => {
+                self.message = self.beam.solve(&self.study, ctx).unwrap_or_else(|e| e.to_string());
+                return;
+            }
         };
         let Some(mesh) = &self.mesh else { return };
         match self.study.model(mesh, element).and_then(|m| Ok((m, self.study.analysis()?))) {
@@ -416,8 +455,9 @@ impl App {
     }
 
     fn receive(&mut self) {
-        if let Some(answer) = self.shell.receive(self.scene.diagonal()) {
-            if self.shell.results.is_some() {
+        let diagonal = self.scene.diagonal();
+        if let Some(answer) = self.shell.receive(diagonal).or_else(|| self.beam.receive(diagonal)) {
+            if self.solved() {
                 self.show(View::Result);
             }
             self.message = answer;
@@ -472,7 +512,7 @@ impl App {
                         let largest = curve[shown][0];
                         self.message = self.study.nonlinear.describe(path, &curve, self.scene.diagonal());
                         self.message += &contact::describe(&states);
-                        if self.study.contact.on && path.end == End::Stuck {
+                        if self.study.touching() && path.end == End::Stuck {
                             self.message += "。也可能是零件開始滑開了，請固定會滑動的方向，或加大摩擦";
                         }
                         (states, shown, largest)
@@ -527,7 +567,9 @@ impl App {
             }
             (View::Mesh, ..) if self.shell.mesh.is_some() => self.shell.draw(&self.study.shell, false),
             (View::Result, ..) if self.shell.results.is_some() => self.shell.draw(&self.study.shell, true),
-            _ => self.scene.drawing(&if self.study.element == Element::S4R { self.study.shell.marked(self.shell.plates.as_ref()) } else { Vec::new() }),
+            (View::Mesh, ..) if self.beam.mesh.is_some() => self.beam.draw(false),
+            (View::Result, ..) if self.beam.results.is_some() => self.beam.draw(true),
+            _ => self.scene.drawing(&if self.study.element.is_shell() { self.study.shell.marked(self.shell.plates.as_ref()) } else { Vec::new() }),
         };
         self.version += 1;
         d.version = self.version;
@@ -625,8 +667,13 @@ impl App {
                 label = label.strong();
             }
             ui.label(label);
-            if self.study.element != Element::S4R && let Err(why) = &p.meshable {
-                ui.label(RichText::new(format!("　要再切割：{why}")).color(Color32::from_rgb(176, 72, 16)));
+            let warning = |text: String| RichText::new(text).color(Color32::from_rgb(176, 72, 16));
+            if matches!(self.study.element, Element::Solid(_)) && let Err(why) = &p.meshable {
+                ui.label(warning(format!("　要再切割：{why}")));
+            }
+            if self.study.element == Element::B31 && let Some((text, good)) = self.beam.describe(i) {
+                let text = format!("　{text}");
+                ui.label(if good { RichText::new(text) } else { warning(text) });
             }
         }
     }
@@ -637,26 +684,32 @@ impl App {
             ui.add(DragValue::new(&mut self.seeds.size).speed(0.1).range(1e-3..=1e6).suffix(" mm")).labelled_by(label);
         });
         ui.horizontal(|ui| {
-            ui.label("元素");
+            let label = ui.label("元素").id;
             let before = self.study.element;
-            ui.selectable_value(&mut self.study.element, Element::Solid(ElementType::C3D8R), "C3D8R").on_hover_text("減積分，較快，彎曲時不會過硬；太粗會有沙漏變形");
-            ui.selectable_value(&mut self.study.element, Element::Solid(ElementType::C3D8), "C3D8").on_hover_text("全積分，沒有沙漏；厚度方向元素太少時，彎曲會過硬");
-            ui.selectable_value(&mut self.study.element, Element::S4R, "S4R").on_hover_text("殼，減積分：用面加厚度代表薄件，每個節點有位移和轉角");
+            ComboBox::from_id_salt("element").selected_text(before.name()).height(400.0).show_ui(ui, |ui| {
+                for e in Element::ALL {
+                    ui.selectable_value(&mut self.study.element, e, format!("{}：{}", e.name(), e.about()));
+                }
+            }).response.on_hover_text(before.about()).labelled_by(label);
             if self.study.element != before {
-                if self.study.element == Element::S4R || before == Element::S4R {
+                // 兩種六面體共用網格，其他都要重切。
+                if self.study.element.linear_only() || before.linear_only() {
                     self.mesh_outdated();
                 }
                 self.study_changed();
                 self.dirty = true;
             }
         });
-        let shell = self.study.element == Element::S4R;
+        if self.study.element == Element::B31 {
+            self.beam.find_members(self.scene.parts.iter().map(|p| &p.solid));
+        }
+        let (shell, free) = (self.study.element.is_shell(), self.study.element == Element::S3R);
         if shell {
             if self.study.shell.middle && self.shell.plates.is_none() {
                 self.shell.find_plates(&self.scene.parts.iter().map(|p| &p.solid).collect::<Vec<_>>());
                 self.dirty = true;
             }
-            match self.study.shell.tools(ui, &mut self.scene, self.shell.plates.as_ref()) {
+            match self.study.shell.tools(ui, &mut self.scene, self.shell.plates.as_ref(), free) {
                 Some(shell::Changed::Faces) => {
                     self.mesh_outdated();
                     self.dirty = true;
@@ -668,7 +721,7 @@ impl App {
                 None => {}
             }
         }
-        if !shell && self.scene.is_assembly() {
+        if !self.study.element.linear_only() && self.scene.is_assembly() {
             match contact::settings(ui, &mut self.study.contact) {
                 Some(contact::Changed::Mesh) => self.mesh_outdated(),
                 Some(contact::Changed::Friction) => self.study_changed(),
@@ -701,8 +754,12 @@ impl App {
                 }
             });
         }
-        let (ready, why) = if shell {
-            (self.study.shell.ready(&self.scene, self.shell.plates.as_ref()), if self.study.shell.middle { "這個零件還不能自動抽中面" } else { "先指定殼面；標示的面要再切割" })
+        let (ready, why) = if self.study.element.is_tet() {
+            (true, "")
+        } else if self.study.element == Element::B31 {
+            (self.beam.ready(), "上面標示的塊不能用樑，請切開或改用其他元素")
+        } else if shell {
+            (self.study.shell.ready(&self.scene, self.shell.plates.as_ref(), free), if self.study.shell.middle { "這個零件還不能自動抽中面" } else { "先指定殼面；標示的面要再切割" })
         } else {
             (self.scene.parts.iter().all(|p| p.meshable.is_ok()), "上面標示的塊要先再切割")
         };
@@ -714,8 +771,10 @@ impl App {
     fn condition_tools(&mut self, ui: &mut Ui) {
         let n = self.scene.selection.len();
         ui.weak(if n == 0 { "先點選面（⌘ 或 Ctrl 可選多個）".into() } else { format!("已選 {n} 個面") });
-        let shell = self.study.element == Element::S4R;
-        if shell {
+        let turns = self.study.element.turns();
+        if self.study.element == Element::B31 {
+            ui.weak("端面的條件作用在桿件的端點，側面的條件分布在那一段");
+        } else if turns {
             ui.weak("沒有切網格的面（例如端面），條件會作用在它和殼面的交線上");
         }
         let mut new = None;
@@ -724,10 +783,10 @@ impl App {
                 for (on, name) in self.fix.iter_mut().zip(["X 向", "Y 向", "Z 向"]) {
                     ui.checkbox(on, name);
                 }
-                if shell {
+                if turns {
                     ui.checkbox(&mut self.clamp, "轉角").on_hover_text("勾選是固定端，不勾是鉸接");
                 }
-                let clamp = shell && self.clamp;
+                let clamp = turns && self.clamp;
                 if ui.add_enabled(clamp || self.fix.contains(&true), Button::new("固定")).clicked() {
                     new = Some(if clamp { Kind::Clamp(self.fix) } else { Kind::Fix(self.fix) });
                 }
@@ -750,7 +809,7 @@ impl App {
                     new = Some(Kind::Force(self.force));
                 }
             });
-            if !shell && self.study.method == Method::Explicit {
+            if !self.study.element.linear_only() && self.study.method == Method::Explicit {
                 ui.horizontal(|ui| {
                     for (c, name) in self.velocity.iter_mut().zip(["Vx", "Vy", "Vz"]) {
                         let label = ui.label(name).id;
@@ -797,8 +856,8 @@ impl App {
             }
         });
         let mut wrong = None;
-        if self.study.element == Element::S4R {
-            ui.weak("S4R 目前只能做線性靜力分析");
+        if self.study.element.linear_only() {
+            ui.weak(format!("{} 目前只能做線性靜力分析", self.study.element.name()));
         } else {
             let mut changed = dynamic::settings(ui, &mut self.study.method, &mut self.study.dynamic);
             if self.study.method == Method::Static {
@@ -813,12 +872,12 @@ impl App {
                 ui.label(RichText::new(e.to_string()).color(Color32::from_rgb(176, 72, 16)));
             }
         }
-        let missing = if self.mesh.is_none() && self.shell.mesh.is_none() {
+        let missing = if !self.meshed() {
             Some("還沒切網格")
         } else {
             self.study.missing()
         };
-        let solving = self.solving.is_some() || self.shell.solving.is_some();
+        let solving = self.solving.is_some() || self.shell.solving.is_some() || self.beam.solving.is_some();
         ui.horizontal(|ui| {
             if ui.add_enabled(missing.is_none() && wrong.is_none() && !solving, Button::new("開始分析")).clicked() {
                 self.solve(ui.ctx());
@@ -835,6 +894,7 @@ impl App {
             }
         });
         self.dirty |= self.shell.result_tools(ui, self.study.shell.middle);
+        self.dirty |= self.beam.result_tools(ui);
         if let Some(r) = &mut self.results {
             let mut field = r.field;
             ComboBox::from_label("顯示").height(400.0).selected_text(field.name()).show_ui(ui, |ui| {
@@ -846,7 +906,7 @@ impl App {
                 r.choose(field);
                 self.dirty = true;
             }
-            if self.study.contact.on {
+            if self.study.touching() {
                 let name = |b: Option<usize>| b.map_or("全部".into(), |b| format!("只看第 {} 個", b + 1));
                 let before = r.only;
                 ComboBox::from_label("零件").selected_text(name(r.only)).show_ui(ui, |ui| {
@@ -861,7 +921,7 @@ impl App {
                 ui.label("變形放大");
                 self.dirty |= ui.add(DragValue::new(&mut r.scale).range(0.0..=1e9).prefix("×")).changed();
             });
-            if self.study.contact.on && r.scale != 1.0 {
+            if self.study.touching() && r.scale != 1.0 {
                 ui.weak("放大後零件可能看起來重疊或分開，要看真正的位置請設為 1");
             }
             if !r.curve.is_empty() {
@@ -872,14 +932,14 @@ impl App {
 
     fn abaqus_tools(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
-            let meshed = self.mesh.is_some() || self.shell.mesh.is_some();
+            let meshed = self.meshed();
             if ui.add_enabled(meshed, Button::new("匯出 .inp…"))
                 .on_hover_text("網格、材料、拘束與載重都和這裡相同").on_disabled_hover_text("還沒切網格").clicked()
                 && let Some(path) = files::ask_where("Abaqus 輸入檔", "inp", format!("{}.inp", abaqus::job_name(&self.name)))
             {
                 self.export_abaqus(&path);
             }
-            let solved = self.results.is_some() || self.shell.results.is_some();
+            let solved = self.solved();
             if ui.add_enabled(solved, Button::new("比對結果…"))
                 .on_hover_text("選 Abaqus 算完的 .dat，或用 odb_to_csv.py 轉出的 .csv").on_disabled_hover_text("先在這裡算完").clicked()
             {
@@ -965,6 +1025,9 @@ impl App {
             if let Some(r) = &self.shell.results {
                 legend(ui, rect, r.field.name(), r.range);
             }
+            if let Some(r) = &self.beam.results {
+                legend(ui, rect, r.field.name(), r.range);
+            }
         }
         self.view_buttons(ui, rect);
     }
@@ -973,8 +1036,8 @@ impl App {
         let area = Rect::from_min_size(rect.right_top() + vec2(-190.0, 8.0), vec2(182.0, 24.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::right_to_left(egui::Align::Center)), |ui| {
             for (view, name, ready) in [
-                (View::Result, "結果", self.results.is_some() || self.shell.results.is_some()),
-                (View::Mesh, "網格", self.mesh.is_some() || self.shell.mesh.is_some()),
+                (View::Result, "結果", self.solved()),
+                (View::Mesh, "網格", self.meshed()),
                 (View::Geometry, "幾何", true),
             ] {
                 if ui.add_enabled(ready, Button::selectable(self.view == view, name)).clicked() {
@@ -1146,6 +1209,16 @@ impl eframe::App for App {
     }
 }
 
+/// 四面體的節點太多時的提醒。實際量過：七萬個節點需要 4.7 GB，而瀏覽器最多只能用 4 GB。
+fn too_many(nodes: usize, size: f64) -> String {
+    const COMFORTABLE: f64 = 40_000.0;
+    if nodes < 60_000 {
+        return String::new();
+    }
+    let better = size * (nodes as f64 / COMFORTABLE).cbrt();
+    format!("。注意：節點很多，分析會很久而且可能記憶體不足，建議元素大小用 {} mm 以上", (10.0 * better).ceil() / 10.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,7 +1257,7 @@ mod tests {
     }
 
     fn wait(a: &mut App) {
-        while a.solving.is_some() || a.shell.solving.is_some() {
+        while a.solving.is_some() || a.shell.solving.is_some() || a.beam.solving.is_some() {
             a.receive();
             std::thread::yield_now();
         }
@@ -1203,6 +1276,13 @@ mod tests {
         let mut h = panel([400.0, 900.0], show, app);
         h.run();
         h
+    }
+
+    /// 從選單換元素。
+    fn choose(h: &mut Window, element: Element) {
+        h.get_by_role(egui::accesskit::Role::ComboBox).click();
+        h.run();
+        click(h, &format!("{}：{}", element.name(), element.about()));
     }
 
     fn select(a: &mut App, at: P3) {
@@ -1618,9 +1698,56 @@ mod tests {
         assert!(h.state().seeds.edges.is_empty());
         click(&mut h, "切網格");
         assert!(h.state().mesh.is_some());
-        click(&mut h, "S4R");
+        choose(&mut h, Element::S4R);
         assert!(h.state().study.element == Element::S4R && h.state().mesh.is_none(), "換成殼要重切");
         h.get_by_label("已指定 0 個殼面");
+    }
+
+    /// 新元素從選單、切網格、分析到結果畫面都要能用，撓度也要接近樑理論。
+    #[test]
+    fn every_new_element_reaches_a_result() {
+        // 1000·100³/3EI 加上剪力變形，EI = 210000·20·1000/12。
+        let want = 0.9524 + 0.0074;
+        for (element, tolerance) in [(Element::C3D10, 0.02), (Element::C3D4, 0.5), (Element::S3R, 0.03), (Element::B31, 0.01)] {
+            let mut h = only(loaded().into_state(), |ui, a| a.mesh_tools(ui));
+            choose(&mut h, element);
+            let a = h.state_mut();
+            assert!(a.study.element == element && !a.meshed(), "要重切");
+            a.study.shell = shell::Shell { thickness: 10.0, faces: vec![face(&a.scene, TOP)], ..Default::default() };
+            a.study.conditions[0].kind = Kind::Clamp([true; 3]);
+            h.run();
+            click(&mut h, "切網格");
+            let a = h.state_mut();
+            assert!(a.meshed() && a.view == View::Mesh, "{}", a.message);
+            a.redraw();
+            assert!(!a.drawing.surface.is_empty());
+            a.solve(&egui::Context::default());
+            wait(a);
+            assert!(a.solved() && a.view == View::Result, "{}", a.message);
+            a.redraw();
+            assert!(a.drawing.surface.iter().any(|v| v.value > 0.5));
+            let got: f64 = a.message.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+            assert!((got / want - 1.0).abs() < tolerance, "{} {got} 應為 {want}", element.name());
+        }
+    }
+
+    /// 階梯軸不必切割就能切四面體；當成樑則要說明原因。
+    #[test]
+    fn free_meshing_and_members_are_explained() {
+        let mut h = only(window().into_state(), |ui, a| { a.cut_tools(ui); a.mesh_tools(ui) });
+        h.state_mut().import("軸", crate::testing::SHAFT);
+        h.run();
+        h.get_by_label_contains("要再切割");
+        assert!(h.get_by_label("切網格").accesskit_node().is_disabled());
+        choose(&mut h, Element::C3D4);
+        assert!(h.query_by_label_contains("要再切割").is_none() && !h.get_by_label("切網格").accesskit_node().is_disabled());
+        choose(&mut h, Element::B31);
+        h.run();
+        h.get_by_label_contains("不是等斷面的直桿");
+        assert!(h.get_by_label("切網格").accesskit_node().is_disabled());
+        h.state_mut().import("樑", BEAM);
+        h.run();
+        h.get_by_label_contains("矩形 ");
     }
 
     #[test]
@@ -1848,6 +1975,12 @@ mod tests {
     fn nice_rounds_down_to_1_2_5() {
         assert_eq!([1.0, 1.9, 2.0, 4.99, 70.0].map(nice), [1.0, 1.0, 2.0, 2.0, 50.0]);
         assert!((nice(0.003) - 0.002).abs() < 1e-15);
+    }
+
+    #[test]
+    fn too_many_suggests_a_size() {
+        assert_eq!(too_many(59_999, 2.0), "");
+        assert!(too_many(320_000, 2.0).contains("用 4 mm 以上"));
     }
 
     #[test]

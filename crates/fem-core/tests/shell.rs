@@ -34,6 +34,7 @@ fn patch(turn: impl Fn(P3) -> P3) -> QuadMesh {
     QuadMesh {
         nodes: nodes.map(|[x, y]| turn([x, y, 0.0])).to_vec(),
         quads: vec![[0, 1, 5, 4], [1, 2, 6, 5], [2, 3, 7, 6], [3, 0, 4, 7], [4, 5, 6, 7]],
+        tris: Vec::new(),
     }
 }
 

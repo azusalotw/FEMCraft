@@ -16,7 +16,8 @@ use std::path::Path;
 /// 5：加入塑性與大變形，舊版會把它們忽略掉。沒用到時仍存成 2 到 4。
 /// 6：加入接觸與初速度。沒用到時仍存成 2 到 5。
 /// 7：殼加入自動抽中面與個別厚度。沒用到時仍存成較舊的格式。
-const FORMAT: u32 = 7;
+/// 8：加入 C3D10、C3D4、S3R、B31。沒用到時仍存成較舊的格式。
+const FORMAT: u32 = 8;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -58,6 +59,10 @@ enum Element {
     C3D8,
     C3D8R,
     S4R,
+    C3D10,
+    C3D4,
+    S3R,
+    B31,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -96,18 +101,23 @@ impl Project {
     pub fn capture(scene: &Scene, study: &Study, seeds: &Seeds) -> Self {
         let points = |faces: &[_]| faces.iter().filter_map(|&f| scene.point_on(f)).collect();
         let newer_shell = study.shell.middle || !study.shell.custom.is_empty();
-        let uses_shell = study.element == study::Element::S4R || !study.shell.faces.is_empty() || newer_shell
+        let uses_shell = study.element.is_shell() || !study.shell.faces.is_empty() || newer_shell
             || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
+        let newer_element = study.element.is_tet() || matches!(study.element, study::Element::S3R | study::Element::B31);
         let uses_lines = scene.cuts.iter().any(|c| matches!(c, Cut::EdgePoint { .. } | Cut::FaceLine { .. }));
         let uses_contact = study.contact.on || study.conditions.iter().any(|c| matches!(c.kind, Kind::Velocity(_)));
         Self {
-            format: if newer_shell { FORMAT } else if uses_contact { 6 } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
+            format: if newer_element { FORMAT } else if newer_shell { 7 } else if uses_contact { 6 } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
                 study::Element::Solid(ElementType::C3D8) => Element::C3D8,
                 study::Element::Solid(ElementType::C3D8R { .. }) => Element::C3D8R,
                 study::Element::S4R => Element::S4R,
+                study::Element::C3D10 => Element::C3D10,
+                study::Element::C3D4 => Element::C3D4,
+                study::Element::S3R => Element::S3R,
+                study::Element::B31 => Element::B31,
             },
             shell: uses_shell.then(|| SavedShell {
                 thickness: study.shell.thickness,
@@ -171,6 +181,10 @@ impl Project {
             Element::C3D8 => study::Element::Solid(ElementType::C3D8),
             Element::C3D8R => study::Element::Solid(ElementType::C3D8R),
             Element::S4R => study::Element::S4R,
+            Element::C3D10 => study::Element::C3D10,
+            Element::C3D4 => study::Element::C3D4,
+            Element::S3R => study::Element::S3R,
+            Element::B31 => study::Element::B31,
         };
         let shell = self.shell.as_ref().map_or_else(Shell::default, |s| Shell {
             thickness: s.thickness,
@@ -241,6 +255,19 @@ mod tests {
         assert_eq!(missing, 0);
         assert_eq!((study2.element, &study2.conditions), (study.element, &study.conditions));
         assert_eq!(study2.shell, study.shell);
+    }
+
+    /// 每種元素都要存得下來；只有新的元素才需要新格式。
+    #[test]
+    fn every_element_is_saved() {
+        let (scene, mut study, seeds) = shaft();
+        study.nonlinear = Nonlinear::default();
+        for (element, format) in study::Element::ALL.into_iter().zip([2, 2, 8, 8, 3, 8, 8]) {
+            study.element = element;
+            let bytes = serde_json::to_vec(&Project::capture(&scene, &study, &seeds)).unwrap();
+            let project = Project::read(&bytes).unwrap();
+            assert_eq!((project.format, project.restore().unwrap().1.element), (format, element));
+        }
     }
 
     #[test]
@@ -420,6 +447,8 @@ mod tests {
         study.conditions.push(Condition { kind: Kind::Velocity([1.0; 3]), faces: vec![(0, 0)] });
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 6);
         study.shell.middle = true;
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 7);
+        study.element = study::Element::S3R;
         assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
     }
 

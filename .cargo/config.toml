@@ -5,3 +5,8 @@ rustflags = ["-C", "link-arg=-zstack-size=8388608", "-C", "target-feature=+simd1
 [target.'cfg(all(windows, target_env = "msvc"))']
 # 把 C 執行環境包進程式，沒裝 Visual C++ 可轉散發套件的電腦也能開。
 rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static"]
+
+# 測試一次跑一個：好幾個畫面測試同時建立、釋放 Vulkan 時，Linux 的 libvulkan 偶爾會當掉（SIGSEGV）。
+# 正式程式只有一個視窗，不會這樣。計算本身仍然會用到全部的核心。
+[env]
+RUST_TEST_THREADS = "1"

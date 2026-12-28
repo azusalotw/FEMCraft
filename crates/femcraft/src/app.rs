@@ -1,6 +1,8 @@
 //! 主視窗：上方是分類的工具列，左邊是模型樹與目前工具的設定，中間是 3D 畫面。
 
+mod draft;
 mod guard;
+mod model;
 mod panel;
 mod partition;
 mod ribbon;
@@ -20,7 +22,7 @@ use crate::{
     fonts,
     motion::{self, Motion},
     nonlinear,
-    scene::{Cut, PALETTE, Part, Scene},
+    scene::{Cut, PALETTE, Scene, Snapshot},
     shell,
     study::{self, Element, Outcome, Study, Update},
     theme,
@@ -28,7 +30,7 @@ use crate::{
 };
 use eframe::egui::{self, Align2, Color32, FontId, Pos2, Rect, Sense, Ui, pos2, vec2};
 use fem_core::{ElementType, End, P3};
-use fem_geom::{CutPlane, FaceKind};
+use fem_geom::{CutPlane, FaceKind, feature::{Built, Feature, Kind as Shape}};
 use fem_mesh::{HexMesh, Seeds};
 use tool::{Tab, Tool};
 use std::{path::{Path, PathBuf}, sync::{Arc, mpsc::{Receiver, TryRecvError}}};
@@ -87,6 +89,23 @@ struct Results {
     outcome: Outcome,
 }
 
+/// 正在新增或修改的建模特徵。
+struct Making {
+    feature: Feature,
+    /// 做這一步之前的零件。
+    base: Built,
+    /// 修改第幾個特徵；新增時沒有。
+    editing: Option<usize>,
+    /// 開始時的內容，用來判斷有沒有改過。
+    before: Shape,
+    /// 目前的預覽是照這個內容算的。
+    shown: Option<Shape>,
+    /// 會掃過的範圍，畫成線條。
+    preview: Vec<Vec<P3>>,
+    /// 現在的設定做不出來的原因。
+    problem: Option<String>,
+}
+
 pub struct App {
     scene: Scene,
     study: Study,
@@ -129,6 +148,11 @@ pub struct App {
     message: String,
     /// 和 Abaqus 比對的說明。
     comparison: Option<String>,
+    /// 建模工具的設定。
+    options: model::Options,
+    making: Option<Making>,
+    /// 正在畫的草圖。
+    draft: Option<draft::Draft>,
     guard: guard::Guard,
     inbox: Inbox,
 }
@@ -169,8 +193,11 @@ impl App {
             force: [0.0, 0.0, -1000.0],
             velocity: [0.0, 0.0, -1.0],
             motion: Motion::default(),
-            message: "開啟 STEP 檔，或從範例開始".into(),
+            message: "開啟 STEP 檔、從範例開始，或自己建模".into(),
             comparison: None,
+            options: model::Options::default(),
+            making: None,
+            draft: None,
             guard: guard::Guard::default(),
             inbox: Inbox::default(),
         }
@@ -218,11 +245,7 @@ impl App {
         self.message = match self.scene.load(step) {
             Ok(warnings) => {
                 self.name = name.into();
-                self.path = None;
-                self.study.conditions.clear();
-                self.study.shell.faces.clear();
-                self.study.contact = contact::Contact::default();
-                self.study.shell.custom.clear();
+                self.forget_model();
                 self.model_replaced();
                 self.seeds = Seeds::size(nice(self.scene.diagonal() / 40.0));
                 self.mark_saved();
@@ -234,6 +257,26 @@ impl App {
             }
             Err(e) => format!("{name}：{e}"),
         };
+    }
+
+    /// 換模型時，清掉只屬於舊模型的設定。材料與分析方法留著。
+    fn forget_model(&mut self) {
+        self.path = None;
+        self.study.conditions.clear();
+        self.study.shell.faces.clear();
+        self.study.contact = contact::Contact::default();
+        self.study.shell.custom.clear();
+    }
+
+    /// 從空白開始建模。
+    fn start_empty(&mut self) {
+        self.scene = Scene::default();
+        self.name.clear();
+        self.forget_model();
+        self.model_replaced();
+        self.open_tool(Tool::Extrude);
+        self.mark_saved();
+        self.message = "選一個平面，開始畫草圖".into();
     }
 
     pub fn save(&mut self, path: &Path) {
@@ -248,13 +291,27 @@ impl App {
     }
 
     fn save_somewhere(&mut self) {
+        if self.unfinished() {
+            return;
+        }
         match self.path.clone() {
             Some(path) => self.save(&path),
             None => self.save_as(),
         }
     }
 
+    /// 正在建模時先不要存檔，做到一半的東西存不進去。
+    fn unfinished(&mut self) -> bool {
+        if self.making.is_some() {
+            self.message = "建模的步驟還沒做完。先按「完成」或「取消」，再存檔".into();
+        }
+        self.making.is_some()
+    }
+
     fn save_as(&mut self) {
+        if self.unfinished() {
+            return;
+        }
         if let Some(path) = files::ask_where("FEMCraft 專案", "femcraft", format!("{}.femcraft", self.name)) {
             self.save(&path);
         }
@@ -317,6 +374,7 @@ impl App {
     // 上游一改，下游就作廢：幾何 → 網格 → 結果。
 
     fn model_replaced(&mut self) {
+        (self.making, self.draft) = (None, None);
         self.open_tool(Tool::CutPlane);
         self.geometry_changed();
         if let Some(b) = self.scene.bounds() {
@@ -332,7 +390,7 @@ impl App {
         self.beam.members = None;
         // 切割後可以接著再點，不必重按工具；線切完就沒有了，要換回一般的切割。
         if self.tool.tab() == Tab::Model && self.blocked(tool::Item::Tool(self.tool)).is_some() {
-            self.tool = Tool::CutPlane;
+            self.tool = self.first_model_tool();
         }
         self.pick = self.tool.pick();
         self.mesh_outdated();
@@ -351,12 +409,12 @@ impl App {
         }
     }
 
-    /// 切割或復原後，把條件與殼面轉到新的面上。
-    fn carry_conditions(&mut self, old: &[Part]) {
+    /// 切割、改尺寸或復原後，把條件與殼面轉到新的面上。
+    fn carry_conditions(&mut self, old: &Snapshot) {
         let Study { conditions, shell, .. } = &mut self.study;
         let custom = shell.custom.iter_mut().map(|c| &mut c.faces);
         for faces in conditions.iter_mut().map(|c| &mut c.faces).chain([&mut shell.faces]).chain(custom) {
-            *faces = faces.iter().flat_map(|&f| self.scene.successors(old, f)).collect();
+            *faces = faces.iter().flat_map(|&f| self.scene.followers(old, f)).collect();
             faces.sort_unstable();
             faces.dedup();
         }
@@ -389,7 +447,7 @@ impl App {
     }
 
     fn cut(&mut self, cut: Cut) {
-        let old = self.scene.parts.clone();
+        let old = self.scene.snapshot();
         let seeded = !self.seeds.edges.is_empty();
         self.message = match self.scene.cut(cut) {
             Ok(false) => "沒有切到任何實體".into(),
@@ -644,7 +702,7 @@ impl App {
             pos2(rect.left() + ((x + 1.0) * 0.5 * w) as f32, rect.top() + ((1.0 - y) * 0.5 * h) as f32)
         };
         // 看結果時點一下不選面，否則會跳回幾何畫面。
-        if response.clicked() && self.tool.tab() != Tab::Result
+        if response.clicked() && self.tool.tab() != Tab::Result && self.making.is_none()
             && let Some(p) = response.interact_pointer_pos()
         {
             // 選的一律是幾何，所以在網格或結果畫面點選時先切回幾何。
@@ -667,8 +725,12 @@ impl App {
             self.redraw();
         }
         viewport::paint(ui.painter(), rect, self.drawing.clone(), camera.view_proj(aspect), camera.axes()[2]);
-        if self.tool == Tool::CutPlane && self.view == View::Geometry {
-            self.paint_plane(ui.painter(), &to_screen);
+        if self.view == View::Geometry {
+            if self.tool == Tool::CutPlane {
+                self.paint_plane(ui.painter(), &to_screen);
+            }
+            self.paint_support(ui.painter(), &to_screen);
+            self.paint_making(ui.painter(), &to_screen);
         }
         let accent = Color32::from_rgb(230, 80, 20);
         match &self.pick {
@@ -852,7 +914,7 @@ impl eframe::App for App {
         egui::Panel::top("ribbon").frame(ribbon::ribbon_frame()).show(ui, |ui| self.ribbon(ui));
         egui::Panel::bottom("status").show(ui, |ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                ui.weak("拖曳：旋轉　Shift+拖曳：平移　捲動：縮放");
+                ui.weak(if self.draft.is_some() { "拖曳：平移　捲動：縮放　Esc：停止目前的圖形" } else { "拖曳：旋轉　Shift+拖曳：平移　捲動：縮放" });
                 // 說明太長時換行，不要蓋到右邊的字。
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| ui.add(egui::Label::new(&self.message).wrap()));
             });
@@ -860,8 +922,11 @@ impl eframe::App for App {
         egui::Panel::left("side").default_size(300.0).size_range(220.0..=520.0).show(ui, |ui| {
             // 高度固定，換工具時上下兩塊才不會跳動；中間的線可以拖。
             let height = ui.available_height();
-            egui::Panel::top("tree").resizable(true).default_size(0.5 * height).size_range(90.0..=(height - 120.0).max(91.0)).show(ui, |ui| self.tree(ui));
-            egui::CentralPanel::default_margins().show(ui, |ui| self.panel(ui));
+            egui::Panel::top("tree").resizable(true).default_size(0.5 * height).size_range(90.0..=(height - 120.0).max(91.0)).show(ui, |ui| {
+                // 做到一半時換掉模型，會弄丟正在做的東西。
+                ui.add_enabled_ui(self.making.is_none(), |ui| self.tree(ui));
+            });
+            egui::CentralPanel::default_margins().show(ui, |ui| if self.draft.is_some() { self.draft_panel(ui) } else { self.panel(ui) });
         });
         if self.view == View::Result
             && let Some(r) = &mut self.results
@@ -874,7 +939,15 @@ impl eframe::App for App {
                 }
             });
         }
-        egui::CentralPanel::no_frame().show(ui, |ui| if self.scene.parts.is_empty() { self.welcome(ui) } else { self.viewport(ui) });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            if self.draft.is_some() {
+                self.canvas(ui);
+            } else if self.scene.parts.is_empty() && self.making.is_none() && !self.tool.builds() {
+                self.welcome(ui);
+            } else {
+                self.viewport(ui);
+            }
+        });
     }
 }
 
@@ -970,7 +1043,7 @@ mod tests {
         let h = window();
         assert!(h.state().scene.parts.is_empty() && h.state().view == View::Geometry);
         h.get_by_label("還沒有模型");
-        h.get_by_label("開啟 STEP 檔，或從範例開始");
+        h.get_by_label("開啟 STEP 檔、從範例開始，或自己建模");
     }
 
     #[test]
@@ -1022,7 +1095,12 @@ mod tests {
     fn desktop_and_browser_give_the_same_answers() {
         let cases: Vec<serde_json::Value> = serde_json::from_str(include_str!("../../../web/cases.json")).unwrap();
         for mut case in cases {
-            case["project"]["step"] = if case["step"] == "two_blocks" { BLOCKS } else { BEAM }.into();
+            case["project"]["step"] = match case["step"].as_str() {
+                Some("two_blocks") => BLOCKS,
+                // 自己建模的零件沒有 STEP。
+                Some("") => "",
+                _ => BEAM,
+            }.into();
             let mut h = window();
             let a = h.state_mut();
             a.open_file(&Chosen { path: "a.femcraft".into(), bytes: Some(case["project"].to_string().into_bytes()) });
@@ -1044,6 +1122,18 @@ mod tests {
         assert_eq!(a.seeds.size, 2.0);
         a.import("壞", "不是 STEP");
         assert!(a.message.starts_with("壞：") && a.name == "新");
+    }
+
+    #[test]
+    fn start_empty_forgets_the_old_model() {
+        let mut h = loaded();
+        let a = h.state_mut();
+        (a.study.e, a.path) = (1.0, Some("舊.femcraft".into()));
+        a.start_empty();
+        assert!(a.scene.parts.is_empty() && a.study.conditions.is_empty() && a.mesh.is_none() && a.path.is_none() && a.name.is_empty());
+        assert!(a.tool == Tool::Extrude && !a.unsaved() && a.study.e == 1.0);
+        h.run();
+        h.get_by_label("開始畫草圖");
     }
 
     #[test]
@@ -1092,7 +1182,7 @@ mod tests {
         a.study.conditions[0].faces = vec![face(&a.scene, TOP)];
         a.study.conditions[1].faces.clear();
         a.study.shell.faces = vec![face(&a.scene, TOP)];
-        let old = a.scene.parts.clone();
+        let old = a.scene.snapshot();
         a.scene.cut(x(30.0)).unwrap();
         a.carry_conditions(&old);
         assert_eq!(a.study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [2]);
@@ -1148,7 +1238,7 @@ mod tests {
         let a = h.state_mut();
         let custom = |a: &App| a.study.shell.custom.iter().map(|c| (c.thickness, c.faces.len())).collect::<Vec<_>>();
         a.study.shell.custom = vec![crate::shell::Custom { thickness: 3.0, faces: vec![face(&a.scene, TOP)] }];
-        let old = a.scene.parts.clone();
+        let old = a.scene.snapshot();
         a.scene.cut(x(30.0)).unwrap();
         a.carry_conditions(&old);
         assert_eq!(custom(a), [(3.0, 2)]);

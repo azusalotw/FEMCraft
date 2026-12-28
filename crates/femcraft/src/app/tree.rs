@@ -22,6 +22,7 @@ impl App {
         ScrollArea::vertical().id_salt("tree").auto_shrink(false).show(ui, |ui| {
             if self.scene.parts.is_empty() {
                 ui.weak("還沒有模型");
+                ui.weak("畫好的每一步會列在這裡，點一下就能修改");
                 return;
             }
             let mut go = None;
@@ -32,7 +33,10 @@ impl App {
                     go = Some(tab);
                 }
                 match tab {
-                    Tab::Model => self.part_rows(ui),
+                    Tab::Model => {
+                        self.feature_rows(ui);
+                        self.part_rows(ui);
+                    }
                     Tab::Load => self.condition_rows(ui),
                     _ => {}
                 }

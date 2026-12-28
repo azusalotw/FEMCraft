@@ -121,8 +121,8 @@ fn cut_a_plate_and_undo() {
     h.get_by_label("已切割，現在有 4 塊");
     press(&mut h, "建模", "三點切割");
     shot(&mut h, "plate-2-vertices");
-    press(&mut h, "建模", "復原切割");
-    press(&mut h, "建模", "復原切割");
+    press(&mut h, "建模", "復原");
+    press(&mut h, "建模", "復原");
     h.get_by_label_contains("第 1 塊：187433.6 mm³");
     assert!(h.query_by_label_contains("第 2 塊").is_none());
 }
@@ -814,4 +814,96 @@ fn web_test_clicks_the_right_buttons() {
         }
         check(&h, Role::Button, name, &button["at"]);
     }
+}
+
+/// 在草圖畫布上點 (u, v) mm。`half` 是畫布一開始看到的範圍：原點在中央，短邊的八成是 `2 * half`。
+fn click_sketch(h: &mut Window, half: f32, u: f32, v: f32) {
+    let rect = h.get_by_label("草圖畫布").rect();
+    let scale = 0.8 * rect.width().min(rect.height()) / (2.0 * half);
+    let at = rect.center() + Vec2::new(u, -v) * scale;
+    click_at(h, at.x, at.y);
+}
+
+/// 工具列上的按鈕；草圖的工具沒有分頁。
+fn tool(h: &mut Window, name: &str) {
+    h.get_by_role_and_label(Role::Button, name).click();
+    h.run();
+}
+
+/// 從零開始：畫底板、鑽孔、倒圓角，再改尺寸，最後切網格分析。
+#[test]
+fn model_a_plate_from_nothing() {
+    let mut h = window();
+    click(&mut h, "自己畫零件");
+    shot(&mut h, "model-1-plane");
+    click(&mut h, "開始畫草圖");
+    tool(&mut h, "矩形");
+    click_sketch(&mut h, 60.0, 0.0, 0.0);
+    click_sketch(&mut h, 60.0, 50.0, 30.0);
+    shot(&mut h, "model-2-rectangle");
+    enter(&mut h, "線 1 長度", "80");
+    enter(&mut h, "線 2 長度", "40");
+    status(&h, "所有線條都已經固定");
+    shot(&mut h, "model-3-dimensions");
+    tool(&mut h, "完成草圖");
+    enter(&mut h, "深度", "10");
+    shot(&mut h, "model-4-depth");
+    click(&mut h, "完成");
+    h.get_by_label("第 1 塊：32000.0 mm³");
+    shot(&mut h, "model-5-plate");
+
+    // 在頂面畫圓，貫穿成孔。
+    press(&mut h, "建模", "拉伸");
+    click(&mut h, "上");
+    let rect = h.get_by_label("3D 畫面").rect();
+    click_at(&mut h, rect.center().x, rect.center().y);
+    h.get_by_label("草圖會畫在選取的平面上");
+    click(&mut h, "開始畫草圖");
+    tool(&mut h, "圓");
+    for (u, v) in [("40", "20"), ("50", "20")] {
+        enter(&mut h, "水平", u);
+        enter(&mut h, "垂直", v);
+        click(&mut h, "點這個座標");
+    }
+    enter(&mut h, "圓 1 直徑", "16");
+    shot(&mut h, "model-6-hole");
+    tool(&mut h, "完成草圖");
+    click(&mut h, "挖掉");
+    click(&mut h, "貫穿");
+    click(&mut h, "斜");
+    shot(&mut h, "model-7-cut");
+    click(&mut h, "完成");
+    let hole = std::f64::consts::PI * 64.0 * 10.0;
+    h.get_by_label(&format!("第 1 塊：{:.1} mm³", 32000.0 - hole));
+    shot(&mut h, "model-8-plate");
+
+    // 改底板的厚度，孔跟著變深。
+    click(&mut h, "拉伸 1：10 mm");
+    enter(&mut h, "深度", "20");
+    click(&mut h, "完成");
+    h.get_by_label(&format!("第 1 塊：{:.1} mm³", 2.0 * (32000.0 - hole)));
+    shot(&mut h, "model-9-thicker");
+    press(&mut h, "建模", "復原");
+    h.get_by_label(&format!("第 1 塊：{:.1} mm³", 32000.0 - hole));
+}
+
+/// 旋轉做管子，再切網格。
+#[test]
+fn model_a_pipe_by_revolving() {
+    let mut h = window();
+    click(&mut h, "自己畫零件");
+    tool(&mut h, "旋轉");
+    click(&mut h, "XZ（前視）");
+    click(&mut h, "開始畫草圖");
+    tool(&mut h, "矩形");
+    click_sketch(&mut h, 60.0, 20.0, 0.0);
+    click_sketch(&mut h, 60.0, 30.0, 40.0);
+    tool(&mut h, "完成草圖");
+    enter(&mut h, "角度", "90");
+    shot(&mut h, "pipe-1-angle");
+    click(&mut h, "完成");
+    h.get_by_label(&format!("第 1 塊：{:.1} mm³", std::f64::consts::PI * 500.0 * 40.0 / 4.0));
+    press(&mut h, "網格", "切網格");
+    status(&h, "個元素");
+    shot(&mut h, "pipe-2-mesh");
 }

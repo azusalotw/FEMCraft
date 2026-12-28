@@ -64,7 +64,7 @@ try {
     await message(`已開啟 ${name}`);
   };
   for (const { name, step: file = 'beam', project, expected } of cases) {
-    await open(name, { ...project, step: part(file) });
+    await open(name, { ...project, step: file && part(file) });
     await page.waitForTimeout(300);
     await press('切網格');
     await message('個元素');

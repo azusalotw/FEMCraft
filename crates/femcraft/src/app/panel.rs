@@ -9,6 +9,7 @@ impl App {
     pub(super) fn panel(&mut self, ui: &mut Ui) {
         ui.add_space(6.0);
         ui.heading(self.tool.name());
+        self.making_footer(ui);
         ScrollArea::vertical().id_salt(self.tool.name()).auto_shrink(false).show(ui, |ui| {
             ui.weak(self.tool.help());
             ui.add_space(4.0);
@@ -22,6 +23,7 @@ impl App {
 
     fn settings(&mut self, ui: &mut Ui) {
         match self.tool {
+            Tool::Extrude | Tool::Revolve | Tool::Block | Tool::Cylinder | Tool::Fillet | Tool::Chamfer => self.model_panel(ui),
             Tool::CutPlane => self.plane_panel(ui),
             Tool::CutPoints | Tool::SplitFace | Tool::SplitBody => {}
             Tool::CutFace => self.cut_face_panel(ui),
@@ -72,10 +74,10 @@ impl App {
         }
     }
 
-    /// 復原上一次切割或分割。
+    /// 復原上一次建模、切割或分割。
     pub(super) fn undo(&mut self) {
-        let old = self.scene.parts.clone();
-        let point = matches!(self.scene.cuts.last(), Some(Cut::EdgePoint { .. }));
+        let old = self.scene.snapshot();
+        let point = self.scene.last_was_a_point();
         self.scene.undo();
         if point {
             self.points_changed();

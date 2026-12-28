@@ -8,6 +8,7 @@ use eframe::egui::{Context, Id, Key, Modal, Modifiers, ViewportCommand};
 #[derive(Clone)]
 pub(super) enum Next {
     Close,
+    Empty,
     Open(Chosen),
     Sample(&'static str, &'static str),
 }
@@ -32,6 +33,13 @@ impl App {
     /// 有還沒存的修改。
     pub(crate) fn unsaved(&self) -> bool {
         self.content() != self.guard.saved
+            || self.draft.as_ref().is_some_and(|d| d.changed())
+            || self.making.as_ref().is_some_and(|m| m.feature.kind != m.before)
+    }
+
+    /// 正在問要不要存檔。
+    pub(super) fn asking(&self) -> bool {
+        self.guard.waiting.is_some()
     }
 
     /// 目前的內容不需要再存。
@@ -56,6 +64,7 @@ impl App {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
                 }
             }
+            Next::Empty => self.start_empty(),
             Next::Open(file) => self.open_file(&file),
             Next::Sample(name, step) => self.import(name, step),
         }
@@ -75,7 +84,7 @@ impl App {
         let (mut save, mut discard, mut cancel) = (false, false, ctx.input(|i| i.key_pressed(Key::Escape)));
         Modal::new(Id::unique("unsaved")).show(ctx, |ui| {
             ui.set_max_width(320.0);
-            ui.heading(format!("「{}」有還沒存的修改", self.name));
+            ui.heading(format!("「{}」有還沒存的修改", if self.name.is_empty() { "新零件" } else { &self.name }));
             ui.label("不存檔的話，這些修改會不見。");
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -141,11 +150,11 @@ mod tests {
         let mut h = edited();
         let a = h.state_mut();
         a.replace(Next::Sample("階梯軸", SHAFT));
-        assert!(a.guard.waiting.is_some() && a.name == "方樑");
+        assert!(a.asking() && a.name == "方樑");
         a.guard.waiting = None;
         a.mark_saved();
         a.replace(Next::Sample("階梯軸", SHAFT));
-        assert!(a.guard.waiting.is_none() && a.name == "階梯軸");
+        assert!(!a.asking() && a.name == "階梯軸");
     }
 
     #[test]
@@ -154,6 +163,9 @@ mod tests {
         let a = h.state_mut();
         a.proceed(Next::Sample("方樑", BEAM), None);
         assert_eq!(a.scene.parts.len(), 1);
+        a.proceed(Next::Empty, None);
+        assert!(a.scene.parts.is_empty());
+        a.import("方樑", BEAM);
         a.proceed(Next::Open(std::path::Path::new("沒有這個檔案.step").into()), None);
         assert!(a.message.starts_with("無法開啟"));
         a.proceed(Next::Close, None);

@@ -82,6 +82,48 @@ fn shell(mesh: QuadMesh, e: f64, nu: f64, thickness: f64) -> ShellModel {
     ShellModel::new(mesh, Elastic::new(e, nu).unwrap(), Section { thickness, middle: 0.0 })
 }
 
+/// 每個四邊形切成兩個三角形，`lean` 決定第 (i, j) 個的對角線往哪邊斜。
+fn halved(n: usize, mut mesh: QuadMesh, lean: impl Fn(usize, usize) -> bool) -> QuadMesh {
+    mesh.tris = mesh.quads.drain(..).enumerate().flat_map(|(q, [a, b, c, d])| {
+        if lean(q % n, q / n) { [[a, b, c], [a, c, d]] } else { [[a, b, d], [b, c, d]] }
+    }).collect();
+    mesh
+}
+
+/// 手冊沒說四邊形的對角線往哪邊切，粗網格時影響很大，所以只要求網格加密後一致，粗網格的容許差放寬。
+#[test]
+fn s3r_benchmarks() {
+    for (n, want, tolerance) in [(4, 2.587, 0.015), (8, 3.154, 0.002), (18, 3.500, 0.002)] {
+        let quads = cylinder(n, 40f64.to_radians(), 0.0);
+        let mut m = shell(halved(n, quads.mesh, |_, _| false), 3e6, 0.0, 3.0);
+        m.fixed = quads.fixed;
+        m.loads.extend((0..2 * n * n).map(|element| ShellLoad::Traction { element, traction: [0.0, 0.0, -0.625] }));
+        near(-m.solve().unwrap().displacement[n][2] / want, 1.0, tolerance, &format!("S3R 屋頂 {n}×{n}"));
+    }
+    for (n, want, tolerance) in [(10, 1.328, 0.08), (20, 1.674, 0.025)] {
+        let quads = cylinder(n, FRAC_PI_2, 0.3);
+        let mut m = shell(halved(n, quads.mesh, |i, j| (i + j) % 2 == 1), 3e6, 0.3, 3.0);
+        m.fixed = quads.fixed;
+        m.fix(m.mesh.nodes_where(|x| x[2].abs() < 1e-9), &[2, 3, 4]);
+        m.loads.push(ShellLoad::Node { node: 0, force: [0.0, 0.0, -0.25], moment: [0.0; 3] });
+        near(-1e5 * m.solve().unwrap().displacement[0][2] / want, 1.0, tolerance, &format!("S3R 圓柱 {n}×{n}"));
+    }
+    for (angle, wants) in [(90.0f64, [1.425, 1.462]), (80.0, [1.343, 1.391]), (60.0, [0.812, 0.913]), (40.0, [0.292, 0.346]), (30.0, [0.125, 0.148])] {
+        for ((n, want), tolerance) in [8, 14].into_iter().zip(wants).zip([0.06, 0.015]) {
+            // 對角線朝向板的中心。
+            let mut m = skew(angle, n, |mesh| halved(n, mesh, |i, j| (i < n / 2) == (j < n / 2)));
+            m.loads.extend((0..2 * n * n).map(|element| ShellLoad::Pressure { element, pressure: 1.0 }));
+            near(-1e3 * m.solve().unwrap().displacement[(n + 1) * (n + 1) / 2][2] / want, 1.0, tolerance, &format!("S3R 斜板 {angle}° {n}×{n}"));
+        }
+    }
+    for (thickness, wants, tolerance) in [(0.32, [5.405e-3, 1.696e-3], 0.015), (0.05, [1.383, 0.3417], 0.005)] {
+        for (axis, want) in [(1, wants[0]), (2, wants[1])] {
+            let m = twisted(48, 8, thickness, axis, |mesh| halved(48, mesh, |_, _| true));
+            near(m.solve().unwrap().displacement[48 + 49 * 4][axis] / want, 1.0, tolerance, &format!("S3R 扭轉樑 厚 {thickness} 方向 {axis}"));
+        }
+    }
+}
+
 /// 八分之一或四分之一圓柱：t = 1 有隔板，其他邊對稱。
 fn cylinder(n: usize, angle: f64, nu: f64) -> ShellModel {
     let mesh = surface(n, n, |s, t| {
@@ -114,6 +156,17 @@ fn pinched_cylinder() {
     }
 }
 
+/// 邊長 1 的簡支斜板。
+fn skew(angle: f64, n: usize, cut: impl Fn(QuadMesh) -> QuadMesh) -> ShellModel {
+    let (sin, cos) = angle.to_radians().sin_cos();
+    let mut m = shell(cut(surface(n, n, |s, t| [s + t * cos, t * sin, 0.0])), 30e6, 0.3, 0.01);
+    let edge = (0..(n + 1) * (n + 1)).filter(|i| [0, n].contains(&(i % (n + 1))) || [0, n].contains(&(i / (n + 1))));
+    m.fix(edge, &[2]);
+    m.fix([0], &[0, 1]);
+    m.fix([n], &[1]);
+    m
+}
+
 /// 簡支斜板受均布壓力的中心撓度，mm。
 #[test]
 fn skew_plates() {
@@ -124,18 +177,25 @@ fn skew_plates() {
         (40.0, [0.371, 0.353, 0.351]),
         (30.0, [0.153, 0.151, 0.149]),
     ] {
-        let (sin, cos) = angle.to_radians().sin_cos();
         for (n, want) in [4, 8, 14].into_iter().zip(wants) {
-            let mut m = shell(surface(n, n, |s, t| [s + t * cos, t * sin, 0.0]), 30e6, 0.3, 0.01);
-            let edge = (0..(n + 1) * (n + 1)).filter(|i| [0, n].contains(&(i % (n + 1))) || [0, n].contains(&(i / (n + 1))));
-            m.fix(edge, &[2]);
-            m.fix([0], &[0, 1]);
-            m.fix([n], &[1]);
+            let mut m = skew(angle, n, |mesh| mesh);
             m.loads.extend((0..n * n).map(|element| ShellLoad::Pressure { element, pressure: 1.0 }));
             let s = m.solve().unwrap();
             near(-1e3 * s.displacement[(n + 1) * (n + 1) / 2][2], want, 0.0015, &format!("斜板 {angle}° {n}×{n}"));
         }
     }
+}
+
+/// 扭轉 90 度的懸臂樑，端點中央受單位力。
+fn twisted(n: usize, k: usize, thickness: f64, axis: usize, cut: impl Fn(QuadMesh) -> QuadMesh) -> ShellModel {
+    let mesh = surface(n, k, |s, t| {
+        let (sin, cos) = (FRAC_PI_2 * s).sin_cos();
+        [12.0 * s, -1.1 * (t - 0.5) * sin, 1.1 * (t - 0.5) * cos]
+    });
+    let mut m = shell(cut(mesh), 29e6, 0.22, thickness);
+    m.fix(m.mesh.nodes_where(|x| x[0] == 0.0), &ALL);
+    m.loads.push(ShellLoad::Node { node: n + (n + 1) * k / 2, force: std::array::from_fn(|a| f64::from(a == axis)), moment: [0.0; 3] });
+    m
 }
 
 /// 扭轉 90 度的樑，元素不是平面。粗網格還差到 2.5%，原因不明，可能是節點法線的算法不同。
@@ -150,15 +210,8 @@ fn twisted_beam() {
         (48, 8, 0.05, [1.388, 0.3428], 0.005),
     ] {
         for (axis, want) in [(1, wants[0]), (2, wants[1])] {
-            let mesh = surface(n, k, |s, t| {
-                let (sin, cos) = (FRAC_PI_2 * s).sin_cos();
-                [12.0 * s, -1.1 * (t - 0.5) * sin, 1.1 * (t - 0.5) * cos]
-            });
-            let mut m = shell(mesh, 29e6, 0.22, thickness);
-            m.fix(m.mesh.nodes_where(|x| x[0] == 0.0), &ALL);
+            let m = twisted(n, k, thickness, axis, |mesh| mesh);
             let tip = n + (n + 1) * k / 2;
-            let force = std::array::from_fn(|a| f64::from(a == axis));
-            m.loads.push(ShellLoad::Node { node: tip, force, moment: [0.0; 3] });
             near(m.solve().unwrap().displacement[tip][axis] / want, 1.0, tolerance, &format!("扭轉樑 {k}×{n} 厚 {thickness} 方向 {axis}"));
         }
     }

@@ -1,9 +1,9 @@
 //! 寫 Abaqus 輸入檔（.inp）。
 //!
 //! 沙漏控制明確指定 `HOURGLASS=STIFFNESS`，不靠 Abaqus 的預設值；係數不同時寫成倍率。
-//! 壓力用 Abaqus 自己的分布載重，其他載重換算成節點力，兩邊的節點力才會完全相同。
+//! 接觸同樣把剛度寫成和這裡相同的數字。壓力用 Abaqus 自己的分布載重，其他載重換算成節點力，兩邊的節點力才會完全相同。
 
-use fem_core::{Amplitude, ElementType, Explicit, Load, Model, Nonlinear, Result, Section, ShellLoad, ShellModel};
+use fem_core::{Amplitude, ContactPair, ElementType, Explicit, Load, Model, Nonlinear, Result, Section, ShellLoad, ShellModel};
 use std::{collections::BTreeMap, fmt::Write};
 
 /// 實體模型的分析方式。
@@ -109,6 +109,52 @@ fn field(out: &mut String, plastic: bool) {
     line!(out, "*NODE OUTPUT\nU, RF\n*ELEMENT OUTPUT, DIRECTIONS=YES\n{}", if plastic { "S, PEEQ" } else { "S" });
 }
 
+/// 一組表面：每行是元素與它的面。
+fn surface(out: &mut String, name: &str, faces: &[(usize, usize)]) {
+    line!(out, "*SURFACE, TYPE=ELEMENT, NAME={name}");
+    faces.iter().for_each(|(e, f)| { line!(out, "{}, S{}", e + 1, f + 1); });
+}
+
+/// 接觸面與接觸性質，回傳 `*CONTACT PAIR` 的內容。Abaqus/Explicit 要把它放在 step 裡。
+fn contact(out: &mut String, pairs: &[ContactPair], step: &Step) -> String {
+    let explicit = matches!(step, Step::Explicit(_));
+    let mut assigned = String::new();
+    for (i, p) in pairs.iter().enumerate() {
+        let i = i + 1;
+        surface(out, &format!("SLAVE-{i}"), &p.slave);
+        surface(out, &format!("MASTER-{i}"), &p.master);
+        line!(out, "*SURFACE INTERACTION, NAME=CONTACT-{i}");
+        if p.friction > 0.0 {
+            line!(out, "*FRICTION{}\n{}", if explicit { "" } else { ", SLIP TOLERANCE=0.005" }, number(p.friction));
+        }
+        let option = if explicit {
+            ", MECHANICAL CONSTRAINT=PENALTY"
+        } else {
+            line!(out, "*SURFACE BEHAVIOR, PENALTY=LINEAR\n{}", number(p.stiffness));
+            // 一開始的小重疊不產生應力，兩邊的做法相同。
+            if matches!(step, Step::Nonlinear(Nonlinear { large: true, .. })) {
+                ", TYPE=SURFACE TO SURFACE, ADJUST=0."
+            } else {
+                ", TYPE=SURFACE TO SURFACE, ADJUST=0., SMALL SLIDING"
+            }
+        };
+        line!(assigned, "*CONTACT PAIR, INTERACTION=CONTACT-{i}{option}\nSLAVE-{i}, MASTER-{i}");
+    }
+    assigned
+}
+
+/// 每個節點的初速度。
+fn velocities(out: &mut String, velocity: &[[f64; 3]]) {
+    if velocity.iter().any(|v| *v != [0.0; 3]) {
+        line!(out, "*INITIAL CONDITIONS, TYPE=VELOCITY");
+    }
+    for (n, v) in velocity.iter().enumerate() {
+        for (d, &v) in v.iter().enumerate().filter(|(_, v)| **v != 0.0) {
+            line!(out, "{}, {}, {}", n + 1, d + 1, number(v));
+        }
+    }
+}
+
 /// 實體模型。`title` 只留下 ASCII 的部分。
 pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
     let mut out = String::new();
@@ -134,6 +180,12 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
         _ => {}
     }
 
+    let pairs = model.contact_pairs()?;
+    let assigned = contact(&mut out, &pairs, step);
+    if !matches!(step, Step::Explicit(_)) {
+        out += &assigned;
+    }
+
     let mut option = "";
     let mut plastic = false;
     match step {
@@ -149,8 +201,12 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
                 option = ", AMPLITUDE=RISE";
                 line!(out, "*AMPLITUDE, NAME=RISE, DEFINITION=SMOOTH STEP\n0., 0., {}, 1.", number(e.duration));
             }
+            velocities(&mut out, &model.velocity);
+            // 零件會移動時，要用移動後的位置找接觸，Abaqus 必須打開 NLGEOM。
+            let large = if pairs.is_empty() { "NO" } else { "YES" };
             // 這裡沒有二次的體積黏性。
-            line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*DYNAMIC, EXPLICIT\n, {}\n*BULK VISCOSITY\n0.06, 0.", number(e.duration));
+            line!(out, "*STEP, NAME=STEP-1, NLGEOM={large}\n*DYNAMIC, EXPLICIT\n, {}\n*BULK VISCOSITY\n0.06, 0.", number(e.duration));
+            out += &assigned;
         }
     }
     boundary(&mut out, &model.fixed);
@@ -165,6 +221,9 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
         field(&mut out, false);
     } else {
         output(&mut out, "", plastic);
+    }
+    if !pairs.is_empty() {
+        line!(out, "*CONTACT OUTPUT\nCSTRESS");
     }
     line!(out, "*END STEP");
     Ok(out)
@@ -298,6 +357,72 @@ mod tests {
         assert!(!t.contains("PRINT, NSET") && !t.contains("EL PRINT"));
         let sudden = Step::Explicit(Explicit { amplitude: Amplitude::Instant, ..e });
         assert!(!solid("", &block(ElementType::C3D8), &sudden).unwrap().contains("AMPLITUDE"));
+    }
+
+    /// 上下兩個方塊，接觸面在 z = 1。下面的是第 1 個元素。
+    fn stacked() -> Model {
+        let mut mesh = Mesh::block([0.0; 3], [1.0; 3], [1; 3]);
+        let top = Mesh::block([0.0, 0.0, 1.0], [1.0, 1.0, 2.0], [1; 3]);
+        mesh.nodes.extend(top.nodes);
+        mesh.hexes.extend(top.hexes.iter().map(|h| h.map(|n| n + 8)));
+        let mut m = Model::new(mesh, Elastic::new(210_000.0, 0.3).unwrap(), ElementType::C3D8);
+        m.fix(0..4, &[0, 1, 2]);
+        m.contact = Some(fem_core::Contact { bodies: vec![0, 1], friction: 0.2 });
+        m
+    }
+
+    #[test]
+    fn static_contact_carries_the_stiffness_and_friction() {
+        let m = stacked();
+        let k = m.contact_pairs().unwrap()[0].stiffness;
+        let n = |large| Step::Nonlinear(Nonlinear { hardening: None, large, increments: 1 });
+        let t = solid("", &m, &n(false)).unwrap();
+        has(&t, "*SURFACE INTERACTION, NAME=CONTACT-1\n*FRICTION, SLIP TOLERANCE=0.005\n2.E-1\n*SURFACE BEHAVIOR, PENALTY=LINEAR\n");
+        has(&t, &format!("PENALTY=LINEAR\n{}\n*CONTACT PAIR, INTERACTION=CONTACT-1, TYPE=SURFACE TO SURFACE, ADJUST=0., SMALL SLIDING\nSLAVE-1, MASTER-1\n*STEP", number(k)));
+        has(&t, "*CONTACT OUTPUT\nCSTRESS\n*END STEP");
+        assert!(!solid("", &m, &n(true)).unwrap().contains("SMALL SLIDING"));
+        let mut glued = m;
+        glued.contact = None;
+        assert!(!solid("", &glued, &n(false)).unwrap().contains("CONTACT"));
+    }
+
+    #[test]
+    fn explicit_contact_belongs_to_the_step() {
+        let mut m = stacked();
+        m.contact.as_mut().unwrap().friction = 0.0;
+        m.velocity = (0..16).map(|i| [0.0, 0.0, if i < 8 { 0.0 } else { -1000.0 }]).collect();
+        let e = Explicit { density: 7.85e-9, duration: 0.002, amplitude: Amplitude::Instant, frames: 20 };
+        let t = solid("", &m, &Step::Explicit(e)).unwrap();
+        has(&t, "*INITIAL CONDITIONS, TYPE=VELOCITY\n9, 3, -1.E3\n");
+        has(&t, "NLGEOM=YES\n*DYNAMIC, EXPLICIT\n");
+        has(&t, "0.06, 0.\n*CONTACT PAIR, INTERACTION=CONTACT-1, MECHANICAL CONSTRAINT=PENALTY\nSLAVE-1, MASTER-1\n");
+        assert!(!t.contains("*FRICTION") && !t.contains("SURFACE BEHAVIOR"));
+    }
+
+    #[test]
+    fn surfaces_name_elements_and_faces_from_one() {
+        let mut t = String::new();
+        surface(&mut t, "A", &[(0, 5), (11, 0)]);
+        assert_eq!(t, "*SURFACE, TYPE=ELEMENT, NAME=A\n1, S6\n12, S1\n");
+    }
+
+    #[test]
+    fn contact_numbers_every_pair() {
+        let pair = ContactPair { slave: vec![(0, 0)], master: vec![(1, 1)], stiffness: 5.0, friction: 0.0 };
+        let mut t = String::new();
+        let assigned = contact(&mut t, &[pair.clone(), pair], &Step::Linear);
+        assert!(t.contains("NAME=MASTER-2\n2, S2\n") && assigned.ends_with("SLAVE-2, MASTER-2\n"));
+        assert_eq!(contact(&mut t, &[], &Step::Linear), "");
+    }
+
+    #[test]
+    fn velocities_skip_nodes_at_rest() {
+        let mut t = String::new();
+        velocities(&mut t, &[[0.0; 3], [2.0, 0.0, -1.0]]);
+        assert_eq!(t, "*INITIAL CONDITIONS, TYPE=VELOCITY\n2, 1, 2.E0\n2, 3, -1.E0\n");
+        t.clear();
+        velocities(&mut t, &[[0.0; 3]]);
+        assert!(t.is_empty());
     }
 
     #[test]

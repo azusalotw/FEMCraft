@@ -48,8 +48,8 @@ impl Dynamic {
         }
     }
 
-    /// 結果有哪些地方要提醒使用者。`diagonal` 是模型的大小。
-    pub fn warnings(&self, h: &History, largest: f64, diagonal: f64) -> String {
+    /// 結果有哪些地方要提醒使用者。`diagonal` 是模型的大小，`moving` 是有沒有零件一開始就在動。
+    pub fn warnings(&self, h: &History, largest: f64, diagonal: f64, moving: bool) -> String {
         let mut out = String::new();
         let peak = |f: fn(&fem_core::Energy) -> f64| h.frames.iter().map(|x| f(&x.energy)).fold(0.0, f64::max);
         let hourglass = peak(|e| e.hourglass) / peak(|e| e.strain);
@@ -57,10 +57,10 @@ impl Dynamic {
             out += &format!("。注意：沙漏能量佔 {:.0}%，網格太粗，請縮小元素", 100.0 * hourglass);
         }
         if largest > 0.1 * diagonal {
-            out += "。注意：位移很大，但本程式只適用小變形，請檢查固定、載重與單位";
+            out += "。注意：零件變形或轉動很大，但動態分析只適用小變形，請檢查固定、載重與單位";
         }
         if let Some(e) = h.frames.last().map(|f| f.energy)
-            && self.gradual && e.kinetic > 0.05 * e.strain
+            && self.gradual && !moving && e.kinetic > 0.05 * e.strain
         {
             out += "。注意：力加完時零件還在晃動，想得到靜止的結果請加長分析時間";
         }
@@ -187,6 +187,8 @@ mod tests {
             reaction: Vec::new(),
             nodal_stress: Vec::new(),
             stress: Vec::new(),
+            contact_force: Vec::new(),
+            contact_pressure: Vec::new(),
             energy: fem_core::Energy { kinetic, strain, hourglass, ..Default::default() },
         }
     }
@@ -199,13 +201,15 @@ mod tests {
 
     #[test]
     fn warnings_appear_only_when_needed() {
-        let run = |gradual: bool, frames: Vec<fem_core::Frame>, largest: f64| {
-            Dynamic { gradual, ..Dynamic::default() }.warnings(&History { frames, steps: 1, increment: 1.0 }, largest, 100.0)
+        let warn = |gradual: bool, frames: Vec<fem_core::Frame>, largest: f64, moving: bool| {
+            Dynamic { gradual, ..Dynamic::default() }.warnings(&History { frames, steps: 1, increment: 1.0 }, largest, 100.0, moving)
         };
+        let run = |gradual, frames, largest| warn(gradual, frames, largest, false);
         assert_eq!(run(true, vec![frame(0.0, 1.0, 0.01)], 1.0), "");
         assert!(run(false, vec![frame(0.0, 1.0, 0.2), frame(0.0, 0.5, 0.0)], 1.0).contains("沙漏能量佔 20%"));
-        assert!(run(false, vec![frame(0.0, 1.0, 0.0)], 11.0).contains("位移很大"));
+        assert!(run(false, vec![frame(0.0, 1.0, 0.0)], 11.0).contains("變形或轉動很大"));
         assert!(run(true, vec![frame(0.5, 1.0, 0.0)], 1.0).contains("還在晃動"));
+        assert_eq!(warn(true, vec![frame(0.5, 1.0, 0.0)], 1.0, true), "", "飛行中的零件本來就在動");
         assert_eq!(run(false, vec![frame(0.5, 1.0, 0.0)], 1.0), "", "瞬間加力本來就會晃動");
     }
 
@@ -244,9 +248,7 @@ mod tests {
     fn player_steps_and_plays() {
         let states: Vec<State> = (0..3).map(|i| State {
             title: format!("第 {i} 刻"),
-            displacement: Vec::new(),
-            nodal_stress: Vec::new(),
-            nodal_plastic: Vec::new(),
+            ..State::default()
         }).collect();
         let mut h = panel([800.0, 600.0], move |ui, (player, shown, moved): &mut (Player, usize, bool)| {
             *moved = player.show(ui, &states, shown);

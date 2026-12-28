@@ -3,7 +3,7 @@
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
-use crate::{dynamic::{Dynamic, Method}, files, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::{Custom, Shell}, study::{self, Condition, Kind, Study}};
+use crate::{contact::Contact, dynamic::{Dynamic, Method}, files, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::{Custom, Shell}, study::{self, Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,7 @@ use std::path::Path;
 /// 3：加入殼元素。沒用到殼的檔案仍存成 2，只支援 2 的版本也能開。
 /// 4：切割步驟加入邊上的點與面上的線。沒用到時仍存成 2 或 3。
 /// 5：加入塑性與大變形，舊版會把它們忽略掉。沒用到時仍存成 2 到 4。
-/// 6：接觸。
+/// 6：加入接觸與初速度。沒用到時仍存成 2 到 5。
 /// 7：殼加入自動抽中面與個別厚度。沒用到時仍存成較舊的格式。
 const FORMAT: u32 = 7;
 
@@ -44,6 +44,8 @@ pub struct Project {
     dynamic: Dynamic,
     #[serde(default)]
     nonlinear: Nonlinear,
+    #[serde(default, skip_serializing_if = "Contact::is_default")]
+    contact: Contact,
     conditions: Vec<SavedCondition>,
     size: f64,
     edges: Vec<SavedEdge>,
@@ -97,8 +99,9 @@ impl Project {
         let uses_shell = study.element == study::Element::S4R || !study.shell.faces.is_empty() || newer_shell
             || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
         let uses_lines = scene.cuts.iter().any(|c| matches!(c, Cut::EdgePoint { .. } | Cut::FaceLine { .. }));
+        let uses_contact = study.contact.on || study.conditions.iter().any(|c| matches!(c.kind, Kind::Velocity(_)));
         Self {
-            format: if newer_shell { FORMAT } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
+            format: if newer_shell { FORMAT } else if uses_contact { 6 } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
@@ -116,6 +119,7 @@ impl Project {
             method: study.method,
             dynamic: study.dynamic,
             nonlinear: study.nonlinear.clone(),
+            contact: study.contact,
             conditions: study.conditions.iter().map(|c| SavedCondition {
                 kind: c.kind,
                 faces: points(&c.faces),
@@ -178,7 +182,7 @@ impl Project {
                 faces: c.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
             }).filter(|c| !c.faces.is_empty()).collect(),
         });
-        let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic, nonlinear: self.nonlinear.clone() };
+        let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic, nonlinear: self.nonlinear.clone(), contact: self.contact };
         Ok((scene, study, Seeds { size: self.size, edges, points: Vec::new() }, missing))
     }
 }
@@ -378,6 +382,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn contact_and_velocity_are_saved() {
+        let scene = crate::testing::scene(crate::testing::BLOCKS);
+        let top = crate::testing::face(&scene, [30.0, 30.0, 40.0]);
+        let study = Study {
+            contact: Contact { on: true, friction: 0.2 },
+            conditions: vec![Condition { kind: Kind::Velocity([0.0, 0.0, -2.0]), faces: vec![top] }],
+            ..Default::default()
+        };
+        let bytes = serde_json::to_vec(&Project::capture(&scene, &study, &Seeds::size(5.0))).unwrap();
+        let (again, study2, _, missing) = Project::read(&bytes).unwrap().restore().unwrap();
+        assert_eq!((missing, again.bodies()), (0, vec![0, 1]));
+        assert_eq!((study2.contact, study2.conditions), (study.contact, study.conditions));
+    }
+
     fn beam() -> Project {
         Project::capture(&crate::testing::scene(crate::testing::BEAM), &Study::default(), &Seeds::size(5.0))
     }
@@ -392,9 +411,16 @@ mod tests {
         scene.cut(Cut::EdgePoint { point: [50.0, 0.0, 0.0] }).unwrap();
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 4);
         study.nonlinear.large = true;
-        assert_eq!(Project::capture(&scene, &study, &seeds).format, 5);
+        let old = Project::capture(&scene, &study, &seeds);
+        assert_eq!(old.format, 5);
+        assert!(!serde_json::to_string(&old).unwrap().contains("contact"));
+        study.contact.on = true;
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 6);
+        study.contact.on = false;
+        study.conditions.push(Condition { kind: Kind::Velocity([1.0; 3]), faces: vec![(0, 0)] });
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 6);
         study.shell.middle = true;
-        assert_eq!(Project::capture(&scene, &study, &seeds).format, 7);
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
     }
 
     #[test]

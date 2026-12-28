@@ -237,6 +237,54 @@ fn analyse_a_suddenly_loaded_cantilever() {
     assert!(h.query_by_label("播放").is_none());
 }
 
+/// 方塊放在底座上：先用靜力往下壓，再用動態讓它往下撞。
+#[test]
+fn press_and_drop_a_block() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "兩個方塊（接觸）");
+    h.get_by_label_contains("共 2 個實體");
+    enter(&mut h, "元素大小", "4");
+    click(&mut h, "切網格");
+    h.get_by_label_contains("改成「接觸」");
+    click(&mut h, "接觸");
+    click(&mut h, "切網格");
+    h.get_by_label_contains("個節點，最差品質 1.00");
+    shot(&mut h, "blocks-1-mesh");
+
+    // 底座的兩個側面固定，方塊頂面加壓力。
+    select(&mut h, &[(600.0, 510.0), (900.0, 500.0)]);
+    click(&mut h, "固定");
+    select(&mut h, &[(740.0, 240.0)]);
+    click(&mut h, "加壓力");
+    solve(&mut h);
+    let done = status(&h, "計算完成");
+    // 平均是 10 MPa，方塊的邊緣會比較高。
+    let pressure = number_after(&done, "最大接觸壓力 ");
+    assert!((10.0..40.0).contains(&pressure) && !done.contains("注意"), "{done}");
+    shot(&mut h, "blocks-2-pressed");
+    click(&mut h, "顯示");
+    click(&mut h, "接觸壓力 CPRESS (MPa)");
+    // 接觸面朝下，被底座擋住，所以只看底座。
+    click(&mut h, "零件");
+    click(&mut h, "只看第 1 個");
+    shot(&mut h, "blocks-3-pressure");
+
+    click(&mut h, "動態（explicit）");
+    h.get_all_by_label("刪除").nth(1).unwrap().click();
+    h.run();
+    select(&mut h, &[(740.0, 240.0)]);
+    click(&mut h, "加初速度");
+    h.get_by_label("初速度 (0, 0, -1) m/s（整個零件）");
+    enter(&mut h, "分析時間", "0.03");
+    solve(&mut h);
+    let done = status(&h, "計算完成");
+    // 兩根一樣的鋼棒以 1 m/s 對撞是 ρcv/2 = 20 MPa；底座比較大，邊緣也會比較高。
+    let pressure = number_after(&done, "最大接觸壓力 ");
+    assert!((20.0..100.0).contains(&pressure) && !done.contains("注意"), "{done}");
+    shot(&mut h, "blocks-4-impact");
+}
+
 /// 在數字欄位裡輸入新的值。
 fn enter(h: &mut Window, label: &str, value: &str) {
     h.get_by_role_and_label(Role::SpinButton, label).scroll_to_me();

@@ -1,4 +1,4 @@
-// 在真正的瀏覽器裡走完整個流程：開檔、切網格、三種分析、存檔。
+// 在真正的瀏覽器裡走完整個流程：開檔、切網格、各種分析、存檔。
 // 用法：node web/test.mjs 網頁版資料夾 [截圖資料夾]。需要 playwright。
 import assert from 'node:assert/strict';
 import { createReadStream, existsSync, mkdirSync, readFileSync } from 'node:fs';
@@ -20,7 +20,8 @@ await new Promise((done) => server.listen(0, done));
 
 // 題目和桌面版的單元測試共用，兩邊的結果要完全相同。介面畫在畫布上，所以按鈕要用座標點（`mesh` 和 `solve` 是高度）。
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
-const step = read('../crates/fem-geom/tests/data/beam.step');
+const part = (name) => read(`../crates/fem-geom/tests/data/${name}.step`);
+const step = part('beam');
 const cases = JSON.parse(read('cases.json'));
 
 // 沒有 UTF-8 語系時，瀏覽器存不了中文檔名。
@@ -51,8 +52,8 @@ try {
     await chooser.setFiles({ name: `${name}.femcraft`, mimeType: 'application/json', buffer: Buffer.from(JSON.stringify(project)) });
     await message(`已開啟 ${name}`);
   };
-  for (const { name, project, mesh, solve, expected } of cases) {
-    await open(name, { ...project, step });
+  for (const { name, step: file = 'beam', project, mesh, solve, expected } of cases) {
+    await open(name, { ...project, step: part(file) });
     await page.waitForTimeout(300);
     await click(53, mesh);
     await message('個元素');

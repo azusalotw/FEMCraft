@@ -1,7 +1,7 @@
 //! 比對題目：每題都不到 1000 個節點，Abaqus Learning Edition 也能算。
 
 use crate::{Frame, Step, shell, solid};
-use fem_core::{Amplitude, Elastic, ElementType, Explicit, Hardening, Load, Mesh, Model, Nonlinear, P3, QuadMesh, Result, Section, ShellLoad, ShellModel, hex8};
+use fem_core::{Amplitude, Contact, Elastic, ElementType, Explicit, Hardening, Load, Mesh, Model, Nonlinear, P3, QuadMesh, Result, Section, ShellLoad, ShellModel, hex8};
 use std::f64::consts::FRAC_PI_2;
 
 const ALL: [usize; 6] = [0, 1, 2, 3, 4, 5];
@@ -213,6 +213,37 @@ fn vibrating_beam(kind: ElementType) -> Problem {
     Problem::Solid(Box::new(m), Step::Explicit(Explicit { density: 7.85e-9, duration: 2e-3, amplitude: Amplitude::Smooth, frames: 20 }))
 }
 
+/// 底面固定的底座，上面放一個方塊；兩邊的網格對不上，也沒有共用節點。
+fn stacked(kind: ElementType, friction: f64) -> Model {
+    let mut mesh = Mesh::block([0.0; 3], [40.0, 40.0, 10.0], [10, 10, 3]);
+    let (first, base) = (mesh.nodes.len(), mesh.hexes.len());
+    let top = Mesh::block([11.0, 11.0, 10.0], [31.0, 31.0, 30.0], [6; 3]);
+    mesh.nodes.extend(top.nodes);
+    mesh.hexes.extend(top.hexes.iter().map(|h| h.map(|n| n + first)));
+    let bodies = (0..mesh.hexes.len()).map(|e| usize::from(e >= base)).collect();
+    let mut m = Model::new(mesh, steel(), kind);
+    m.fix(m.mesh.nodes_where(|p| p[2] == 0.0), &[0, 1, 2]);
+    m.contact = Some(Contact { bodies, friction });
+    m
+}
+
+/// 往下壓，同時往旁邊推；側向力是摩擦能承受的一半，不會滑走。
+fn pressed_blocks(kind: ElementType) -> Problem {
+    let mut m = stacked(kind, 0.3);
+    push(&mut m, 2, 30.0, [6000.0, 0.0, -40_000.0]);
+    Problem::Solid(Box::new(m), nonlinear(&[], false, 5))
+}
+
+/// 方塊以 1 m/s 往下撞底座。
+fn impact(kind: ElementType) -> Problem {
+    let mut m = stacked(kind, 0.0);
+    m.velocity = vec![[0.0; 3]; m.mesh.nodes.len()];
+    for hex in &m.mesh.hexes[300..] {
+        hex.iter().for_each(|&n| m.velocity[n] = [0.0, 0.0, -1000.0]);
+    }
+    Problem::Solid(Box::new(m), Step::Explicit(Explicit { density: 7.85e-9, duration: 2e-5, amplitude: Amplitude::Instant, frames: 10 }))
+}
+
 /// 受壓圓柱的八分之一。
 fn pinched_cylinder() -> Problem {
     let n = 12;
@@ -311,6 +342,8 @@ pub fn all() -> Vec<Case> {
             Case::new(name("large"), "細長樑大變形，壓力跟著轉向", 0.03, large_deflection(kind)),
             Case::new(name("bending"), "樑受彎，降伏加大變形", 0.05, plastic_bending(kind)),
             Case::new(name("explicit"), "懸臂樑動態受力", 0.05, vibrating_beam(explicit)),
+            Case::new(name("contact"), "兩個方塊接觸，網格對不上，往下壓又往旁邊推", 0.05, pressed_blocks(kind)),
+            Case::new(name("explicit_impact"), "方塊撞底座", 0.10, impact(explicit)),
         ]);
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
@@ -353,6 +386,33 @@ mod tests {
             assert_eq!((f.len(), f[0].time), (1, 1.0), "{}", c.name);
             assert!(f[0].values["U1"].values().any(|v| *v != 0.0));
         }
+    }
+
+    /// 接觸力要和載重平衡，而且不能滑走。
+    #[test]
+    fn pressed_blocks_hold_by_friction() {
+        let Problem::Solid(m, Step::Nonlinear(n)) = pressed_blocks(ElementType::C3D8R) else { panic!() };
+        let path = m.solve_nonlinear(&n, |_| true).unwrap();
+        assert_eq!(path.end, fem_core::End::Complete);
+        let last = path.increments.last().unwrap();
+        let on_block: P3 = std::array::from_fn(|a| last.contact_force[11 * 11 * 4..].iter().map(|f| f[a]).sum());
+        assert!((on_block[0] + 6000.0).abs() < 10.0 && (on_block[2] - 40_000.0).abs() < 10.0, "{on_block:?}");
+    }
+
+    #[test]
+    fn stacked_blocks_share_no_nodes() {
+        let m = stacked(ElementType::C3D8, 0.1);
+        assert_eq!((m.mesh.nodes.len(), m.mesh.hexes.len()), (11 * 11 * 4 + 7 * 7 * 7, 300 + 216));
+        assert_eq!(m.contact_pairs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn impact_stops_the_block() {
+        let Problem::Solid(m, Step::Explicit(e)) = impact(ElementType::C3D8R_EXPLICIT) else { panic!() };
+        assert_eq!(m.velocity.iter().filter(|v| v[2] == -1000.0).count(), 343);
+        let h = m.solve_explicit(&e, |_| true).unwrap();
+        let most = h.frames.iter().flat_map(|f| &f.contact_pressure).copied().fold(0.0, f64::max);
+        assert!((20.0..100.0).contains(&most), "ρcv/2 是 20 MPa，得到 {most}");
     }
 
     #[test]

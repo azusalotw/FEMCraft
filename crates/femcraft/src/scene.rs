@@ -14,6 +14,8 @@ pub struct Part {
     pub meshable: std::result::Result<(), fem_mesh::Unmeshable>,
     /// 畫在平面上的線（邊的編號），以及沿它切體的平面。
     pub lines: Vec<(usize, CutPlane)>,
+    /// 來自 STEP 檔的第幾個零件，切割後不變。
+    pub body: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -58,7 +60,7 @@ impl Scene {
     pub fn load(&mut self, step: &str) -> Result<Vec<String>> {
         let read = read_step(step)?;
         let chord = 5e-4 * diagonal(&read.solids)?;
-        let parts = read.solids.into_iter().map(|s| Part::new(s, chord)).collect::<Result<_>>()?;
+        let parts = read.solids.into_iter().enumerate().map(|(body, s)| Part::new(s, chord, body)).collect::<Result<_>>()?;
         *self = Self { parts, step: step.into(), ..Self::default() };
         Ok(read.warnings)
     }
@@ -101,7 +103,7 @@ impl Scene {
                 parts.push(p.clone());
             } else {
                 for s in pieces {
-                    parts.push(Part::new(s, chord)?);
+                    parts.push(Part::new(s, chord, p.body)?);
                 }
             }
         }
@@ -144,13 +146,23 @@ impl Scene {
                     if distance(on, middle) > 100.0 * tol { lift } else { part.mesh.face_normal(f as u32, on) }
                 });
                 let plane = CutPlane::through(from, to, std::array::from_fn(|i| from[i] + normal[i]))?;
-                *part = Part::new(s.split_face(f, plane)?, chord)?;
+                *part = Part::new(s.split_face(f, plane)?, chord, part.body)?;
                 found = true;
                 // 兩點之間在同一塊上只會有一個面；編號也已經改變。
                 break;
             }
         }
         if found { Ok(parts) } else { Err(Error::Input("這兩點之間沒有可以畫線的面：兩點要在同一個面的邊界上，而且線不能沿著原有的邊")) }
+    }
+
+    /// 每塊屬於哪個零件。
+    pub fn bodies(&self) -> Vec<usize> {
+        self.parts.iter().map(|p| p.body).collect()
+    }
+
+    /// 是不是有兩個以上的零件。
+    pub fn is_assembly(&self) -> bool {
+        self.parts.iter().any(|p| p.body != self.parts[0].body)
     }
 
     /// 使用者加在邊上的點。
@@ -289,13 +301,14 @@ impl Scene {
 }
 
 impl Part {
-    fn new(solid: Solid, chord: f64) -> Result<Self> {
+    fn new(solid: Solid, chord: f64, body: usize) -> Result<Self> {
         Ok(Self {
             mesh: Arc::new(solid.display_mesh(chord)?),
             volume: solid.volume()?,
             meshable: fem_mesh::check(&solid),
             lines: (0..solid.edges().len()).filter_map(|e| Some((e, solid.line_plane(e)?))).collect(),
             solid,
+            body,
         })
     }
 }
@@ -319,6 +332,26 @@ fn diagonal<'a>(solids: impl IntoIterator<Item = &'a Solid>) -> Result<f64> {
 mod tests {
     use super::*;
     use crate::testing::{BEAM, SHAFT, face, scene};
+
+    #[test]
+    fn bodies_survive_cuts_and_undo() {
+        let mut s = scene(crate::testing::BLOCKS);
+        assert_eq!(s.bodies(), [0, 1]);
+        assert!(s.cut(x(30.0)).unwrap());
+        assert_eq!(s.bodies(), [0, 0, 1, 1]);
+        assert!(s.cut(Cut::FaceLine { from: [0.0, 10.0, 20.0], to: [30.0, 10.0, 20.0] }).unwrap());
+        assert_eq!(s.bodies(), [0, 0, 1, 1]);
+        s.undo();
+        s.undo();
+        assert_eq!(s.bodies(), [0, 1]);
+    }
+
+    #[test]
+    fn is_assembly_counts_imported_solids_not_pieces() {
+        let mut s = scene(BEAM);
+        s.cut(x(30.0)).unwrap();
+        assert!(!s.is_assembly() && scene(crate::testing::BLOCKS).is_assembly() && !Scene::default().is_assembly());
+    }
 
     const TOP: P3 = [50.0, 10.0, 10.0];
     const DOWN: P3 = [0.0, 0.0, -1.0];
@@ -530,7 +563,8 @@ mod tests {
 
     #[test]
     fn part_new_collects_what_the_interface_needs() {
-        let p = Part::new(Solid::block([0.0; 3], [2.0, 3.0, 4.0]).unwrap(), 0.1).unwrap();
+        let p = Part::new(Solid::block([0.0; 3], [2.0, 3.0, 4.0]).unwrap(), 0.1, 3).unwrap();
+        assert_eq!(p.body, 3);
         assert!((p.volume - 24.0).abs() < 1e-6 && p.meshable.is_ok() && p.lines.is_empty());
         assert_eq!(p.mesh.edges.len(), 12);
         assert!(scene(SHAFT).parts[0].meshable.is_err());

@@ -4,13 +4,15 @@
 //! 收斂不了時把這一段縮短再試（和 Abaqus 的 automatic incrementation 做法類似）；
 //! 縮到很小還是不行，就停在最後一個平衡的狀態，通常表示零件已經撐不住或開始挫曲。
 
-use crate::{Error, HEX_FACES, Load, Model, P3, Result, Voigt, finite::{Evaluated, Memory}, hex8::{Hex8, Stiffness}, plastic::Hardening, symmetric::Symmetric, system::trustworthy};
+use crate::{Error, HEX_FACES, Load, Model, P3, Result, Voigt, contact::{Block, Grip, Mark, Motion, Response, Surfaces}, finite::{Evaluated, Memory}, hex8::{Hex8, Stiffness}, plastic::Hardening, symmetric::Symmetric, system::trustworthy};
 use faer::{Mat, sparse::{Argsort, Pair, SparseColMat, SymbolicSparseColMat}};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 /// 一段最多迭代幾次。
 const ITERATIONS: usize = 16;
+/// 接觸的位置還在變時，不算在 `ITERATIONS` 內，但連同這些最多迭代幾次。
+const SETTLING: usize = 40;
 /// 不平衡的力相對於外力與反力，小於這個比例就算平衡。
 const TOLERANCE: f64 = 1e-5;
 /// 每段最多縮短到原來的幾分之一。
@@ -41,6 +43,8 @@ pub struct Balance {
     /// 塑性變形消耗、不能恢復的能量。
     pub plastic: f64,
     pub hourglass: f64,
+    /// 接觸面吸收的能量：滑動摩擦消耗的，加上極小的穿透所儲存的。
+    pub contact: f64,
 }
 
 /// 加到某個載重時的結果。
@@ -59,6 +63,10 @@ pub struct Increment {
     pub stress: Vec<Vec<Voigt>>,
     /// 每個元素各積分點的等效塑性應變。
     pub plastic: Vec<Vec<f64>>,
+    /// 其他零件推節點的力，包含摩擦力。沒有接觸時是空的。
+    pub contact_force: Vec<P3>,
+    /// 節點上的接觸壓力。沒有接觸時是空的。
+    pub contact_pressure: Vec<f64>,
     pub energy: Balance,
 }
 
@@ -103,6 +111,10 @@ struct State {
     /// 目前的外力。
     external: Vec<P3>,
     stress: Vec<Vec<Voigt>>,
+    grips: Vec<Grip>,
+    marks: Vec<Option<Mark>>,
+    /// `internal` 裡接觸力的部分。
+    contact: Vec<P3>,
     energy: Balance,
 }
 
@@ -111,21 +123,31 @@ struct Assembled {
     elements: Vec<Evaluated>,
     internal: Vec<P3>,
     external: Vec<P3>,
+    /// 每個元素、每一組接觸面的剛度，依 `Layout` 的順序。
     values: Vec<f64>,
+    contact: Option<Response>,
     /// 還沒加上的指定位移所造成的內力。
     pull: Vec<P3>,
 }
 
-/// 固定不變的部分：未知數編號、稀疏矩陣的形狀、方向不變的載重。
+/// 稀疏矩陣的形狀。接觸的位置改變時要重新安排。
+struct Layout {
+    pattern: SymbolicSparseColMat<usize>,
+    order: Argsort<usize>,
+    solver: Symmetric,
+    /// 除了元素以外，還有哪些節點因為接觸而連在一起。
+    links: Vec<[usize; 8]>,
+}
+
+/// 固定不變的部分：未知數編號、方向不變的載重；還有目前的矩陣形狀。
 struct Problem<'a> {
     model: &'a Model,
     settings: &'a Nonlinear,
     hexes: Vec<Hex8>,
     unknown: Vec<P3Index>,
     count: usize,
-    pattern: SymbolicSparseColMat<usize>,
-    order: Argsort<usize>,
-    solver: Symmetric,
+    layout: Layout,
+    surfaces: Option<Surfaces>,
     /// 全部載重中，方向與大小不變的部分。
     dead: Vec<P3>,
     /// 每個元素上會跟著表面轉向的 (面, 壓力)。
@@ -147,7 +169,7 @@ impl Model {
     ///
     /// 載重加不完時仍回傳 `Ok`，原因在 `end`。
     pub fn solve_nonlinear(&self, settings: &Nonlinear, mut progress: impl FnMut(Trial) -> bool) -> Result<Path> {
-        let problem = Problem::new(self, settings)?;
+        let mut problem = Problem::new(self, settings)?;
         let n = self.mesh.nodes.len();
         let mut now = State {
             load: 0.0,
@@ -156,6 +178,9 @@ impl Model {
             internal: vec![[0.0; 3]; n],
             external: vec![[0.0; 3]; n],
             stress: problem.hexes.iter().map(|el| vec![[0.0; 6]; el.fresh_memory().len()]).collect(),
+            grips: problem.surfaces.as_ref().map(Surfaces::fresh_grips).unwrap_or_default(),
+            marks: Vec::new(),
+            contact: vec![[0.0; 3]; n],
             energy: Balance::default(),
         };
         let mut out = Path { increments: vec![problem.record(&now)], end: End::Complete, iterations: 0 };
@@ -187,7 +212,7 @@ impl Model {
                     step = 0.25 * (target - now.load);
                     if step < SHORTEST * longest {
                         if now.load == 0.0 {
-                            return Err(Error::NoProgress);
+                            return Err(if problem.surfaces.as_ref().is_some_and(Surfaces::floating) { Error::Loose } else { Error::NoProgress });
                         }
                         if out.increments.last().is_some_and(|i| i.load < now.load) {
                             out.increments.push(problem.record(&now));
@@ -208,20 +233,8 @@ impl<'a> Problem<'a> {
         model.check_nodes(n)?;
         let hexes = model.elements()?;
         let (unknown, count) = model.unknowns();
-        // 有拘束的項不必解，位置隨便放在 (0, 0)，數值填 0，每個元素的項數才會一樣多。
-        let pairs: Vec<Pair<usize, usize>> = model.mesh.hexes.iter().flat_map(|hex| {
-            let id = hex.map(|i| unknown[i]);
-            lower().map(move |(r, c)| {
-                let (a, b) = (id[r / 3][r % 3], id[c / 3][c % 3]);
-                if a == usize::MAX || b == usize::MAX { Pair::new(0, 0) } else { Pair::new(a.max(b), a.min(b)) }
-            })
-        }).collect();
-        // 全部都固定時也留一個未知數，後面才不必另外處理。
-        let size = count.max(1);
-        let (pattern, order) = SymbolicSparseColMat::try_new_from_indices(size, size, &pairs).map_err(|_| Error::Singular)?;
-        drop(pairs);
-        let solver = Symmetric::new(&pattern)?;
-
+        let layout = Layout::new(&unknown, count, &model.mesh.hexes, Vec::new())?;
+        let surfaces = Surfaces::new(model, &hexes)?;
         let mut follower = vec![Vec::new(); hexes.len()];
         let mut fixed = model.clone();
         if settings.large {
@@ -234,12 +247,12 @@ impl<'a> Problem<'a> {
             });
         }
         let dead = fixed.load_vector(&hexes);
-        Ok(Self { model, settings, hexes, unknown, count, pattern, order, solver, dead, follower })
+        Ok(Self { model, settings, hexes, unknown, count, layout, surfaces, dead, follower })
     }
 
     /// 從平衡狀態 `from` 把載重加到 `load`。
     fn attempt(
-        &self,
+        &mut self,
         from: &State,
         load: f64,
         guess: Option<(&Vec<P3>, f64)>,
@@ -252,7 +265,11 @@ impl<'a> Problem<'a> {
         }
         let mut smallest = f64::INFINITY;
         let mut worse = 0;
-        for iteration in 1..=ITERATIONS {
+        let mut marks: Option<Vec<Option<Mark>>> = None;
+        // 接觸的位置固定下來之後，迭代了幾次。
+        let mut settled = 0;
+        let mut moved = vec![[0.0; 3]; u.len()];
+        for iteration in 1..=SETTLING {
             if !progress(Trial { done: from.load, target: load, iteration }) {
                 return Err(Error::Stopped);
             }
@@ -262,7 +279,32 @@ impl<'a> Problem<'a> {
                 gap[i][d] = load * v - u[i][d];
                 missing = missing.max((gap[i][d] / if v == 0.0 { 1.0 } else { v }).abs());
             }
-            let Some(all) = self.assemble(&u, &gap, load, &from.memory) else { return Ok(Attempt::Failed) };
+            let motion = Motion {
+                now: &u,
+                before: &from.displacement,
+                grips: &from.grips,
+                large: self.settings.large,
+                first: iteration == 1,
+                last: marks.as_deref().filter(|_| iteration > 5),
+            };
+            let Some(all) = self.assemble(&u, &gap, load, &from.memory, &motion) else {
+                // 剛碰到的一瞬間，修正量可能大到讓元素翻面，退回一半再看看。
+                if marks.is_none() {
+                    return Ok(Attempt::Failed);
+                }
+                for (u, m) in u.iter_mut().zip(&mut moved) {
+                    *m = m.map(|v| 0.5 * v);
+                    *u = sub(*u, *m);
+                }
+                continue;
+            };
+            let closed = |m: &[Option<Mark>]| -> Vec<bool> { m.iter().map(Option::is_some).collect() };
+            let same = match (&all.contact, &marks) {
+                (Some(c), Some(old)) => closed(&c.marks) == closed(old),
+                (Some(_), None) => false,
+                (None, _) => true,
+            };
+            settled += usize::from(same);
 
             let mut rhs = Mat::<f64>::zeros(self.count.max(1), 1);
             let (mut left, mut external, mut reaction) = (0.0, 0.0, 0.0);
@@ -287,24 +329,44 @@ impl<'a> Problem<'a> {
                     return Ok(Attempt::Failed);
                 }
                 // 平衡不代表穩定：剛好站直的柱子超過挫曲載重仍然平衡，但一碰就倒。
-                if self.settings.large && !self.solver.solve_positive(&self.matrix(&all.values)?, &mut rhs) {
-                    return Ok(Attempt::Unstable);
+                if self.settings.large {
+                    self.arrange(all.contact.iter().flat_map(|c| &c.blocks))?;
+                    if !self.layout.solver.solve_positive(&self.matrix(&all.values)?, &mut rhs.clone())
+                        && self.pull_together(&all, &motion, &rhs)?.is_none()
+                    {
+                        return Ok(Attempt::Unstable);
+                    }
                 }
                 return Ok(Attempt::Balanced(Box::new(self.accept(from, load, u, all)), iteration));
             }
             // 剛開始幾次忽大忽小很正常，之後還變差就不必再試。
-            worse += usize::from(iteration > 4 && left > smallest);
-            if worse >= 3 || iteration == ITERATIONS {
+            worse += usize::from(iteration > 4 && same && left > smallest);
+            if worse >= 3 || settled == ITERATIONS || iteration == SETTLING {
                 break;
             }
             smallest = smallest.min(left);
 
             *total += 1;
+            self.arrange(all.contact.iter().flat_map(|c| &c.blocks))?;
             let k = self.matrix(&all.values)?;
             let mut x = rhs.clone();
-            let positive = self.solver.solve_positive(&k, &mut x);
-            // 還沒加載就解不出來，是拘束不足。
-            if from.load == 0.0 && iteration == 1 && !(positive && trustworthy(&k, &x, &rhs)) {
+            let rubbing = all.contact.as_ref().filter(|c| c.blocks.iter().any(|b| b.coupling.is_some()));
+            let mut positive = match rubbing {
+                Some(c) => self.layout.solver.solve_coupled(&k, |x| self.coupling(c, x), &mut x),
+                None => self.layout.solver.solve_positive(&k, &mut x),
+            };
+            let sure = || positive && trustworthy(&k, &x, &rubbing.map_or_else(|| rhs.clone(), |c| &rhs - self.coupling(c, &x)));
+            if all.contact.is_some() {
+                // 有零件還沒碰到東西，先把它拉過去。
+                if !sure() {
+                    match self.pull_together(&all, &motion, &rhs)? {
+                        Some(pulled) => (x, positive) = (pulled, true),
+                        // 還沒加載就解不出來，是拘束不足。
+                        None if from.load == 0.0 && iteration == 1 => return Err(Error::Loose),
+                        None => {}
+                    }
+                }
+            } else if from.load == 0.0 && iteration == 1 && !sure() {
                 return Err(Error::Singular);
             }
             if !positive {
@@ -313,19 +375,22 @@ impl<'a> Problem<'a> {
                     return Ok(Attempt::Failed);
                 }
                 x = rhs;
-                self.solver.solve_any(&k, &mut x);
+                self.arrange(all.contact.iter().flat_map(|c| &c.blocks))?;
+                self.layout.solver.solve_any(&k, &mut x);
             }
             for (i, id) in self.unknown.iter().enumerate() {
                 for a in 0..3 {
-                    u[i][a] += if id[a] == usize::MAX { gap[i][a] } else { x[(id[a], 0)] };
+                    moved[i][a] = if id[a] == usize::MAX { gap[i][a] } else { x[(id[a], 0)] };
+                    u[i][a] += moved[i][a];
                 }
             }
+            marks = all.contact.map(|c| c.marks);
         }
         Ok(Attempt::Failed)
     }
 
     /// 內力、外力與切線剛度。變形大到有元素翻面時沒有答案。
-    fn assemble(&self, u: &[P3], gap: &[P3], load: f64, memory: &[Vec<Memory>]) -> Option<Assembled> {
+    fn assemble(&self, u: &[P3], gap: &[P3], load: f64, memory: &[Vec<Memory>], motion: &Motion) -> Option<Assembled> {
         let mesh = &self.model.mesh;
         let mut values = vec![0.0; LOWER * self.hexes.len()];
         let elements: Vec<(Evaluated, [P3; 8], [P3; 8])> = values.par_chunks_mut(LOWER).enumerate().map(|(e, values)| {
@@ -364,7 +429,63 @@ impl<'a> Problem<'a> {
                 }
             }
         }
-        Some(Assembled { elements: elements.into_iter().map(|e| e.0).collect(), internal, external, values, pull })
+        let contact = self.surfaces.as_ref().map(|s| s.respond(&mesh.nodes, motion));
+        for b in contact.iter().flat_map(|c| &c.blocks) {
+            values.extend(self.entries(b));
+            for (c, &i) in b.nodes.iter().enumerate() {
+                for a in 0..3 {
+                    internal[i][a] += b.force[c][a];
+                    let row = 3 * c + a;
+                    pull[i][a] += (0..24).map(|j| (b.tangent[row][j] + b.coupling.as_ref().map_or(0.0, |k| k[row][j])) * gap[b.nodes[j / 3]][j % 3]).sum::<f64>();
+                }
+            }
+        }
+        Some(Assembled { elements: elements.into_iter().map(|e| e.0).collect(), internal, external, values, contact, pull })
+    }
+
+    /// 接觸的位置改變時，重新安排矩陣的形狀。
+    fn arrange<'b>(&mut self, blocks: impl Iterator<Item = &'b Block>) -> Result<()> {
+        let links: Vec<_> = blocks.map(|b| b.nodes).collect();
+        if links != self.layout.links {
+            self.layout = Layout::new(&self.unknown, self.count, &self.model.mesh.hexes, links)?;
+        }
+        Ok(())
+    }
+
+    /// 接觸剛度中要放進矩陣的項，順序和元素相同。
+    fn entries(&self, b: &Block) -> impl Iterator<Item = f64> {
+        let id = b.nodes.map(|i| self.unknown[i]);
+        lower().map(move |(r, c)| if id[r / 3][r % 3] != usize::MAX && id[c / 3][c % 3] != usize::MAX { b.tangent[r][c] } else { 0.0 })
+    }
+
+    /// 有零件沒有支撐時，加上很軟的彈簧把它拉到剛好碰到，再解一次。還是解不出來就沒有答案。
+    fn pull_together(&mut self, all: &Assembled, motion: &Motion, rhs: &Mat<f64>) -> Result<Option<Mat<f64>>> {
+        let Some(contact) = &all.contact else { return Ok(None) };
+        let springs = self.surfaces.as_ref().map(|s| s.approach(&self.model.mesh.nodes, motion)).unwrap_or_default();
+        self.arrange(contact.blocks.iter().chain(&springs))?;
+        let mut values = all.values.clone();
+        let mut x = rhs.clone();
+        for b in &springs {
+            values.extend(self.entries(b));
+            for (&i, f) in b.nodes.iter().zip(b.force) {
+                (0..3).filter(|&a| self.unknown[i][a] != usize::MAX).for_each(|a| x[(self.unknown[i][a], 0)] -= f[a]);
+            }
+        }
+        let (k, rhs) = (self.matrix(&values)?, x.clone());
+        Ok((self.layout.solver.solve_positive(&k, &mut x) && trustworthy(&k, &x, &rhs)).then_some(x))
+    }
+
+    /// 摩擦力隨壓力改變的部分乘上位移 `x`。
+    fn coupling(&self, contact: &Response, x: &Mat<f64>) -> Mat<f64> {
+        let mut out = Mat::zeros(x.nrows(), 1);
+        for (nodes, k) in contact.blocks.iter().filter_map(|b| Some((b.nodes, b.coupling.as_ref()?))) {
+            let id: [usize; 24] = std::array::from_fn(|i| self.unknown[nodes[i / 3]][i % 3]);
+            let local = id.map(|i| if i == usize::MAX { 0.0 } else { x[(i, 0)] });
+            for (&i, row) in id.iter().zip(k.iter()).filter(|(i, _)| **i != usize::MAX) {
+                out[(i, 0)] += row.iter().zip(&local).map(|(k, x)| k * x).sum::<f64>();
+            }
+        }
+        out
     }
 
     /// 這一段增加的塑性應變，以剛降伏時的應變為單位，取最大的積分點。
@@ -376,16 +497,27 @@ impl<'a> Problem<'a> {
     }
 
     fn matrix(&self, values: &[f64]) -> Result<SparseColMat<usize, f64>> {
-        SparseColMat::new_from_argsort(self.pattern.clone(), &self.order, values).map_err(|_| Error::Singular)
+        SparseColMat::new_from_argsort(self.layout.pattern.clone(), &self.layout.order, values).map_err(|_| Error::Singular)
     }
 
     /// 平衡了，把結果變成新的狀態。
     fn accept(&self, from: &State, load: f64, displacement: Vec<P3>, all: Assembled) -> State {
-        let mut energy = Balance { work: from.energy.work, plastic: from.energy.plastic, ..Default::default() };
-        // 在有拘束的節點，內力就是載重加上反力，所以用內力算的功也包含指定位移作的功。
-        for ((a, b), (v, u)) in from.internal.iter().zip(&all.internal).zip(displacement.iter().zip(&from.displacement)) {
-            energy.work += (0..3).map(|d| 0.5 * (a[d] + b[d]) * (v[d] - u[d])).sum::<f64>();
+        let mut energy = Balance { work: from.energy.work, plastic: from.energy.plastic, contact: from.energy.contact, ..Default::default() };
+        let mut contact = vec![[0.0; 3]; displacement.len()];
+        let (mut grips, mut marks) = (Vec::new(), Vec::new());
+        if let Some(c) = all.contact {
+            for b in &c.blocks {
+                b.nodes.iter().zip(b.force).for_each(|(&i, f)| (0..3).for_each(|a| contact[i][a] += f[a]));
+            }
+            (grips, marks) = (c.grips, c.marks);
         }
+        // 在有拘束的節點，內力就是載重加上反力，所以用內力算的功也包含指定位移作的功。
+        let work = |old: &[P3], new: &[P3]| -> f64 {
+            old.iter().zip(new).zip(displacement.iter().zip(&from.displacement))
+                .map(|((a, b), (v, u))| (0..3).map(|d| 0.5 * (a[d] + b[d]) * (v[d] - u[d])).sum::<f64>()).sum()
+        };
+        energy.work += work(&from.internal, &all.internal);
+        energy.contact += work(&from.contact, &contact);
         let mut state = State {
             load,
             displacement,
@@ -393,6 +525,9 @@ impl<'a> Problem<'a> {
             internal: all.internal,
             external: all.external,
             stress: Vec::with_capacity(all.elements.len()),
+            grips,
+            marks,
+            contact,
             energy,
         };
         for el in all.elements {
@@ -434,8 +569,33 @@ impl<'a> Problem<'a> {
             nodal_plastic,
             stress: s.stress.clone(),
             plastic: s.memory.iter().map(|m| m.iter().map(|m| m.equivalent).collect()).collect(),
+            // `internal` 是節點抵抗的力，和被推的方向相反。
+            contact_force: self.surfaces.as_ref().map_or_else(Vec::new, |_| s.contact.iter().map(|f| f.map(|c| -c)).collect()),
+            contact_pressure: match &self.surfaces {
+                Some(surfaces) if !s.marks.is_empty() => surfaces.nodal_pressure(n, &s.marks),
+                Some(_) => vec![0.0; n],
+                None => Vec::new(),
+            },
             energy: s.energy,
         }
+    }
+}
+
+impl Layout {
+    fn new(unknown: &[P3Index], count: usize, hexes: &[[usize; 8]], links: Vec<[usize; 8]>) -> Result<Self> {
+        // 有拘束的項不必解，位置隨便放在 (0, 0)，數值填 0，每個元素的項數才會一樣多。
+        let pairs: Vec<Pair<usize, usize>> = hexes.iter().chain(&links).flat_map(|hex| {
+            let id = hex.map(|i| unknown[i]);
+            lower().map(move |(r, c)| {
+                let (a, b) = (id[r / 3][r % 3], id[c / 3][c % 3]);
+                if a == usize::MAX || b == usize::MAX { Pair::new(0, 0) } else { Pair::new(a.max(b), a.min(b)) }
+            })
+        }).collect();
+        // 全部都固定時也留一個未知數，後面才不必另外處理。
+        let size = count.max(1);
+        let (pattern, order) = SymbolicSparseColMat::try_new_from_indices(size, size, &pairs).map_err(|_| Error::Singular)?;
+        let solver = Symmetric::new(&pattern)?;
+        Ok(Self { pattern, order, solver, links })
     }
 }
 
@@ -510,8 +670,16 @@ mod tests {
             internal: vec![[0.0; 3]; n],
             external: vec![[0.0; 3]; n],
             stress: vec![vec![[0.0; 6]; 8]; p.hexes.len()],
+            grips: p.surfaces.as_ref().map(Surfaces::fresh_grips).unwrap_or_default(),
+            marks: Vec::new(),
+            contact: vec![[0.0; 3]; n],
             energy: Balance::default(),
         }
+    }
+
+    /// 沒有接觸時的組裝。
+    fn assemble(p: &Problem, u: &[P3], gap: &[P3], load: f64, memory: &[Vec<Memory>]) -> Option<Assembled> {
+        p.assemble(u, gap, load, memory, &Motion { now: u, before: u, grips: &[], large: false, first: false, last: None })
     }
 
     fn sum_x(f: &[P3]) -> f64 {
@@ -546,7 +714,7 @@ mod tests {
         let mut m = pulled(5.0);
         m.loads.push(Load::Force { node: 2, force: [0.0, 3.0, 0.0] });
         let p = Problem::new(&m, &ELASTIC).unwrap();
-        assert_eq!((p.count, p.hexes.len(), p.pattern.nrows()), (8 * 3, 2, 24));
+        assert_eq!((p.count, p.hexes.len(), p.layout.pattern.nrows()), (8 * 3, 2, 24));
         near(sum_x(&p.dead), 5.0);
         assert!(p.follower.iter().all(Vec::is_empty));
 
@@ -558,13 +726,13 @@ mod tests {
 
         // 全部固定時也要能建立。
         m.fix(0..12, &[0, 1, 2]);
-        assert_eq!(Problem::new(&m, &ELASTIC).unwrap().pattern.nrows(), 1);
+        assert_eq!(Problem::new(&m, &ELASTIC).unwrap().layout.pattern.nrows(), 1);
     }
 
     #[test]
     fn attempt_balances_an_elastic_bar() {
         let m = pulled(1.0);
-        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let mut p = Problem::new(&m, &ELASTIC).unwrap();
         let from = rest(&p);
         let mut total = 0;
         let Attempt::Balanced(next, iterations) = p.attempt(&from, 0.5, None, &mut total, &mut |_| true).unwrap() else { panic!("應該平衡") };
@@ -581,12 +749,12 @@ mod tests {
     fn attempt_notices_missing_supports_and_collapse() {
         let mut m = pulled(1.0);
         m.fixed.clear();
-        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let mut p = Problem::new(&m, &ELASTIC).unwrap();
         assert!(matches!(p.attempt(&rest(&p), 1.0, None, &mut 0, &mut |_| true), Err(Error::Singular)));
         // 降伏應力 1、不硬化，拉力 2 不可能平衡。
         let m = pulled(2.0);
         let soft = Nonlinear { hardening: Some(Hardening::new(vec![[1.0, 0.0]]).unwrap()), ..ELASTIC };
-        let p = Problem::new(&m, &soft).unwrap();
+        let mut p = Problem::new(&m, &soft).unwrap();
         assert!(matches!(p.attempt(&rest(&p), 1.0, None, &mut 0, &mut |_| true), Ok(Attempt::Failed)));
     }
 
@@ -596,7 +764,7 @@ mod tests {
         let p = Problem::new(&m, &ELASTIC).unwrap();
         let from = rest(&p);
         let none = vec![[0.0; 3]; 12];
-        let all = p.assemble(&stretched(&m, 0.01), &none, 0.5, &from.memory).unwrap();
+        let all = assemble(&p, &stretched(&m, 0.01), &none, 0.5, &from.memory).unwrap();
         // 應力 1：左端的內力是 -1，右端是 +1，中間抵消。
         let at = |x: f64, f: &[P3]| -> f64 { m.mesh.nodes_where(|p| p[0] == x).iter().map(|&n| f[n][0]).sum() };
         near(at(0.0, &all.internal), -1.0);
@@ -608,7 +776,7 @@ mod tests {
 
         // 還差的指定位移要換成力：整端再拉 0.01，和拉伸時的內力相同。
         let gap: Vec<P3> = m.mesh.nodes.iter().map(|p| [0.01 * p[0], 0.0, 0.0]).collect();
-        let all = p.assemble(&none, &gap, 0.0, &from.memory).unwrap();
+        let all = assemble(&p, &none, &gap, 0.0, &from.memory).unwrap();
         near(at(2.0, &all.pull), 1.0);
     }
 
@@ -621,9 +789,9 @@ mod tests {
         let none = vec![[0.0; 3]; 12];
         // 截面變成 2 倍寬，合力也是 2 倍。
         let wide: Vec<P3> = m.mesh.nodes.iter().map(|p| [0.0, p[1], 0.0]).collect();
-        near(sum_x(&p.assemble(&wide, &none, 1.0, &from.memory).unwrap().external), 8.0);
+        near(sum_x(&assemble(&p, &wide, &none, 1.0, &from.memory).unwrap().external), 8.0);
         let inverted: Vec<P3> = m.mesh.nodes.iter().map(|p| [-2.0 * p[0], 0.0, 0.0]).collect();
-        assert!(p.assemble(&inverted, &none, 1.0, &from.memory).is_none());
+        assert!(assemble(&p, &inverted, &none, 1.0, &from.memory).is_none());
     }
 
     #[test]
@@ -633,7 +801,7 @@ mod tests {
         let p = Problem::new(&m, &settings).unwrap();
         let from = rest(&p);
         let none = vec![[0.0; 3]; 12];
-        let run = |e: f64| p.assemble(&stretched(&m, e), &none, 0.0, &from.memory).unwrap();
+        let run = |e: f64| assemble(&p, &stretched(&m, e), &none, 0.0, &from.memory).unwrap();
         assert_eq!(p.flow(&from, &run(0.005)), 0.0, "還沒降伏");
         let all = run(0.05);
         let most = all.elements.iter().flat_map(|e| &e.memory).map(|m| m.equivalent).fold(0.0, f64::max);
@@ -650,7 +818,7 @@ mod tests {
         let m = pulled(1.0);
         let p = Problem::new(&m, &ELASTIC).unwrap();
         let u: Vec<P3> = m.mesh.nodes.iter().map(|p| if p[0] == 0.0 { [0.0; 3] } else { [0.01 * p[0] * p[1], -0.02 * p[2], 0.01 * p[0]] }).collect();
-        let all = p.assemble(&u, &vec![[0.0; 3]; 12], 0.0, &rest(&p).memory).unwrap();
+        let all = assemble(&p, &u, &vec![[0.0; 3]; 12], 0.0, &rest(&p).memory).unwrap();
         let k = p.matrix(&all.values).unwrap();
         let mut ku = vec![0.0; p.count];
         let mut x = vec![0.0; p.count];
@@ -677,7 +845,7 @@ mod tests {
         let none = vec![[0.0; 3]; 12];
         let step = |from: &State, e: f64, load: f64| {
             let u = stretched(&m, e);
-            let all = p.assemble(&u, &none, load, &from.memory).unwrap();
+            let all = assemble(&p, &u, &none, load, &from.memory).unwrap();
             p.accept(from, load, u, all)
         };
         // 應力 1、應變 0.01、體積 2：能量 0.01；再拉一倍變成四倍。
@@ -754,5 +922,117 @@ mod tests {
     #[test]
     fn sub_subtracts_each_component() {
         assert_eq!(sub([5.0, 7.0, 9.0], [1.0, 2.0, 3.0]), [4.0, 5.0, 6.0]);
+    }
+
+    /// 兩塊 1×1×1 的方塊上下相疊，下面的底部固定、上面受壓，側向都不動。E = 100，ν = 0。
+    fn stacked(friction: f64) -> Model {
+        let (low, high) = (Mesh::block([0.0; 3], [1.0; 3], [1; 3]), Mesh::block([0.0, 0.0, 1.0], [1.0, 1.0, 2.0], [1; 3]));
+        let mut mesh = low;
+        mesh.nodes.extend(high.nodes);
+        mesh.hexes.push(high.hexes[0].map(|i| i + 8));
+        let mut m = Model::new(mesh, Elastic::new(100.0, 0.0).unwrap(), ElementType::C3D8);
+        m.fix(0..4, &[2]);
+        m.fix(0..16, &[0, 1]);
+        m.loads.push(Load::Pressure { element: 1, face: 1, pressure: 2.0 });
+        m.contact = Some(crate::Contact { bodies: vec![0, 1], friction });
+        m
+    }
+
+    fn motion<'a>(u: &'a [P3], from: &'a State) -> Motion<'a> {
+        Motion { now: u, before: &from.displacement, grips: &from.grips, large: false, first: true, last: None }
+    }
+
+    #[test]
+    fn contact_joins_the_equations_of_both_parts() {
+        let m = stacked(0.0);
+        let mut p = Problem::new(&m, &ELASTIC).unwrap();
+        let from = rest(&p);
+        let mut total = 0;
+        let Attempt::Balanced(next, _) = p.attempt(&from, 1.0, None, &mut total, &mut |_| true).unwrap() else { panic!("應該平衡") };
+        // 每塊縮短 0.02；接觸剛度是 10E，所以穿透 0.002。
+        near(next.displacement[4][2], -0.02);
+        near(next.displacement[8][2], -0.022);
+        near(next.displacement[12][2], -0.042);
+        near(next.contact[8..].iter().map(|f| f[2]).sum(), -2.0);
+        near(next.energy.contact, 0.5 * 2.0 * 0.002);
+        let i = p.record(&next);
+        near(i.contact_pressure[4], 2.0);
+        near(i.contact_pressure[8], 2.0);
+        assert_eq!(i.contact_pressure[0], 0.0);
+        near(i.contact_force[8..].iter().map(|f| f[2]).sum(), 2.0);
+        assert!(p.record(&from).contact_pressure.iter().all(|&v| v == 0.0));
+    }
+
+    #[test]
+    fn arrange_changes_the_layout_only_when_contact_moves() {
+        let m = stacked(0.0);
+        let mut p = Problem::new(&m, &ELASTIC).unwrap();
+        let from = rest(&p);
+        let none = vec![[0.0; 3]; 16];
+        let all = p.assemble(&none, &none, 0.0, &from.memory, &motion(&none, &from)).unwrap();
+        let blocks = &all.contact.as_ref().unwrap().blocks;
+        let before = p.layout.pattern.compute_nnz();
+        p.arrange(blocks.iter()).unwrap();
+        assert_eq!(p.layout.links, [blocks[0].nodes]);
+        assert!(p.layout.pattern.compute_nnz() > before, "上下兩塊連在一起了");
+        assert_eq!(all.values.len(), 3 * LOWER);
+        p.arrange([].iter()).unwrap();
+        assert_eq!(p.layout.pattern.compute_nnz(), before);
+    }
+
+    #[test]
+    fn entries_leave_out_fixed_directions() {
+        let m = stacked(0.0);
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let block = Block { nodes: [0, 1, 2, 3, 8, 9, 10, 11], force: [[0.0; 3]; 8], tangent: Box::new([[1.0; 24]; 24]), coupling: None };
+        // 只剩上面 4 個節點的 z 方向。
+        assert_eq!(p.entries(&block).count(), LOWER);
+        assert_eq!(p.entries(&block).sum::<f64>(), 10.0);
+    }
+
+    #[test]
+    fn pull_together_moves_a_part_until_it_touches() {
+        let mut m = stacked(0.0);
+        m.mesh.nodes[8..].iter_mut().for_each(|x| x[2] += 0.1);
+        let mut p = Problem::new(&m, &ELASTIC).unwrap();
+        let from = rest(&p);
+        let none = vec![[0.0; 3]; 16];
+        let all = p.assemble(&none, &none, 0.0, &from.memory, &motion(&none, &from)).unwrap();
+        assert!(all.contact.as_ref().unwrap().blocks.is_empty());
+        let x = p.pull_together(&all, &motion(&none, &from), &Mat::zeros(p.count, 1)).unwrap().unwrap();
+        near(x[(p.unknown[8][2], 0)] - x[(p.unknown[4][2], 0)], -0.1);
+        let bar = pulled(1.0);
+        let mut p = Problem::new(&bar, &ELASTIC).unwrap();
+        let from = rest(&p);
+        let none = vec![[0.0; 3]; 12];
+        let all = assemble(&p, &none, &none, 0.0, &from.memory).unwrap();
+        assert!(p.pull_together(&all, &motion(&none, &from), &Mat::zeros(p.count, 1)).unwrap().is_none(), "沒有接觸");
+    }
+
+    #[test]
+    fn coupling_multiplies_each_block() {
+        let m = stacked(0.5);
+        let p = Problem::new(&m, &ELASTIC).unwrap();
+        let mut k = Box::new([[0.0; 24]; 24]);
+        k[14][17] = 3.0;
+        k[12][17] = 9.0;
+        let block = Block { nodes: [0, 1, 2, 3, 8, 9, 10, 11], force: [[0.0; 3]; 8], tangent: Box::new([[0.0; 24]; 24]), coupling: Some(k) };
+        let all = Response { blocks: vec![block], grips: Vec::new(), marks: Vec::new() };
+        let x = Mat::from_fn(p.count, 1, |i, _| if i == p.unknown[9][2] { 2.0 } else { 0.0 });
+        let y = p.coupling(&all, &x);
+        assert_eq!(y[(p.unknown[8][2], 0)], 6.0);
+        assert_eq!(y.norm_l1(), 6.0, "固定的方向不算");
+    }
+
+    #[test]
+    fn layout_new_covers_elements_and_links() {
+        let m = stacked(0.0);
+        let (unknown, count) = m.unknowns();
+        assert_eq!(count, 12);
+        let l = Layout::new(&unknown, count, &m.mesh.hexes, Vec::new()).unwrap();
+        // 下面那塊 4 個未知數、上面 8 個，各自全部相連。
+        assert_eq!(l.pattern.compute_nnz(), 10 + 36);
+        let l = Layout::new(&unknown, count, &m.mesh.hexes, vec![[4, 5, 6, 7, 8, 9, 10, 11]]).unwrap();
+        assert_eq!((l.pattern.compute_nnz(), l.links.len()), (10 + 36 + 16, 1));
     }
 }

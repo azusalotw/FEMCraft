@@ -11,6 +11,9 @@ pub const BEAM: &str = include_str!("../../fem-geom/tests/data/beam.step");
 pub const H_BEAM: &str = include_str!("../../fem-geom/tests/data/h_beam.step");
 pub const SHAFT: &str = include_str!("../../fem-geom/tests/data/shaft.step");
 
+/// 60×60×20 的底座，中央上面放一個邊長 20 的方塊，是兩個零件。
+pub const BLOCKS: &str = include_str!("../../fem-geom/tests/data/two_blocks.step");
+
 pub fn scene(step: &str) -> Scene {
     let mut s = Scene::default();
     s.load(step).unwrap();

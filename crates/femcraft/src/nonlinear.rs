@@ -85,8 +85,8 @@ pub fn too_large(largest: f64, diagonal: f64) -> &'static str {
     if largest > 0.1 * diagonal { "。注意：位移很大，請打開「大變形」再算，並檢查載重與單位" } else { "" }
 }
 
-/// 塑性與大變形的設定。有改動時回傳 `true`。
-pub fn settings(ui: &mut Ui, n: &mut Nonlinear) -> bool {
+/// 塑性與大變形的設定。`contact` 是有沒有設定接觸。有改動時回傳 `true`。
+pub fn settings(ui: &mut Ui, n: &mut Nonlinear, contact: bool) -> bool {
     let before = n.clone();
     ui.checkbox(&mut n.plastic, "會降伏（塑性）").on_hover_text(
         "沒勾時，材料受再大的力都會彈回原狀。\n勾選後，應力超過降伏應力的地方會留下永久變形，並把力分給旁邊還沒降伏的部分。\n適合：看零件會不會壓壞、還能撐多少。");
@@ -95,7 +95,7 @@ pub fn settings(ui: &mut Ui, n: &mut Nonlinear) -> bool {
     }
     ui.checkbox(&mut n.large, "大變形（NLGEOM）").on_hover_text(
         "沒勾時，用原本的形狀算平衡，只適合變形看不太出來的情況。\n勾選後，用變形後的形狀算，壓力會跟著表面轉向，也能發現細長零件突然彎折（挫曲）。\n適合：薄而長、彎很多、受壓的零件。");
-    if n.active() {
+    if n.active() || contact {
         ui.horizontal(|ui| {
             let label = ui.label("載重分成").id;
             ui.add(DragValue::new(&mut n.increments).range(1..=200)).labelled_by(label).on_hover_text(
@@ -206,7 +206,9 @@ mod tests {
             nodal_plastic: vec![0.0, plastic],
             stress: Vec::new(),
             plastic: Vec::new(),
-            energy: fem_core::Balance { work: 1.0, elastic: 1.0 - hourglass, plastic: 0.0, hourglass },
+            energy: fem_core::Balance { work: 1.0, elastic: 1.0 - hourglass, plastic: 0.0, hourglass, contact: 0.0 },
+            contact_force: Vec::new(),
+            contact_pressure: Vec::new(),
         };
         Path { increments: vec![increment], end, iterations: 1 }
     }
@@ -267,7 +269,7 @@ mod tests {
 
     #[test]
     fn settings_show_options_when_switched_on() {
-        let mut h = panel([800.0, 600.0], |ui, (n, changed): &mut (Nonlinear, bool)| *changed |= settings(ui, n), (Nonlinear::default(), false));
+        let mut h = panel([800.0, 600.0], |ui, (n, changed): &mut (Nonlinear, bool)| *changed |= settings(ui, n, false), (Nonlinear::default(), false));
         h.run();
         assert!(h.query_by_label("塑性應變").is_none() && h.query_by_label("段慢慢加上").is_none() && !h.state().1);
         click(&mut h, "會降伏（塑性）");

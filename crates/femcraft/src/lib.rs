@@ -4,6 +4,7 @@ mod abaqus;
 mod app;
 mod background;
 mod camera;
+mod contact;
 mod contour;
 mod dynamic;
 mod file;

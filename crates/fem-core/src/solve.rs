@@ -1,6 +1,6 @@
 //! 線性靜力分析：組裝 K u = f、處理拘束、直接法求解、算應力與反力。
 
-use crate::{Elastic, ElementType, Error, Mesh, P3, Result, Voigt, hex8::Hex8, system};
+use crate::{Contact, Elastic, ElementType, Error, Mesh, P3, Result, Voigt, hex8::Hex8, system};
 use faer::{Mat, sparse::Triplet};
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
@@ -26,6 +26,10 @@ pub struct Model {
     pub loads: Vec<Load>,
     /// (節點, 方向 0/1/2) 的指定位移，0 就是固定。
     pub fixed: BTreeMap<(usize, usize), f64>,
+    /// 沒有時，零件之間互不影響。
+    pub contact: Option<Contact>,
+    /// 每個節點的初速度，只用在動態分析。空的就是從靜止開始。
+    pub velocity: Vec<P3>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -49,7 +53,7 @@ pub fn mises(s: &Voigt) -> f64 {
 
 impl Model {
     pub fn new(mesh: Mesh, material: Elastic, element: ElementType) -> Self {
-        Self { mesh, material, element, loads: Vec::new(), fixed: BTreeMap::new() }
+        Self { mesh, material, element, loads: Vec::new(), fixed: BTreeMap::new(), contact: None, velocity: Vec::new() }
     }
 
     /// 元素面的面積。
@@ -65,6 +69,9 @@ impl Model {
     }
 
     pub fn solve(&self) -> Result<Solution> {
+        if self.contact.is_some() {
+            return Err(Error::NeedsNonlinear);
+        }
         let n = self.mesh.nodes.len();
         self.check_nodes(n)?;
         let elements = self.elements()?;

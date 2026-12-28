@@ -1,7 +1,7 @@
 //! 分析設定：材料、元素、拘束、載重。條件設在幾何面上，求解前才轉到網格，
 //! 所以重切網格不必重新設定。
 
-use crate::{background::{self, Job}, dynamic::{Dynamic, Method}, nonlinear::Nonlinear, shell::Shell};
+use crate::{background::{self, Job}, contact::Contact, dynamic::{Dynamic, Method}, nonlinear::Nonlinear, shell::Shell};
 use fem_core::{Elastic, ElementType, Explicit, History, Load, Model, P3, Path, Result, Solution, Trial};
 use fem_mesh::HexMesh;
 use serde::{Deserialize, Serialize};
@@ -21,6 +21,8 @@ pub enum Kind {
     Pressure(f64),
     /// 平均分布在所有選取面上的合力，N。
     Force(P3),
+    /// 選取面所在的整個零件一開始的速度，m/s。只用在動態分析。
+    Velocity(P3),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -53,6 +55,7 @@ impl Condition {
             }
             Kind::Pressure(p) => format!("壓力 {p} MPa（{n} 個面）"),
             Kind::Force([x, y, z]) => format!("合力 ({x}, {y}, {z}) N（{n} 個面）"),
+            Kind::Velocity([x, y, z]) => format!("初速度 ({x}, {y}, {z}) m/s（整個零件）"),
         }
     }
 }
@@ -68,6 +71,8 @@ pub struct Study {
     /// 只用在靜力分析。
     pub nonlinear: Nonlinear,
     pub dynamic: Dynamic,
+    /// 只用在實體元素。
+    pub contact: Contact,
 }
 
 impl Default for Study {
@@ -82,16 +87,42 @@ impl Default for Study {
             method: Method::default(),
             nonlinear: Nonlinear::default(),
             dynamic: Dynamic::default(),
+            contact: Contact::default(),
         }
     }
 }
 
 impl Study {
+    /// 靜力分析要不要一段一段加載重並反覆修正。
+    pub fn iterates(&self) -> bool {
+        self.nonlinear.active() || self.contact.on
+    }
+
+    /// 有零件一開始就在動。
+    pub fn moving(&self) -> bool {
+        self.method == Method::Explicit && self.conditions.iter().any(|c| matches!(c.kind, Kind::Velocity(v) if v != [0.0; 3]))
+    }
+
+    /// 開始分析之前還缺什麼。零件一開始就在動時，不需要固定或載重。
+    pub fn missing(&self) -> Option<&'static str> {
+        let supports = |c: &Condition| c.kind.is_support();
+        let loads = |c: &Condition| matches!(c.kind, Kind::Pressure(_) | Kind::Force(_));
+        if self.moving() && self.element != Element::S4R {
+            None
+        } else if !self.conditions.iter().any(supports) {
+            Some("還沒設定固定的面")
+        } else if !self.conditions.iter().any(loads) {
+            Some("還沒設定載重")
+        } else {
+            None
+        }
+    }
+
     /// 實體模型要用哪一種求解器。
     pub fn analysis(&self) -> Result<Analysis> {
         Ok(match self.method {
             Method::Explicit => Analysis::Explicit(self.dynamic.settings()),
-            Method::Static if self.nonlinear.active() => Analysis::Nonlinear(self.nonlinear.settings()?),
+            Method::Static if self.iterates() => Analysis::Nonlinear(self.nonlinear.settings()?),
             Method::Static => Analysis::Linear,
         })
     }
@@ -104,6 +135,12 @@ impl Study {
             _ => element,
         };
         let mut m = Model::new(mesh.mesh.clone(), Elastic::new(self.e, self.nu)?, element);
+        if self.contact.on {
+            m.contact = Some(fem_core::Contact { bodies: mesh.element_bodies(), friction: self.contact.friction });
+        }
+        if self.moving() {
+            m.velocity = vec![[0.0; 3]; m.mesh.nodes.len()];
+        }
         for c in &self.conditions {
             let on: Vec<_> = c.faces.iter().flat_map(|&(p, f)| mesh.faces[p][f].iter().copied()).collect();
             match c.kind {
@@ -120,6 +157,18 @@ impl Study {
                     let area: f64 = on.iter().map(|&f| m.face_area(f)).sum();
                     let traction = force.map(|c| c / area);
                     m.loads.extend(on.iter().map(|&(element, face)| Load::Traction { element, face, traction }));
+                }
+                Kind::Velocity(v) => {
+                    if !self.moving() {
+                        continue;
+                    }
+                    let moving: Vec<usize> = c.faces.iter().map(|f| mesh.bodies[f.0]).collect();
+                    for (e, body) in mesh.element_bodies().into_iter().enumerate() {
+                        if moving.contains(&body) {
+                            // 1 m/s = 1000 mm/s
+                            mesh.mesh.hexes[e].iter().for_each(|&n| m.velocity[n] = v.map(|c| 1e3 * c));
+                        }
+                    }
                 }
             }
         }
@@ -232,8 +281,8 @@ mod tests {
 
     #[test]
     fn supports_are_not_loads() {
-        let kinds = [Kind::Fix([true; 3]), Kind::Clamp([true; 3]), Kind::Pressure(1.0), Kind::Force([1.0; 3])];
-        assert_eq!(kinds.map(|k| k.is_support()), [true, true, false, false]);
+        let kinds = [Kind::Fix([true; 3]), Kind::Clamp([true; 3]), Kind::Pressure(1.0), Kind::Force([1.0; 3]), Kind::Velocity([1.0; 3])];
+        assert_eq!(kinds.map(|k| k.is_support()), [true, true, false, false, false]);
     }
 
     #[test]
@@ -243,6 +292,72 @@ mod tests {
         assert_eq!(text(Kind::Clamp([false, true, false])), "固定 Y 轉角（2 個面）");
         assert_eq!(text(Kind::Pressure(2.5)), "壓力 2.5 MPa（2 個面）");
         assert_eq!(text(Kind::Force([1.0, 0.0, -3.0])), "合力 (1, 0, -3) N（2 個面）");
+        assert_eq!(text(Kind::Velocity([0.0, 0.0, -3.0])), "初速度 (0, 0, -3) m/s（整個零件）");
+    }
+
+    #[test]
+    fn iterates_with_contact_or_nonlinearity() {
+        let mut s = Study::default();
+        assert!(!s.iterates());
+        s.contact.on = true;
+        assert!(s.iterates() && matches!(s.analysis(), Ok(Analysis::Nonlinear(n)) if !n.large && n.hardening.is_none()));
+        s.contact.on = false;
+        s.nonlinear.large = true;
+        assert!(s.iterates());
+    }
+
+    fn velocity(v: P3) -> Condition {
+        Condition { kind: Kind::Velocity(v), faces: vec![(0, 0)] }
+    }
+
+    #[test]
+    fn moving_needs_a_dynamic_analysis_and_a_speed() {
+        let mut s = Study { conditions: vec![velocity([0.0; 3])], method: Method::Explicit, ..Default::default() };
+        assert!(!s.moving());
+        s.conditions.push(velocity([1.0, 0.0, 0.0]));
+        assert!(s.moving());
+        s.method = Method::Static;
+        assert!(!s.moving());
+    }
+
+    #[test]
+    fn missing_names_the_next_thing_to_set() {
+        let mut s = Study::default();
+        assert_eq!(s.missing(), Some("還沒設定固定的面"));
+        s.conditions.push(Condition { kind: Kind::Fix([true; 3]), faces: vec![(0, 0)] });
+        s.conditions.push(velocity([1.0; 3]));
+        assert_eq!(s.missing(), Some("還沒設定載重"), "靜力分析用不到初速度");
+        s.method = Method::Explicit;
+        assert_eq!(s.missing(), None);
+        s.element = Element::S4R;
+        assert!(s.missing().is_some());
+        s.conditions[1].kind = Kind::Pressure(1.0);
+        assert_eq!(s.missing(), None);
+    }
+
+    /// 兩個零件的接觸與初速度要對應到正確的元素和節點，切開的塊也要一起動。
+    #[test]
+    fn model_separates_parts_and_moves_a_whole_part() {
+        let mut scene = crate::testing::scene(crate::testing::BLOCKS);
+        scene.cut(crate::scene::Cut::Plane { origin: [30.0; 3], normal: [1.0, 0.0, 0.0] }).unwrap();
+        let solids: Vec<_> = scene.parts.iter().map(|p| &p.solid).collect();
+        let mesh = fem_mesh::mesh_bodies(&solids, &scene.bodies(), false, &fem_mesh::Seeds::size(10.0)).unwrap();
+        let top = crate::testing::face(&scene, [25.0, 30.0, 40.0]);
+        let mut study = Study {
+            contact: Contact { on: true, friction: 0.25 },
+            conditions: vec![Condition { kind: Kind::Velocity([0.0, 0.0, -2.0]), faces: vec![top] }],
+            method: Method::Explicit,
+            ..Default::default()
+        };
+        let m = study.model(&mesh, ElementType::C3D8R).unwrap();
+        let contact = m.contact.clone().unwrap();
+        assert_eq!((contact.friction, m.contact_pairs().unwrap().len()), (0.25, 1));
+        assert_eq!(m.velocity.iter().filter(|v| **v == [0.0, 0.0, -2000.0]).count(), 27);
+        assert_eq!(m.velocity.iter().filter(|v| **v == [0.0; 3]).count(), m.mesh.nodes.len() - 27);
+        study.method = Method::Static;
+        study.contact.on = false;
+        let m = study.model(&mesh, ElementType::C3D8R).unwrap();
+        assert!(m.velocity.is_empty() && m.contact.is_none());
     }
 
     #[test]

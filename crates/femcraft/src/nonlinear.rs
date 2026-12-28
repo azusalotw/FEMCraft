@@ -85,14 +85,20 @@ pub fn too_large(largest: f64, diagonal: f64) -> &'static str {
     if largest > 0.1 * diagonal { "。注意：位移很大，請打開「大變形」再算，並檢查載重與單位" } else { "" }
 }
 
-/// 塑性與大變形的設定。`contact` 是有沒有設定接觸。有改動時回傳 `true`。
-pub fn settings(ui: &mut Ui, n: &mut Nonlinear, contact: bool) -> bool {
+/// 塑性的開關與降伏應力表。有改動時回傳 `true`。
+pub fn plasticity(ui: &mut Ui, n: &mut Nonlinear) -> bool {
     let before = n.clone();
     ui.checkbox(&mut n.plastic, "會降伏（塑性）").on_hover_text(
         "沒勾時，材料受再大的力都會彈回原狀。\n勾選後，應力超過降伏應力的地方會留下永久變形，並把力分給旁邊還沒降伏的部分。\n適合：看零件會不會壓壞、還能撐多少。");
     if n.plastic {
         table(ui, &mut n.table);
     }
+    before != *n
+}
+
+/// 靜力分析的設定：大變形與載重分段。`contact` 是有沒有設定接觸。有改動時回傳 `true`。
+pub fn settings(ui: &mut Ui, n: &mut Nonlinear, contact: bool) -> bool {
+    let before = n.clone();
     ui.checkbox(&mut n.large, "大變形（NLGEOM）").on_hover_text(
         "沒勾時，用原本的形狀算平衡，只適合變形看不太出來的情況。\n勾選後，用變形後的形狀算，壓力會跟著表面轉向，也能發現細長零件突然彎折（挫曲）。\n適合：薄而長、彎很多、受壓的零件。");
     if n.active() || contact {
@@ -268,18 +274,32 @@ mod tests {
     }
 
     #[test]
-    fn settings_show_options_when_switched_on() {
-        let mut h = panel([800.0, 600.0], |ui, (n, changed): &mut (Nonlinear, bool)| *changed |= settings(ui, n, false), (Nonlinear::default(), false));
+    fn plasticity_shows_the_table_when_switched_on() {
+        let mut h = panel([800.0, 600.0], |ui, (n, changed): &mut (Nonlinear, bool)| *changed |= plasticity(ui, n), (Nonlinear::default(), false));
         h.run();
-        assert!(h.query_by_label("塑性應變").is_none() && h.query_by_label("段慢慢加上").is_none() && !h.state().1);
+        assert!(h.query_by_label("塑性應變").is_none() && !h.state().1);
         click(&mut h, "會降伏（塑性）");
         assert!(h.state().0.plastic && h.state().1);
         h.get_by_label("塑性應變");
-        h.get_by_label("段慢慢加上");
         click(&mut h, "會降伏（塑性）");
+        assert!(!h.state().0.plastic && h.query_by_label("塑性應變").is_none());
+    }
+
+    #[test]
+    fn settings_show_increments_when_needed() {
+        let mut h = panel([800.0, 600.0], |ui, (n, contact, changed): &mut (Nonlinear, bool, bool)| *changed |= settings(ui, n, *contact), (Nonlinear::default(), false, false));
+        h.run();
+        assert!(h.query_by_label("段慢慢加上").is_none() && !h.state().2);
         click(&mut h, "大變形（NLGEOM）");
-        assert!(h.state().0.large && !h.state().0.plastic);
-        assert!(h.query_by_label("塑性應變").is_none());
+        assert!(h.state().0.large && !h.state().0.plastic && h.state().2);
+        h.get_by_label("段慢慢加上");
+        *h.state_mut() = (plastic(), false, false);
+        h.run();
+        h.get_by_label("段慢慢加上");
+        *h.state_mut() = (Nonlinear::default(), true, false);
+        h.run();
+        h.get_by_label("段慢慢加上");
+        assert!(!h.state().2, "沒有操作就沒有改動");
     }
 
     #[test]

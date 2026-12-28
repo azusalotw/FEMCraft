@@ -70,7 +70,7 @@ cargo test -p fem-abaqus                       # results/ 裡有的題目會自�
 
 比對的是節點位移、反力，以及每個積分點的應力、塑性應變和樑的內力，不經過外插與平均。沒有列出的值，Abaqus 的 `.dat` 會省略（整列都是 0），比對時當作 0。
 
-自己的模型也可以比：在軟體左邊的「和 Abaqus 對照」按「匯出 .inp…」，在 Abaqus 算完後按「比對結果…」選 `.dat` 或 `.csv`。
+自己的模型也可以比：在軟體的「分析」頁按「匯出 .inp」，在 Abaqus 算完後到「結果」頁按「比對結果」選 `.dat` 或 `.csv`。
 
 改了題目後，要重新執行 `cargo run -p fem-abaqus -- write`，舊的 Abaqus 結果也要重算。
 

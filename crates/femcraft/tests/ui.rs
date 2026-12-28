@@ -2,7 +2,7 @@
 //! 沒有可用的 GPU 或軟體驅動時會失敗。
 
 use eframe::egui::{Event, Key, Modifiers, Role, Pos2, Theme, Vec2, ViewportCommand, ViewportEvent, ViewportId};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{Harness, kittest::{NodeT, Queryable}};
 use femcraft::App;
 
 type Window = Harness<'static, App>;
@@ -26,12 +26,57 @@ fn click(h: &mut Window, label: &str) {
     h.run();
 }
 
-/// 從選單換元素。
-fn choose(h: &mut Window, element: &str) {
-    h.get_by_role_and_label(Role::ComboBox, "元素").click();
+/// 打開某一頁，再按上面的按鈕。
+fn press(h: &mut Window, tab: &str, button: &str) {
+    open_tab(h, tab);
+    h.get_by_role_and_label(Role::Button, button).click();
     h.run();
-    h.get_by_label_contains(&format!("{element}：")).click();
+}
+
+fn open_tab(h: &mut Window, tab: &str) {
+    h.get_by_role_and_label(Role::Tab, tab).click();
     h.run();
+}
+
+/// 在開始畫面選範例。
+fn sample(h: &mut Window, name: &str) {
+    h.get_by_label("開始一個分析");
+    click(h, name);
+}
+
+/// 已經有模型時，從選單換成範例。
+fn replace(h: &mut Window, name: &str) {
+    click(h, "範例");
+    click(h, name);
+}
+
+/// 換元素，`family` 是工具列上的種類。
+fn choose(h: &mut Window, family: &str, element: &str) {
+    press(h, "網格", family);
+    click(h, element);
+}
+
+/// 把條件加到已經選好的面。
+fn load(h: &mut Window, kind: &str) {
+    press(h, "載重", kind);
+    click(h, "加到選取的面");
+}
+
+fn force(h: &mut Window, fz: &str) {
+    press(h, "載重", "合力");
+    enter(h, "Fz", fz);
+    click(h, "加到選取的面");
+}
+
+/// 3D 畫面的大小會隨介面改變。測試裡的位置是以 (281, 0) 到 (1200, 735) 的畫面寫的，這裡換算成現在的位置。
+fn place(h: &Window, x: f32, y: f32) -> Pos2 {
+    let rect = h.get_by_label("3D 畫面").rect();
+    rect.center() + (Pos2::new(x, y) - Pos2::new(740.0, 367.5)) * rect.height() / 735.0
+}
+
+fn pick(h: &mut Window, x: f32, y: f32) {
+    let at = place(h, x, y);
+    click_at(h, at.x, at.y);
 }
 
 fn click_at(h: &mut Window, x: f32, y: f32) {
@@ -64,8 +109,7 @@ fn orange([r, g, b]: [i32; 3]) -> bool {
 #[test]
 fn cut_a_plate_and_undo() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "有孔平板");
+    sample(&mut h, "有孔平板");
     h.get_by_label_contains("已讀入 有孔平板");
     h.get_by_label_contains("要再切割");
     shot(&mut h, "plate-1-loaded");
@@ -75,25 +119,22 @@ fn cut_a_plate_and_undo() {
     click(&mut h, "Y");
     click(&mut h, "在此切割");
     h.get_by_label("已切割，現在有 4 塊");
-    click(&mut h, "點三個頂點切割");
+    press(&mut h, "建模", "三點切割");
     shot(&mut h, "plate-2-vertices");
-    click(&mut h, "點三個頂點切割");
-    click(&mut h, "復原切割");
-    click(&mut h, "復原切割");
+    press(&mut h, "建模", "復原切割");
+    press(&mut h, "建模", "復原切割");
     h.get_by_label_contains("第 1 塊：187433.6 mm³");
     assert!(h.query_by_label_contains("第 2 塊").is_none());
 }
 
 /// 開始分析並等背景求解完成。計算中的轉圈動畫會一直重畫，所以只能逐格前進。
 fn solve(h: &mut Window) {
-    // 塊數多時按鈕在捲動範圍外，要先捲到看得見。
-    h.get_by_label("開始分析").scroll_to_me();
-    h.run();
+    open_tab(h, "分析");
     h.get_by_label("開始分析").click();
     h.run_steps(3);
     for _ in 0..600 {
         h.step();
-        if h.query_by_label_contains("計算中").is_none() {
+        if h.query_all_by_label_contains("計算中").next().is_none() {
             h.run();
             return;
         }
@@ -104,39 +145,42 @@ fn solve(h: &mut Window) {
 
 /// 水平拖曳一個畫面高度是轉半圈。範例零件轉半圈後看起來一樣，所以同一個位置會點到另一端。
 fn half_turn(h: &mut Window) {
-    drag(h, Pos2::new(330.0, 680.0), Pos2::new(330.0 + 735.0, 680.0));
+    let rect = h.get_by_label("3D 畫面").rect();
+    let from = Pos2::new(rect.center().x - 0.5 * rect.height(), rect.bottom() - 20.0);
+    drag(h, from, from + Vec2::new(rect.height(), 0.0));
 }
 
 fn select(h: &mut Window, places: &[(f32, f32)]) {
     for (i, &(x, y)) in places.iter().enumerate() {
         h.event(Event::ModifiersChanged(if i > 0 { Modifiers::COMMAND } else { Modifiers::NONE }));
-        click_at(h, x, y);
+        pick(h, x, y);
     }
     h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.run();
-    h.get_by_label(&format!("已選 {} 個面", places.len()));
+    h.get_by_label_contains(&format!("共選 {} 個面", places.len()));
 }
 
 /// 一端固定、另一端受 1000 N：樑理論的端點位移是 0.96 mm。
 #[test]
 fn analyse_a_cantilever() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "方樑");
+    shot(&mut h, "start");
+    sample(&mut h, "方樑");
     select(&mut h, &[(995.0, 465.0)]);
     assert!(count(&shot(&mut h, "beam-1-selected"), orange) > 2000);
-    click(&mut h, "加合力");
+    load(&mut h, "合力");
     half_turn(&mut h);
     select(&mut h, &[(995.0, 465.0)]);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     h.get_by_label("固定 XYZ（1 個面）");
     h.get_by_label("合力 (0, 0, -1000) N（1 個面）");
+    shot(&mut h, "beam-1-loads");
     half_turn(&mut h);
-    click(&mut h, "切網格");
-    h.get_by_label_contains("2500 個元素");
+    press(&mut h, "網格", "切網格");
+    status(&h, "2500 個元素");
     shot(&mut h, "beam-2-mesh");
     solve(&mut h);
-    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let done = status(&h, "計算完成");
     let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     // 厚度方向只有 5 個減積分元素，會比理論軟約 3%。Abaqus 手冊公布的 C3D8R 在 4 個元素時軟 6%、8 個時軟 1.5%。
     assert!((largest / 0.96 - 1.0).abs() < 0.04, "{done}");
@@ -150,6 +194,7 @@ fn analyse_a_cantilever() {
     h.get_all_by_label("刪除").next().unwrap().click();
     h.run();
     assert!(h.query_by_label("變形放大").is_none());
+    open_tab(&mut h, "分析");
     h.get_by_label("還沒設定載重");
     assert!(h.query_by_label_contains("積分點應力：最大差").is_none());
 }
@@ -197,18 +242,15 @@ fn abaqus_tools_need_a_mesh_and_results() {
 #[test]
 fn analyse_a_suddenly_loaded_cantilever() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "方樑");
+    sample(&mut h, "方樑");
     select(&mut h, &[(995.0, 465.0)]);
-    click(&mut h, "加合力");
+    load(&mut h, "合力");
     half_turn(&mut h);
     select(&mut h, &[(995.0, 465.0)]);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     half_turn(&mut h);
-    click(&mut h, "切網格");
-    assert!(h.query_by_label("密度").is_none());
-    click(&mut h, "動態（explicit）");
-    h.get_by_label("算受力後每一刻怎麼動");
+    press(&mut h, "網格", "切網格");
+    press(&mut h, "分析", "動態");
     // 最大位移約在 0.58 ms，算到 1 ms 就夠。
     let duration = |h: &Window| h.get_by_role_and_label(Role::SpinButton, "分析時間").rect().center();
     let at = duration(&h);
@@ -227,7 +269,7 @@ fn analyse_a_suddenly_loaded_cantilever() {
     h.get_by_label("已停止計算");
 
     solve(&mut h);
-    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let done = status(&h, "計算完成");
     let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     assert!((largest / (2.0 * 0.96) - 1.0).abs() < 0.05, "{done}");
     assert!(!done.contains("注意"), "{done}");
@@ -241,7 +283,7 @@ fn analyse_a_suddenly_loaded_cantilever() {
     click(&mut h, "暫停");
 
     // 改設定後舊結果必須消失。
-    click(&mut h, "靜力（implicit）");
+    press(&mut h, "分析", "靜力");
     assert!(h.query_by_label("播放").is_none());
 }
 
@@ -249,22 +291,23 @@ fn analyse_a_suddenly_loaded_cantilever() {
 #[test]
 fn press_and_drop_a_block() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "兩個方塊（接觸）");
+    sample(&mut h, "兩個方塊（接觸）");
     h.get_by_label_contains("共 2 個實體");
-    enter(&mut h, "元素大小", "4");
-    click(&mut h, "切網格");
+    press(&mut h, "網格", "元素大小");
+    enter(&mut h, "邊長", "4");
+    press(&mut h, "網格", "切網格");
     h.get_by_label_contains("改成「接觸」");
+    press(&mut h, "連接", "接觸設定");
     click(&mut h, "接觸");
-    click(&mut h, "切網格");
+    press(&mut h, "網格", "切網格");
     h.get_by_label_contains("個節點，最差品質 1.00");
     shot(&mut h, "blocks-1-mesh");
 
     // 底座的兩個側面固定，方塊頂面加壓力。
     select(&mut h, &[(600.0, 510.0), (900.0, 500.0)]);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     select(&mut h, &[(740.0, 240.0)]);
-    click(&mut h, "加壓力");
+    load(&mut h, "壓力");
     solve(&mut h);
     let done = status(&h, "計算完成");
     // 平均是 10 MPa，方塊的邊緣會比較高。
@@ -278,12 +321,14 @@ fn press_and_drop_a_block() {
     click(&mut h, "只看第 1 個");
     shot(&mut h, "blocks-3-pressure");
 
-    click(&mut h, "動態（explicit）");
+    press(&mut h, "分析", "動態");
     h.get_all_by_label("刪除").nth(1).unwrap().click();
     h.run();
+    open_tab(&mut h, "載重");
     select(&mut h, &[(740.0, 240.0)]);
-    click(&mut h, "加初速度");
+    load(&mut h, "初速度");
     h.get_by_label("初速度 (0, 0, -1) m/s（整個零件）");
+    open_tab(&mut h, "分析");
     enter(&mut h, "分析時間", "0.03");
     solve(&mut h);
     let done = status(&h, "計算完成");
@@ -305,8 +350,10 @@ fn enter(h: &mut Window, label: &str, value: &str) {
     h.run();
 }
 
+/// 狀態列的說明。模型樹和提示也可能有一樣的字，所以只找一般文字。
 fn status(h: &Window, part: &str) -> String {
-    h.get_by_label_contains(part).value().unwrap_or_default()
+    let found = h.query_all_by_label_contains(part).find(|n| n.accesskit_node().role() == Role::Label);
+    found.and_then(|n| n.value()).unwrap_or_else(|| panic!("沒有「{part}」"))
 }
 
 fn number_after(text: &str, before: &str) -> f64 {
@@ -319,17 +366,15 @@ fn number_after(text: &str, before: &str) -> f64 {
 #[test]
 fn analyse_a_yielding_cantilever() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "方樑");
+    sample(&mut h, "方樑");
     select(&mut h, &[(995.0, 465.0)]);
-    enter(&mut h, "Fz", "-1200");
-    click(&mut h, "加合力");
+    force(&mut h, "-1200");
     half_turn(&mut h);
     select(&mut h, &[(995.0, 465.0)]);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     half_turn(&mut h);
-    click(&mut h, "切網格");
-    assert!(h.query_by_label("載重分成").is_none());
+    press(&mut h, "網格", "切網格");
+    press(&mut h, "材料", "塑性");
     click(&mut h, "會降伏（塑性）");
     shot(&mut h, "plastic-1-settings");
     // 應力往下掉的表不合理，要說明原因而且不能開始。
@@ -342,28 +387,27 @@ fn analyse_a_yielding_cantilever() {
     assert!(number_after(&done, "最大位移 ") > 1.2 * 0.96 && number_after(&done, "最大塑性應變 ") > 0.05, "{done}");
     assert!(!done.contains("注意"), "{done}");
     h.get_by_label("載重 100.0%");
-    h.get_by_label("載重–位移曲線");
     let full = shot(&mut h, "plastic-2-mises");
     click(&mut h, "上一刻");
     h.get_by_label("載重 90.0%");
     assert!(shot(&mut h, "plastic-3-earlier") != full);
 
     // 拿掉硬化，載重加到 1500 N。
+    press(&mut h, "材料", "塑性");
     h.get_all_by_label("刪除").nth(2).unwrap().click();
     h.run();
     h.get_all_by_label("刪除").next().unwrap().click();
     h.run();
+    open_tab(&mut h, "載重");
     select(&mut h, &[(995.0, 465.0)]);
-    enter(&mut h, "Fz", "-1500");
-    click(&mut h, "加合力");
+    force(&mut h, "-1500");
     solve(&mut h);
     let done = status(&h, "撐不住了");
     let reached = number_after(&done, "載重超過 ") * 15.0;
     assert!((1200.0..1443.0).contains(&reached), "{done}");
     h.get_by_label("載重 90.0%");
-    // 收起上面的區塊，才看得到最下面的曲線。
-    click(&mut h, "1. 切割");
-    click(&mut h, "2. 網格");
+    press(&mut h, "結果", "載重曲線");
+    h.get_by_label("載重–位移曲線");
     shot(&mut h, "plastic-4-limit");
 }
 
@@ -372,19 +416,18 @@ fn analyse_a_yielding_cantilever() {
 #[test]
 fn analyse_a_far_bending_cantilever() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "方樑");
+    sample(&mut h, "方樑");
     select(&mut h, &[(995.0, 465.0)]);
-    enter(&mut h, "Fz", "-100000");
-    click(&mut h, "加合力");
+    force(&mut h, "-100000");
     half_turn(&mut h);
     select(&mut h, &[(995.0, 465.0)]);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     half_turn(&mut h);
-    click(&mut h, "切網格");
+    press(&mut h, "網格", "切網格");
     solve(&mut h);
     let linear = status(&h, "計算完成");
     assert!(linear.contains("請打開「大變形」"), "{linear}");
+    open_tab(&mut h, "分析");
     click(&mut h, "大變形（NLGEOM）");
     solve(&mut h);
     let done = status(&h, "計算完成");
@@ -397,33 +440,33 @@ fn analyse_a_far_bending_cantilever() {
 #[test]
 fn analyse_a_plate_with_a_hole() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "有孔平板");
+    sample(&mut h, "有孔平板");
     click(&mut h, "在此切割");
     click(&mut h, "Y");
     click(&mut h, "在此切割");
-    click(&mut h, "點三個頂點切割");
+    press(&mut h, "建模", "三點切割");
     for (x, y) in [(881.0, 499.0), (881.0, 525.0), (599.0, 209.0)] {
-        click_at(&mut h, x, y);
+        pick(&mut h, x, y);
     }
+    // 切完可以接著點，不必重按按鈕。
     h.get_by_label("已切割，現在有 6 塊");
-    click(&mut h, "點三個頂點切割");
     for (x, y) in [(413.0, 321.0), (413.0, 348.0), (1066.0, 387.0)] {
-        click_at(&mut h, x, y);
+        pick(&mut h, x, y);
     }
     h.get_by_label("已切割，現在有 8 塊");
     assert!(h.query_by_label_contains("要再切割").is_none());
     let end = [(1020.0, 428.0), (928.0, 485.0)];
+    open_tab(&mut h, "載重");
     select(&mut h, &end);
-    click(&mut h, "加壓力");
+    load(&mut h, "壓力");
     half_turn(&mut h);
     select(&mut h, &end);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     half_turn(&mut h);
-    click(&mut h, "切網格");
+    press(&mut h, "網格", "切網格");
     shot(&mut h, "plate-3-mesh");
     solve(&mut h);
-    h.get_by_label_contains("計算完成");
+    status(&h, "計算完成");
     shot(&mut h, "plate-4-result");
 }
 
@@ -431,22 +474,26 @@ fn analyse_a_plate_with_a_hole() {
 #[test]
 fn analyse_a_stepped_shaft_and_save_it() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "階梯軸");
+    sample(&mut h, "階梯軸");
     // 切割前先設條件：頂面加壓、底面固定。
     select(&mut h, &[(740.0, 100.0)]);
-    click(&mut h, "加壓力");
-    let tilt = |h: &mut Window, dy: f32| drag(h, Pos2::new(330.0, 400.0), Pos2::new(330.0, 400.0 + dy));
+    load(&mut h, "壓力");
+    let tilt = |h: &mut Window, dy: f32| {
+        let (from, to) = (place(h, 330.0, 400.0), place(h, 330.0, 400.0 + dy));
+        drag(h, from, to);
+    };
     tilt(&mut h, -234.0);
     select(&mut h, &[(740.0, 633.0), (655.0, 633.0)]);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     tilt(&mut h, 234.0);
     // 沿階梯面、小圓柱面切，再切十字。
     for (x, y, blocks) in [(665.0, 380.0, 2), (720.0, 250.0, 3)] {
+        press(&mut h, "建模", "沿面切割");
         select(&mut h, &[(x, y)]);
         click(&mut h, "沿選取的面切割");
         h.get_by_label(&format!("已切割，現在有 {blocks} 塊"));
     }
+    press(&mut h, "建模", "平面切割");
     click(&mut h, "在此切割");
     click(&mut h, "Y");
     click(&mut h, "在此切割");
@@ -454,14 +501,14 @@ fn analyse_a_stepped_shaft_and_save_it() {
     h.get_by_label("壓力 10 MPa（4 個面）");
     h.get_by_label("固定 XYZ（8 個面）");
     // 大圓柱前方的直邊用預設的 4 份。
-    click(&mut h, "選邊指定份數");
-    click_at(&mut h, 678.0, 520.0);
+    press(&mut h, "網格", "邊的份數");
+    pick(&mut h, 678.0, 520.0);
     h.get_by_label("已選 1 條邊");
     click(&mut h, "設定");
     h.get_by_label("1 條邊各切 4 份，請重新切網格");
     shot(&mut h, "shaft-2-seeded");
-    click(&mut h, "切網格");
-    let meshed = h.get_by_label_contains("個元素").value().unwrap_or_default();
+    press(&mut h, "網格", "切網格");
+    let meshed = status(&h, "個元素");
     shot(&mut h, "shaft-3-mesh");
 
     // 存檔後在新視窗開啟，要能得到同樣的網格並完成分析。
@@ -473,10 +520,10 @@ fn analyse_a_stepped_shaft_and_save_it() {
     h.state_mut().open(&path);
     h.run();
     h.get_by_label("固定 XYZ（8 個面）");
-    click(&mut h, "切網格");
-    assert_eq!(h.get_by_label_contains("個元素").value().unwrap_or_default(), meshed);
+    press(&mut h, "網格", "切網格");
+    assert_eq!(status(&h, "個元素"), meshed);
     solve(&mut h);
-    h.get_by_label_contains("計算完成");
+    status(&h, "計算完成");
     shot(&mut h, "shaft-4-result");
 }
 
@@ -484,29 +531,30 @@ fn analyse_a_stepped_shaft_and_save_it() {
 #[test]
 fn analyse_a_shell() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "方樑");
+    sample(&mut h, "方樑");
     // 先選動態再換成殼：殼只做靜力分析，動態設定要藏起來。
-    click(&mut h, "動態（explicit）");
-    choose(&mut h, "S4R");
+    press(&mut h, "分析", "動態");
+    choose(&mut h, "殼", "S4R");
+    open_tab(&mut h, "分析");
     h.get_by_label("S4R 目前只能做線性靜力分析");
-    assert!(h.query_by_label("密度").is_none());
+    assert!(h.query_by_label("分析時間").is_none());
+    press(&mut h, "網格", "殼");
     select(&mut h, &[(740.0, 330.0)]);
     click(&mut h, "設為殼面");
     h.get_by_label("已指定 1 個殼面");
     shot(&mut h, "shell-1-faces");
     select(&mut h, &[(995.0, 465.0)]);
-    click(&mut h, "加合力");
+    load(&mut h, "合力");
     half_turn(&mut h);
     select(&mut h, &[(995.0, 465.0)]);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     h.get_by_label("固定 XYZ 轉角（1 個面）");
     half_turn(&mut h);
-    click(&mut h, "切網格");
-    h.get_by_label_contains("個元素");
+    press(&mut h, "網格", "切網格");
+    status(&h, "個元素");
     shot(&mut h, "shell-2-mesh");
     solve(&mut h);
-    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let done = status(&h, "計算完成");
     let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     assert!((largest / 0.96 - 1.0).abs() < 0.03, "{done}");
     shot(&mut h, "shell-3-result");
@@ -515,8 +563,9 @@ fn analyse_a_shell() {
     abaqus_round_trip(&mut h, "shell", "TYPE=S4R,", "元素 1 截面點 1");
 
     // 換回實體元素時，殼的網格與結果都要消失。
-    choose(&mut h, "C3D8R");
+    choose(&mut h, "六面體", "C3D8R");
     assert!(h.query_by_label("變形放大").is_none());
+    open_tab(&mut h, "分析");
     h.get_by_label("還沒切網格");
 }
 
@@ -524,28 +573,27 @@ fn analyse_a_shell() {
 #[test]
 fn analyse_a_whole_h_beam() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "H 型鋼");
-    choose(&mut h, "S4R");
+    sample(&mut h, "H 型鋼");
+    choose(&mut h, "殼", "S4R");
     click(&mut h, "自動抽中面");
     h.get_by_label_contains("找到 3 塊板");
     shot(&mut h, "h-beam-1-plates");
 
     // 點翼板的端面，整個 H 形端面會一起選到。
-    let end = [(1000.0, 355.0)];
+    let end = [(979.0, 355.0)];
     select(&mut h, &end);
-    click(&mut h, "加合力");
+    load(&mut h, "合力");
     half_turn(&mut h);
     select(&mut h, &end);
     shot(&mut h, "h-beam-2-end");
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     h.get_by_label("固定 XYZ 轉角（1 個面）");
     half_turn(&mut h);
-    click(&mut h, "切網格");
-    h.get_by_label_contains("個元素");
+    press(&mut h, "網格", "切網格");
+    status(&h, "個元素");
     shot(&mut h, "h-beam-3-mesh");
     solve(&mut h);
-    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let done = status(&h, "計算完成");
     let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
     // 樑理論：彎曲 0.0110 加剪切 0.0059。合力均勻加在整個端面時，翼板尖端會再往下彎約 0.0075
     // （沒有孔的樑和實體元素比過，見 fem-mesh 的 tests/middle.rs），孔又多一點。
@@ -560,11 +608,12 @@ fn analyse_a_whole_h_beam() {
     let mut h = window();
     h.state_mut().open(&path);
     h.run();
+    press(&mut h, "網格", "殼");
     h.get_by_label_contains("找到 3 塊板");
 }
 
 fn largest(h: &Window) -> f64 {
-    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let done = status(&h, "計算完成");
     done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
 }
 
@@ -572,19 +621,18 @@ fn largest(h: &Window) -> f64 {
 #[test]
 fn analyse_a_shaft_with_tetrahedra() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "階梯軸");
+    sample(&mut h, "階梯軸");
     h.get_by_label_contains("要再切割");
-    h.get_by_role_and_label(Role::ComboBox, "元素").click();
-    h.run();
+    press(&mut h, "網格", "四面體");
     shot(&mut h, "elements-menu");
-    h.get_by_label_contains("C3D10：").click();
-    h.run();
+    click(&mut h, "C3D10");
     assert!(h.query_by_label_contains("要再切割").is_none());
+    open_tab(&mut h, "分析");
     h.get_by_label("C3D10 目前只能做線性靜力分析");
-    enter(&mut h, "元素大小", "6");
-    click(&mut h, "切網格");
-    h.get_by_label_contains("個元素");
+    press(&mut h, "網格", "元素大小");
+    enter(&mut h, "邊長", "6");
+    press(&mut h, "網格", "切網格");
+    status(&h, "個元素");
     let mesh = shot(&mut h, "tet-1-mesh");
     assert!(count(&mesh, |[r, g, b]| r < 60 && g < 60 && b < 60) > 2_000, "看得到元素邊線");
 }
@@ -593,20 +641,19 @@ fn analyse_a_shaft_with_tetrahedra() {
 #[test]
 fn analyse_a_beam_element() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "H 型鋼");
-    choose(&mut h, "B31");
+    sample(&mut h, "H 型鋼");
+    choose(&mut h, "樑", "B31");
     h.get_by_label_contains("I 形 高 200、寬 100、翼板 8、腹板 5.5，長 500");
     shot(&mut h, "beam-0-members");
     let end = [(979.0, 355.0)];
     select(&mut h, &end);
-    click(&mut h, "加合力");
+    load(&mut h, "合力");
     half_turn(&mut h);
     select(&mut h, &end);
-    click(&mut h, "固定");
+    load(&mut h, "固定");
     half_turn(&mut h);
-    click(&mut h, "切網格");
-    h.get_by_label_contains("個元素");
+    press(&mut h, "網格", "切網格");
+    status(&h, "個元素");
     shot(&mut h, "beam-1-mesh");
     solve(&mut h);
     // 彎曲 PL³/3EI，加上剪力變形 PL/kGA（k = 0.44）。
@@ -621,13 +668,12 @@ fn analyse_a_beam_element() {
 #[test]
 fn mesh_a_holed_plate_with_triangles() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "有孔平板");
-    choose(&mut h, "S3R");
+    sample(&mut h, "有孔平板");
+    choose(&mut h, "殼", "S3R");
     select(&mut h, &[(640.0, 380.0)]);
     click(&mut h, "設為殼面");
-    click(&mut h, "切網格");
-    h.get_by_label_contains("個元素");
+    press(&mut h, "網格", "切網格");
+    status(&h, "個元素");
     shot(&mut h, "triangle-1-mesh");
 }
 
@@ -635,12 +681,11 @@ fn mesh_a_holed_plate_with_triangles() {
 #[test]
 fn partition_with_points_and_lines() {
     let mut h = window();
-    click(&mut h, "範例");
-    click(&mut h, "方樑");
-    click(&mut h, "點切線");
+    sample(&mut h, "方樑");
+    press(&mut h, "建模", "點切線");
     let ends = [(751.0, 382.0), (729.0, 295.0)];
     for (i, (x, y)) in ends.into_iter().enumerate() {
-        click_at(&mut h, x, y);
+        pick(&mut h, x, y);
         h.get_by_label("調整位置後按「加點」");
         if i == 0 {
             assert!(count(&shot(&mut h, "partition-1-point"), orange) > 100);
@@ -649,40 +694,39 @@ fn partition_with_points_and_lines() {
         h.get_by_label("已在邊上加點，切網格時這裡一定會有節點");
     }
     // 有修改時換模型要先問；取消後模型還在。
-    click(&mut h, "範例");
-    click(&mut h, "有孔平板");
+    replace(&mut h, "有孔平板");
     h.get_by_label("「方樑」有還沒存的修改");
     shot(&mut h, "partition-2-unsaved");
     click(&mut h, "取消");
 
-    click(&mut h, "線切面");
+    press(&mut h, "建模", "線切面");
     for (x, y) in ends {
-        click_at(&mut h, x, y);
+        pick(&mut h, x, y);
     }
     h.get_by_label("已在面上畫線");
     h.get_by_label_contains("請沿線切體");
     // 只選到線一側的面。
+    open_tab(&mut h, "載重");
     select(&mut h, &[(900.0, 390.0)]);
     let half = count(&shot(&mut h, "partition-3-half-selected"), orange);
     assert!((8_000..25_000).contains(&half), "{half}");
-    click(&mut h, "加壓力");
+    load(&mut h, "壓力");
 
-    click(&mut h, "沿線切體");
+    press(&mut h, "建模", "沿線切體");
     shot(&mut h, "partition-4-line");
-    click_at(&mut h, 740.0, 338.0);
+    pick(&mut h, 740.0, 338.0);
     h.get_by_label("已切割，現在有 2 塊");
     h.get_by_label("壓力 10 MPa（1 個面）");
     assert!(h.query_by_label_contains("請沿線切體").is_none());
-    click(&mut h, "切網格");
-    h.get_by_label_contains("個元素");
+    press(&mut h, "網格", "切網格");
+    status(&h, "個元素");
     shot(&mut h, "partition-5-mesh");
 
     // 存檔後就不再問。
     let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("partition.femcraft");
     h.state_mut().save(&path);
     h.run();
-    click(&mut h, "範例");
-    click(&mut h, "有孔平板");
+    replace(&mut h, "有孔平板");
     h.get_by_label_contains("已讀入 有孔平板");
     assert!(h.query_by_label_contains("有還沒存的修改").is_none());
 }
@@ -698,8 +742,7 @@ fn close(h: &mut Window) -> bool {
 fn closing_asks_to_save_changes() {
     let mut h = window();
     assert!(!close(&mut h), "沒有模型時直接關閉");
-    click(&mut h, "範例");
-    click(&mut h, "方樑");
+    sample(&mut h, "方樑");
     assert!(!close(&mut h), "只載入沒修改時直接關閉");
     click(&mut h, "在此切割");
     assert!(close(&mut h));
@@ -712,4 +755,26 @@ fn closing_asks_to_save_changes() {
     h.step();
     assert!(h.output().viewport_output[&ViewportId::ROOT].commands.contains(&ViewportCommand::Close));
     assert!(!close(&mut h), "同意之後不再攔下");
+}
+
+/// 瀏覽器測試只能用座標點按鈕。工具列改了，就要更新 web/buttons.json。
+#[test]
+fn web_test_clicks_the_right_buttons() {
+    let places: serde_json::Value = serde_json::from_str(include_str!("../../../web/buttons.json")).unwrap();
+    let check = |h: &Window, role: Role, name: &str, at: &serde_json::Value| {
+        let at = Pos2::new(at[0].as_f64().unwrap() as f32, at[1].as_f64().unwrap() as f32);
+        let rect = h.get_by_role_and_label(role, name).rect();
+        assert!(rect.shrink(4.0).contains(at), "「{name}」在 {rect:?}，不是 {at:?}");
+    };
+    let mut h = window();
+    sample(&mut h, "方樑");
+    for (name, at) in places["tabs"].as_object().unwrap() {
+        check(&h, Role::Tab, name, at);
+    }
+    for (name, button) in places["buttons"].as_object().unwrap() {
+        if let Some(tab) = button["tab"].as_str() {
+            open_tab(&mut h, tab);
+        }
+        check(&h, Role::Button, name, &button["at"]);
+    }
 }

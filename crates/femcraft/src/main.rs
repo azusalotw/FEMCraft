@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result {
     #[cfg_attr(not(target_os = "macos"), expect(unused_mut))]
     let mut options = eframe::NativeOptions {
@@ -23,4 +24,10 @@ fn main() -> eframe::Result {
         }
         Ok(Box::new(app))
     }))
+}
+
+/// 網頁版由頁面呼叫 `start`（見 src/web.rs）；Web Worker 也會載入這個程式，所以這裡什麼都不做。
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use femcraft as _;
 }

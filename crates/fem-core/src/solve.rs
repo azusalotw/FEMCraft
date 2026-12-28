@@ -3,8 +3,9 @@
 use crate::{Contact, Elastic, ElementType, Error, Mesh, P3, Result, Voigt, hex8::Hex8, system, tet::{self, Tet}};
 use faer::{Mat, sparse::Triplet};
 use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Load {
     /// 節點上的集中力。
     Force { node: usize, force: P3 },
@@ -17,7 +18,7 @@ pub enum Load {
 }
 
 /// 一個線性靜力分析。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Model {
     pub mesh: Mesh,
     pub material: Elastic,
@@ -31,7 +32,7 @@ pub struct Model {
     pub velocity: Vec<P3>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Solution {
     pub displacement: Vec<P3>,
     /// 有拘束的節點才有非零反力。

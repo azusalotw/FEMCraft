@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<title>FEMCraft</title>
+<meta name="claude:search" content="FEMCraft 是在瀏覽器裡執行的有限元素分析軟體：匯入 STEP 零件，切割、切六面體網格、選元素、設定拘束與載重，再計算並看應力雲圖。">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #ecf0f5; color: #19202a; }
+  canvas { display: block; width: 100%; height: 100%; outline: none; }
+  #status { position: fixed; inset: 0; display: grid; place-content: center; justify-items: center; gap: 12px; padding: 24px; font: 16px/1.6 system-ui, sans-serif; text-align: center; }
+  #status[hidden] { display: none; }
+  #message { position: fixed; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  progress { width: min(280px, 70vw); }
+</style>
+</head>
+<body>
+<canvas id="canvas"></canvas>
+<div id="message" aria-live="polite"></div>
+<div id="status" role="status"><strong>FEMCraft</strong><span id="text">載入中…</span><progress id="progress" max="1"></progress></div>
+<script type="module" src="main.js"></script>
+</body>
+</html>

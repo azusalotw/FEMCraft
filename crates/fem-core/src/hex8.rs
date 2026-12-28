@@ -7,9 +7,10 @@
 //!   所以加上 Flanagan–Belytschko 的人工剛度壓制，大小對齊 Abaqus 的 total stiffness 法，見 `Hourglass`。
 
 use crate::{Elastic, P3, Voigt};
+use serde::{Deserialize, Serialize};
 
 /// 分析使用的元素。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ElementType {
     C3D8,
     C3D8R {

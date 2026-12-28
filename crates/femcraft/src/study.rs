@@ -1,11 +1,12 @@
 //! 分析設定：材料、元素、拘束、載重。條件設在幾何面上，求解前才轉到網格，
 //! 所以重切網格不必重新設定。
 
-use crate::{contact::Contact, dynamic::{Dynamic, Method}, nonlinear::Nonlinear, shell::Shell};
+use crate::{background::{self, Job}, contact::Contact, dynamic::{Dynamic, Method}, nonlinear::Nonlinear, shell::Shell};
 use fem_core::{Elastic, ElementType, Explicit, History, Load, Model, P3, Path, Result, Solution, Trial};
 use fem_mesh::HexMesh;
 use serde::{Deserialize, Serialize};
-use std::{sync::mpsc::{Receiver, channel}, time::{Duration, Instant}};
+use std::{sync::mpsc::Receiver, time::Duration};
+use web_time::Instant;
 
 /// (第幾塊, 第幾面)
 pub type FaceId = (usize, usize);
@@ -175,6 +176,7 @@ impl Study {
     }
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Analysis {
     Linear,
     Nonlinear(fem_core::Nonlinear),
@@ -184,12 +186,14 @@ pub enum Analysis {
 /// 背景計算沒有回傳就結束時的說明。
 pub const STOPPED: &str = "計算中途停止，可能是記憶體不足。請加大元素再試";
 
+#[derive(Serialize, Deserialize)]
 pub enum Outcome {
     Static(Solution),
     Nonlinear(Path),
     Explicit(History),
 }
 
+#[derive(Serialize, Deserialize)]
 pub enum Update {
     /// 完成的比例，以及估計還要多久。只有 explicit 會回報。
     Progress(f64, Duration),
@@ -198,34 +202,39 @@ pub enum Update {
     Done(Result<Outcome>),
 }
 
-/// 在背景求解，介面才不會卡住。每次有新消息就呼叫 `wake`。
-/// 丟掉接收端，非線性與動態分析就會停止。
-pub fn solve(model: Model, analysis: Analysis, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Update> {
-    let (send, receive) = channel();
-    std::thread::spawn(move || {
+#[derive(Serialize, Deserialize)]
+pub struct Solid {
+    pub model: Model,
+    pub analysis: Analysis,
+}
+
+impl Job for Solid {
+    type Message = Update;
+    const NAME: &str = "solid";
+
+    fn run(self, send: &(dyn Fn(Update) -> bool + Sync)) {
+        let Self { model, analysis } = self;
         let answer = match analysis {
             Analysis::Linear => model.solve().map(Outcome::Static),
-            Analysis::Nonlinear(settings) => model.solve_nonlinear(&settings, |trial| {
-                let wanted = send.send(Update::Loading(trial)).is_ok();
-                wake();
-                wanted
-            }).map(Outcome::Nonlinear),
+            Analysis::Nonlinear(settings) => model.solve_nonlinear(&settings, |trial| send(Update::Loading(trial))).map(Outcome::Nonlinear),
             Analysis::Explicit(settings) => {
                 let start = Instant::now();
                 model.solve_explicit(&settings, |p| {
                     let done = p.step as f64 / p.steps as f64;
                     let left = start.elapsed().mul_f64((1.0 - done) / done.max(1e-3));
-                    let wanted = send.send(Update::Progress(done, left)).is_ok();
-                    wake();
-                    wanted
+                    send(Update::Progress(done, left))
                 }).map(Outcome::Explicit)
             }
         };
         // 使用者可能已經改了模型而不再等這個答案，送不出去也沒關係。
-        let _ = send.send(Update::Done(answer));
-        wake();
-    });
-    receive
+        send(Update::Done(answer));
+    }
+}
+
+/// 在背景求解，介面才不會卡住。每次有新消息就呼叫 `wake`。
+/// 丟掉接收端，非線性與動態分析就會停止。
+pub fn solve(model: Model, analysis: Analysis, wake: impl Fn() + Send + Sync + 'static) -> Receiver<Update> {
+    background::start(Solid { model, analysis }, wake)
 }
 
 #[cfg(test)]

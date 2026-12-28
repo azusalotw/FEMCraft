@@ -7,6 +7,7 @@
 use crate::{Error, HEX_FACES, Load, Model, P3, Result, Voigt, contact::{Block, Grip, Mark, Motion, Response, Surfaces}, finite::{Evaluated, Memory}, hex8::{Hex8, Stiffness}, plastic::Hardening, symmetric::Symmetric, system::trustworthy};
 use faer::{Mat, sparse::{Argsort, Pair, SparseColMat, SymbolicSparseColMat}};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// 一段最多迭代幾次。
 const ITERATIONS: usize = 16;
@@ -23,7 +24,7 @@ const LARGEST_FLOW: f64 = 50.0;
 const LOWER: usize = 24 * 25 / 2;
 
 /// 非線性分析的設定。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Nonlinear {
     /// 沒有時材料永遠是彈性。
     pub hardening: Option<Hardening>,
@@ -34,7 +35,7 @@ pub struct Nonlinear {
 }
 
 /// 能量收支。外力作的功應該等於其他各項的和。
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Balance {
     pub work: f64,
     /// 可以恢復的彈性應變能，不含沙漏能量。
@@ -47,7 +48,7 @@ pub struct Balance {
 }
 
 /// 加到某個載重時的結果。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Increment {
     /// 載重的比例，1 是全部。
     pub load: f64,
@@ -70,7 +71,7 @@ pub struct Increment {
 }
 
 /// 載重加到哪裡、為什麼停下來。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum End {
     /// 全部加完。
     Complete,
@@ -80,7 +81,7 @@ pub enum End {
     Unstable,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Path {
     /// 依載重排列，第一個是還沒加載。沒算完時，最後一個是最後達到平衡的狀態。
     pub increments: Vec<Increment>,
@@ -90,7 +91,7 @@ pub struct Path {
 }
 
 /// 目前的進度。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Trial {
     /// 已經算完的載重比例。
     pub done: f64,

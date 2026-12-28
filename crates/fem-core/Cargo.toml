@@ -8,6 +8,14 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
 rayon = "1.12"
+serde.workspace = true
 thiserror.workspace = true
+web-time = "1.1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["std", "rayon", "sparse-linalg"] }
+
+# 瀏覽器裡沒有執行緒，faer 的平行運算也無法編譯；關掉這兩個功能，結果相同。
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+faer = { version = "0.24.4", default-features = false, features = ["sparse-linalg"] }

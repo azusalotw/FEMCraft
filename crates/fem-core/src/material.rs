@@ -1,7 +1,8 @@
 use crate::{Error, Result, Voigt};
+use serde::{Deserialize, Serialize};
 
 /// 等向性線彈性材料。
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Elastic {
     e: f64,
     nu: f64,

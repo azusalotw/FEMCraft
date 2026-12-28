@@ -8,6 +8,7 @@
 
 use crate::{Error, Model, P3, Result, hex8::{Hex8, Stiffness}, search::{Bounds, Tree}};
 use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// 副面每個方向取幾個點。
 const GRID: usize = 3;
@@ -34,7 +35,7 @@ const STEADY: f64 = 1e-4;
 const NEAR: f64 = 0.05;
 
 /// 接觸的設定。不同零件的表面都可能互相接觸。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Contact {
     /// 每個元素屬於哪個零件。不同零件不能共用節點，否則會黏在一起。
     pub bodies: Vec<usize>,

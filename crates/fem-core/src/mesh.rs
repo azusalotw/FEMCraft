@@ -1,7 +1,8 @@
 use crate::{P3, tet};
+use serde::{Deserialize, Serialize};
 
 /// 實體網格。元素編號依序是六面體、四節點四面體、十節點四面體，節點順序都和 Abaqus 相同（這裡從 0 編號）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Mesh {
     pub nodes: Vec<P3>,
     /// C3D8 與 C3D8R：1 到 4 是底面逆時針，5 到 8 在它們正上方。

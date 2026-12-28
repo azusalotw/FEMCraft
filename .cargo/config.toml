@@ -1,0 +1,7 @@
+# 幾何核心的遞迴很深。瀏覽器與 Windows 的主執行緒預設只有 1 MB 堆疊，這裡加到和 macOS、Linux 相同的 8 MB。
+[target.wasm32-unknown-unknown]
+rustflags = ["-C", "link-arg=-zstack-size=8388608", "-C", "target-feature=+simd128"]
+
+[target.'cfg(all(windows, target_env = "msvc"))']
+# 把 C 執行環境包進程式，沒裝 Visual C++ 可轉散發套件的電腦也能開。
+rustflags = ["-C", "link-arg=/STACK:8388608", "-C", "target-feature=+crt-static"]

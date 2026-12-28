@@ -260,6 +260,38 @@ fn twisted_strip() -> Problem {
     Problem::Shell(Box::new(m))
 }
 
+/// 用中面做的 H 型鋼：翼板和腹板厚度不同，交線上三塊板共用節點。同時受彎、側推與壓力。
+fn h_beam() -> Problem {
+    const NX: usize = 16;
+    let mut mesh = QuadMesh::default();
+    // 斷面上的節點：下翼板 0–6，上翼板 7–13，腹板中間 14–20。
+    let mut section: Vec<[f64; 2]> = Vec::new();
+    for z in [-96.0, 96.0] {
+        section.extend((0..=6).map(|j| [-50.0 + 100.0 * f64::from(j) / 6.0, z]));
+    }
+    section.extend((1..8).map(|k| [0.0, -96.0 + 24.0 * f64::from(k)]));
+    let web: Vec<usize> = [3].into_iter().chain(14..21).chain([10]).collect();
+    let strips = (0..6).map(|j| [j, j + 1]).chain((7..13).map(|j| [j, j + 1])).chain(web.windows(2).map(|w| [w[0], w[1]]));
+    let n = section.len();
+    for i in 0..=NX {
+        mesh.nodes.extend(section.iter().map(|&[y, z]| [400.0 * i as f64 / NX as f64, y, z]));
+    }
+    let mut thickness = Vec::new();
+    for (s, [a, b]) in strips.enumerate() {
+        for i in 0..NX {
+            mesh.quads.push([n * i + a, n * (i + 1) + a, n * (i + 1) + b, n * i + b]);
+            thickness.push(if s < 12 { 8.0 } else { 5.5 });
+        }
+    }
+    let mut m = ShellModel::new(mesh, steel(), Section { thickness: 8.0, middle: 0.0 });
+    m.sections.iter_mut().zip(thickness).for_each(|(s, t)| s.thickness = t);
+    m.fix(0..n, &ALL);
+    // 上翼板是第 96 到 191 個元素。
+    m.loads.extend((6 * NX..12 * NX).map(|element| ShellLoad::Pressure { element, pressure: 0.1 }));
+    m.loads.push(ShellLoad::Node { node: n * NX + 10, force: [0.0, 500.0, -2000.0], moment: [0.0; 3] });
+    Problem::Shell(Box::new(m))
+}
+
 /// 全部題目。
 pub fn all() -> Vec<Case> {
     let mut out = vec![
@@ -267,6 +299,7 @@ pub fn all() -> Vec<Case> {
         Case::new("coarse_c3d8r", "厚度只有兩個元素的懸臂樑，沙漏剛度影響很大", 0.01, coarse_beam()),
         Case::new("cylinder_s4r", "受壓圓柱，薄殼彎曲", 0.01, pinched_cylinder()),
         Case::new("twist_s4r", "扭轉的板，元素不是平面，網格在外表面", 0.03, twisted_strip()),
+        Case::new("hbeam_s4r", "H 型鋼，翼板與腹板厚度不同、共用交線", 0.03, h_beam()),
     ];
     for kind in [ElementType::C3D8, ElementType::C3D8R] {
         let name = |what: &str| format!("{what}_{}", solid_name(kind));
@@ -394,5 +427,22 @@ mod tests {
         assert!([6.0, 0.0, -3.0].iter().zip(total).all(|(w, g)| (w - g).abs() < 1e-12), "{total:?}");
         press(&mut m, 2, 2.0, 0.5);
         assert_eq!(m.loads.iter().filter(|l| matches!(l, Load::Pressure { pressure: 0.5, .. })).count(), 8);
+    }
+
+    /// 交線上的邊屬於三個元素，合力由固定端承受。
+    #[test]
+    fn h_beam_joins_three_plates() {
+        let Problem::Shell(m) = h_beam() else { panic!("要是殼") };
+        let joint = |z: f64| m.mesh.nodes_where(|p| p[1] == 0.0 && p[2] == z);
+        for z in [-96.0, 96.0] {
+            let on = joint(z);
+            assert_eq!(on.len(), 17);
+            assert_eq!(m.mesh.quads.iter().filter(|q| q.contains(&on[5]) && q.contains(&on[6])).count(), 3);
+        }
+        assert_eq!(m.sections.iter().filter(|s| s.thickness == 5.5).count(), 8 * 16);
+        let r = m.solve().unwrap().reaction;
+        // 壓力 0.1 MPa 往下推 400×100，加上 2000 N。
+        let total: P3 = std::array::from_fn(|a| r.iter().map(|r| r[a]).sum());
+        assert!((total[1] + 500.0).abs() < 1e-5 && (total[2] - 6000.0).abs() < 1e-5, "{total:?}");
     }
 }

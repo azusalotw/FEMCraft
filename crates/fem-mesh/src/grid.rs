@@ -1,6 +1,6 @@
 //! 節點位置：邊上依弧長分割，面與內部用超限內插（transfinite interpolation）。
 
-use crate::{HexMesh, seeds::Divisions, shape::{Block, Prism, Shape, others}};
+use crate::{HexMesh, body::Body, seeds::Divisions, shape::{Block, Prism, Shape, others}};
 use fem_core::Mesh;
 use fem_geom::{FaceKind, OrientedEdge, P3, Solid, distance};
 
@@ -87,7 +87,7 @@ pub fn sheet(on: Option<(&Solid, usize)>, [u0, u1]: [&[P3]; 2], [v0, v1]: [&[P3]
     out
 }
 
-pub fn curve(solid: &Solid, d: &Divisions, e: OrientedEdge) -> Vec<P3> {
+pub fn curve<B: Body>(solid: &B, d: &Divisions, e: OrientedEdge) -> Vec<P3> {
     // 一律沿邊本身的方向計算再反轉，正反兩種走法的點才會完全相同。
     let mut p = solid.edge_points(e.edge, &d.positions(OrientedEdge { forward: true, ..e }));
     if !e.forward {

@@ -16,7 +16,7 @@ pub enum Error {
 }
 
 /// 比對用得到的變數。
-const NAMES: [&str; 6] = ["U", "UR", "RF", "RM", "S", "PEEQ"];
+const NAMES: [&str; 8] = ["U", "UR", "RF", "RM", "S", "PEEQ", "SF", "SM"];
 
 fn is_component(t: &str) -> bool {
     let name = t.trim_end_matches(|c: char| c.is_ascii_digit());

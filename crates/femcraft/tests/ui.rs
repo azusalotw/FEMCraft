@@ -26,6 +26,14 @@ fn click(h: &mut Window, label: &str) {
     h.run();
 }
 
+/// 從選單換元素。
+fn choose(h: &mut Window, element: &str) {
+    h.get_by_role_and_label(Role::ComboBox, "元素").click();
+    h.run();
+    h.get_by_label_contains(&format!("{element}：")).click();
+    h.run();
+}
+
 fn click_at(h: &mut Window, x: f32, y: f32) {
     // 按下和放開之間不能跑畫面，模擬的時間會長到不算點一下。
     let at = Pos2::new(x, y);
@@ -480,7 +488,7 @@ fn analyse_a_shell() {
     click(&mut h, "方樑");
     // 先選動態再換成殼：殼只做靜力分析，動態設定要藏起來。
     click(&mut h, "動態（explicit）");
-    click(&mut h, "S4R");
+    choose(&mut h, "S4R");
     h.get_by_label("S4R 目前只能做線性靜力分析");
     assert!(h.query_by_label("密度").is_none());
     select(&mut h, &[(740.0, 330.0)]);
@@ -507,7 +515,7 @@ fn analyse_a_shell() {
     abaqus_round_trip(&mut h, "shell", "TYPE=S4R,", "元素 1 截面點 1");
 
     // 換回實體元素時，殼的網格與結果都要消失。
-    click(&mut h, "C3D8R");
+    choose(&mut h, "C3D8R");
     assert!(h.query_by_label("變形放大").is_none());
     h.get_by_label("還沒切網格");
 }
@@ -518,7 +526,7 @@ fn analyse_a_whole_h_beam() {
     let mut h = window();
     click(&mut h, "範例");
     click(&mut h, "H 型鋼");
-    click(&mut h, "S4R");
+    choose(&mut h, "S4R");
     click(&mut h, "自動抽中面");
     h.get_by_label_contains("找到 3 塊板");
     shot(&mut h, "h-beam-1-plates");
@@ -553,6 +561,74 @@ fn analyse_a_whole_h_beam() {
     h.state_mut().open(&path);
     h.run();
     h.get_by_label_contains("找到 3 塊板");
+}
+
+fn largest(h: &Window) -> f64 {
+    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap()
+}
+
+/// 階梯軸不切割，直接切四面體分析。
+#[test]
+fn analyse_a_shaft_with_tetrahedra() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "階梯軸");
+    h.get_by_label_contains("要再切割");
+    h.get_by_role_and_label(Role::ComboBox, "元素").click();
+    h.run();
+    shot(&mut h, "elements-menu");
+    h.get_by_label_contains("C3D10：").click();
+    h.run();
+    assert!(h.query_by_label_contains("要再切割").is_none());
+    h.get_by_label("C3D10 目前只能做線性靜力分析");
+    enter(&mut h, "元素大小", "6");
+    click(&mut h, "切網格");
+    h.get_by_label_contains("個元素");
+    let mesh = shot(&mut h, "tet-1-mesh");
+    assert!(count(&mesh, |[r, g, b]| r < 60 && g < 60 && b < 60) > 2_000, "看得到元素邊線");
+}
+
+/// 範例的 H 型鋼當成一根樑：一端固定、另一端往下壓，撓度要和樑理論一致。
+#[test]
+fn analyse_a_beam_element() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "H 型鋼");
+    choose(&mut h, "B31");
+    h.get_by_label_contains("I 形 高 200、寬 100、翼板 8、腹板 5.5，長 500");
+    shot(&mut h, "beam-0-members");
+    let end = [(979.0, 355.0)];
+    select(&mut h, &end);
+    click(&mut h, "加合力");
+    half_turn(&mut h);
+    select(&mut h, &end);
+    click(&mut h, "固定");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    h.get_by_label_contains("個元素");
+    shot(&mut h, "beam-1-mesh");
+    solve(&mut h);
+    // 彎曲 PL³/3EI，加上剪力變形 PL/kGA（k = 0.44）。
+    let (e, i) = (210_000.0, (100.0 * 200f64.powi(3) - 94.5 * 184f64.powi(3)) / 12.0);
+    let want = 1000.0 * 500f64.powi(3) / (3.0 * e * i) + 1000.0 * 500.0 / (0.44 * e / 2.6 * 2612.0);
+    assert!((largest(&h) / want - 1.0).abs() < 0.02, "{} 應為 {want}", largest(&h));
+    shot(&mut h, "beam-2-result");
+    abaqus_round_trip(&mut h, "beam", "SECTION=I\n", "節點 1");
+}
+
+/// 有孔平板的上表面直接用三角形殼，不用切過孔。
+#[test]
+fn mesh_a_holed_plate_with_triangles() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "有孔平板");
+    choose(&mut h, "S3R");
+    select(&mut h, &[(640.0, 380.0)]);
+    click(&mut h, "設為殼面");
+    click(&mut h, "切網格");
+    h.get_by_label_contains("個元素");
+    shot(&mut h, "triangle-1-mesh");
 }
 
 /// 點切線、線切面、沿線切體。

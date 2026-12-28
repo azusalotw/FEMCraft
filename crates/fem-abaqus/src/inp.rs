@@ -3,7 +3,7 @@
 //! 沙漏控制明確指定 `HOURGLASS=STIFFNESS`，不靠 Abaqus 的預設值；係數不同時寫成倍率。
 //! 接觸同樣把剛度寫成和這裡相同的數字。壓力用 Abaqus 自己的分布載重，其他載重換算成節點力，兩邊的節點力才會完全相同。
 
-use fem_core::{Amplitude, ContactPair, ElementType, Explicit, Load, Model, Nonlinear, Result, Section, ShellLoad, ShellModel};
+use fem_core::{Amplitude, BeamModel, ContactPair, ElementType, Explicit, Load, Model, Nonlinear, Profile, Result, ShellLoad, ShellModel};
 use std::{collections::BTreeMap, fmt::Write};
 
 /// 實體模型的分析方式。
@@ -40,16 +40,36 @@ fn header(out: &mut String, title: &str) {
     line!(out, "*PREPRINT, ECHO=NO, MODEL=NO, HISTORY=NO");
 }
 
-fn mesh<const N: usize>(out: &mut String, nodes: &[[f64; 3]], elements: &[[usize; N]], kind: &str) {
+fn nodes(out: &mut String, nodes: &[[f64; 3]]) {
     line!(out, "*NODE, NSET=NALL");
     for (i, x) in nodes.iter().enumerate() {
         line!(out, "{}, {}", i + 1, numbers(x));
     }
-    line!(out, "*ELEMENT, TYPE={kind}, ELSET=EALL");
+}
+
+/// 同一種元素，從第 `first` 個開始編號。沒有元素時不寫。
+fn elements<const N: usize>(out: &mut String, first: usize, elements: &[[usize; N]], kind: &str) {
+    if !elements.is_empty() {
+        line!(out, "*ELEMENT, TYPE={kind}, ELSET=EALL");
+    }
     for (e, ids) in elements.iter().enumerate() {
         let ids: Vec<String> = ids.iter().map(|n| (n + 1).to_string()).collect();
-        line!(out, "{}, {}", e + 1, ids.join(", "));
+        line!(out, "{}, {}", first + e + 1, ids.join(", "));
     }
+}
+
+/// 截面 `i` 的元素組名稱。所有元素都相同時不必另外分組。
+fn set(out: &mut String, i: usize, elements: &[usize], total: usize) -> String {
+    if elements.len() == total {
+        return "EALL".into();
+    }
+    let name = format!("SECTION-{}", i + 1);
+    line!(out, "*ELSET, ELSET={name}");
+    // Abaqus 每行最多 16 個編號。
+    for row in elements.chunks(16) {
+        line!(out, "{}", row.iter().map(|e| (e + 1).to_string()).collect::<Vec<_>>().join(", "));
+    }
+    name
 }
 
 /// `scale` 依序是位移、轉角的沙漏剛度倍率。
@@ -91,12 +111,10 @@ fn pressures(out: &mut String, loads: &[(usize, String, f64)], option: &str) {
     }
 }
 
-/// `.dat` 裡的表格（積分點與節點），以及 `.odb` 裡的雲圖。
-fn output(out: &mut String, stress: &str, plastic: bool) {
-    let mut element = |name| { line!(out, "*EL PRINT, ELSET=EALL, POSITION=INTEGRATION POINTS, FREQUENCY=1, SUMMARY=NO\n{stress}{name}"); };
-    element("S");
-    if plastic {
-        element("PEEQ");
+/// `.dat` 裡的表格（積分點與節點），以及 `.odb` 裡的雲圖。`names` 是積分點的變數，`points` 是要輸出的截面點。
+fn output(out: &mut String, points: &str, names: &[&str], plastic: bool) {
+    for name in names {
+        line!(out, "*EL PRINT, ELSET=EALL, POSITION=INTEGRATION POINTS, FREQUENCY=1, SUMMARY=NO\n{points}{name}");
     }
     for name in ["U", "RF"] {
         line!(out, "*NODE PRINT, NSET=NALL, FREQUENCY=1, SUMMARY=NO\n{name}");
@@ -163,9 +181,16 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
         ElementType::C3D8 => ("C3D8", ""),
         ElementType::C3D8R { .. } => ("C3D8R", ", CONTROLS=HOURGLASS"),
     };
-    mesh(&mut out, &model.mesh.nodes, &model.mesh.hexes, kind);
+    let mesh = &model.mesh;
+    let hexes = mesh.hexes.len();
+    // 四面體沒有沙漏。
+    let control = if hexes == 0 { "" } else { control };
+    nodes(&mut out, &mesh.nodes);
+    elements(&mut out, 0, &mesh.hexes, kind);
+    elements(&mut out, hexes, &mesh.tet4, "C3D4");
+    elements(&mut out, hexes + mesh.tet4.len(), &mesh.tet10, "C3D10");
     line!(out, "*SOLID SECTION, ELSET=EALL, MATERIAL=MATERIAL-1{control}");
-    if let ElementType::C3D8R { hourglass } = model.element {
+    if let (ElementType::C3D8R { hourglass }, false) = (model.element, control.is_empty()) {
         let usual = if matches!(step, Step::Explicit(_)) { ElementType::C3D8R_EXPLICIT } else { ElementType::C3D8R };
         let ElementType::C3D8R { hourglass: usual } = usual else { unreachable!("兩個都是 C3D8R") };
         controls(&mut out, [hourglass / usual, 1.0]);
@@ -180,7 +205,8 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
         _ => {}
     }
 
-    let pairs = model.contact_pairs()?;
+    // 沒有接觸時不必找接觸面，四面體也只能這樣用。
+    let pairs = if model.contact.is_some() { model.contact_pairs()? } else { Vec::new() };
     let assigned = contact(&mut out, &pairs, step);
     if !matches!(step, Step::Explicit(_)) {
         out += &assigned;
@@ -220,7 +246,7 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
         line!(out, "*OUTPUT, FIELD, NUMBER INTERVAL={}, TIME MARKS=YES", e.frames.max(1));
         field(&mut out, false);
     } else {
-        output(&mut out, "", plastic);
+        output(&mut out, "", if plastic { &["S", "PEEQ"] } else { &["S"] }, plastic);
     }
     if !pairs.is_empty() {
         line!(out, "*CONTACT OUTPUT\nCSTRESS");
@@ -230,8 +256,8 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
 }
 
 /// 截面相同的元素放在一起，依第一次出現的順序。
-fn groups(sections: &[Section]) -> Vec<(Section, Vec<usize>)> {
-    let mut out: Vec<(Section, Vec<usize>)> = Vec::new();
+fn groups<S: PartialEq + Copy>(sections: &[S]) -> Vec<(S, Vec<usize>)> {
+    let mut out: Vec<(S, Vec<usize>)> = Vec::new();
     for (e, s) in sections.iter().enumerate() {
         match out.iter_mut().find(|g| g.0 == *s) {
             Some(g) => g.1.push(e),
@@ -241,27 +267,26 @@ fn groups(sections: &[Section]) -> Vec<(Section, Vec<usize>)> {
     out
 }
 
-/// 殼模型（S4R，線性靜力）。`title` 只留下 ASCII 的部分。
+/// 殼模型（S4R 與 S3R，線性靜力）。`title` 只留下 ASCII 的部分。
 pub fn shell(title: &str, model: &ShellModel) -> Result<String> {
     let mut out = String::new();
     header(&mut out, title);
-    mesh(&mut out, &model.mesh.nodes, &model.mesh.quads, "S4R");
+    let quads = model.mesh.quads.len();
+    nodes(&mut out, &model.mesh.nodes);
+    elements(&mut out, 0, &model.mesh.quads, "S4R");
+    elements(&mut out, quads, &model.mesh.tris, "S3R");
+    // 三角形沒有沙漏，只有四邊形需要指定。
+    let control = if quads == 0 { "" } else { ", CONTROLS=HOURGLASS" };
     // Abaqus 的 OFFSET 是網格離中面多遠，正負和 `Section::middle` 相反。
     for (i, (section, elements)) in groups(&model.sections).into_iter().enumerate() {
-        let mut set = "EALL".to_string();
-        if elements.len() < model.sections.len() {
-            set = format!("SECTION-{}", i + 1);
-            line!(out, "*ELSET, ELSET={set}");
-            // Abaqus 每行最多 16 個編號。
-            for row in elements.chunks(16) {
-                line!(out, "{}", row.iter().map(|e| (e + 1).to_string()).collect::<Vec<_>>().join(", "));
-            }
-        }
-        line!(out, "*SHELL SECTION, ELSET={set}, MATERIAL=MATERIAL-1, CONTROLS=HOURGLASS, OFFSET={}", number(-section.middle));
+        let set = set(&mut out, i, &elements, model.sections.len());
+        line!(out, "*SHELL SECTION, ELSET={set}, MATERIAL=MATERIAL-1{control}, OFFSET={}", number(-section.middle));
         line!(out, "{}, 5", number(section.thickness));
     }
     let scale = model.hourglass / fem_core::shell4::HOURGLASS;
-    controls(&mut out, [scale, scale]);
+    if quads > 0 {
+        controls(&mut out, [scale, scale]);
+    }
     elastic(&mut out, &model.material);
     line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*STATIC\n1., 1.");
     boundary(&mut out, &model.fixed);
@@ -272,7 +297,40 @@ pub fn shell(title: &str, model: &ShellModel) -> Result<String> {
     }).collect();
     pressures(&mut out, &faces, "");
     forces(&mut out, &model.nodal_forces()?, "");
-    output(&mut out, "1, 5\n", false);
+    output(&mut out, "1, 5\n", &["S"], false);
+    line!(out, "*END STEP");
+    Ok(out)
+}
+
+/// Abaqus 斷面庫的名稱與尺寸，順序照手冊。
+fn profile(p: &Profile) -> (&'static str, Vec<f64>) {
+    match *p {
+        Profile::Rect { a, b } => ("RECT", vec![a, b]),
+        Profile::Circ { r } => ("CIRC", vec![r]),
+        Profile::Pipe { r, t } => ("PIPE", vec![r, t]),
+        Profile::Box { a, b, t } => ("BOX", vec![a, b, t, t, t, t]),
+        // 第一個數是原點離底面多高；這裡的節點都在形心上。
+        Profile::I { h, b, tf, tw } => ("I", vec![h / 2.0, h, b, b, tf, tf, tw]),
+    }
+}
+
+/// 樑模型（B31，線性靜力）。`title` 只留下 ASCII 的部分。
+pub fn beam(title: &str, model: &BeamModel) -> Result<String> {
+    let mut out = String::new();
+    header(&mut out, title);
+    nodes(&mut out, &model.nodes);
+    elements(&mut out, 0, &model.lines, "B31");
+    for (i, ((shape, n1), elements)) in groups(&model.sections).into_iter().enumerate() {
+        let set = set(&mut out, i, &elements, model.sections.len());
+        let (name, size) = profile(&shape);
+        line!(out, "*BEAM SECTION, ELSET={set}, MATERIAL=MATERIAL-1, SECTION={name}\n{}\n{}", numbers(&size), numbers(&n1));
+    }
+    elastic(&mut out, &model.material);
+    line!(out, "*STEP, NAME=STEP-1, NLGEOM=NO\n*STATIC\n1., 1.");
+    boundary(&mut out, &model.fixed);
+    // 均布載重也寫成節點力，和這裡的算法完全相同。
+    forces(&mut out, &model.nodal_forces()?, "");
+    output(&mut out, "", &["SF", "SM"], false);
     line!(out, "*END STEP");
     Ok(out)
 }
@@ -280,7 +338,7 @@ pub fn shell(title: &str, model: &ShellModel) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fem_core::{Elastic, Hardening, Mesh, QuadMesh};
+    use fem_core::{BeamLoad, Elastic, Hardening, Mesh, QuadMesh, Section};
 
     fn block(element: ElementType) -> Model {
         let mut m = Model::new(Mesh::block([0.0; 3], [2.0, 1.0, 1.0], [2, 1, 1]), Elastic::new(210_000.0, 0.3).unwrap(), element);
@@ -427,7 +485,7 @@ mod tests {
 
     #[test]
     fn shells_flip_the_signs_abaqus_defines_differently() {
-        let mesh = QuadMesh { nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], quads: vec![[0, 1, 2, 3]] };
+        let mesh = QuadMesh { nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], quads: vec![[0, 1, 2, 3]], tris: Vec::new() };
         let mut m = ShellModel::new(mesh, Elastic::new(1.0, 0.0).unwrap(), Section { thickness: 0.1, middle: -0.5 });
         m.fix([0], &[5]);
         m.loads.push(ShellLoad::Pressure { element: 0, pressure: 2.0 });
@@ -443,13 +501,13 @@ mod tests {
     fn groups_collect_equal_sections() {
         let s = |thickness| Section { thickness, middle: 0.0 };
         assert_eq!(groups(&[s(1.0), s(2.0), s(1.0)]), [(s(1.0), vec![0, 2]), (s(2.0), vec![1])]);
-        assert!(groups(&[]).is_empty());
+        assert!(groups::<Section>(&[]).is_empty());
     }
 
     #[test]
     fn different_sections_get_their_own_element_sets() {
         let nodes = (0..=20).flat_map(|i| [[f64::from(i), 0.0, 0.0], [f64::from(i), 1.0, 0.0]]).collect();
-        let mesh = QuadMesh { nodes, quads: (0..20).map(|i| [2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1]).collect() };
+        let mesh = QuadMesh { nodes, quads: (0..20).map(|i| [2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1]).collect(), tris: Vec::new() };
         let mut m = ShellModel::new(mesh, Elastic::new(1.0, 0.0).unwrap(), Section { thickness: 8.0, middle: 0.0 });
         has(&shell("", &m).unwrap(), "*SHELL SECTION, ELSET=EALL,");
         m.sections[1].thickness = 5.5;
@@ -457,6 +515,83 @@ mod tests {
         has(&t, "*ELSET, ELSET=SECTION-1\n1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17\n18, 19, 20\n*SHELL SECTION, ELSET=SECTION-1,");
         has(&t, "*ELSET, ELSET=SECTION-2\n2\n*SHELL SECTION, ELSET=SECTION-2, MATERIAL=MATERIAL-1, CONTROLS=HOURGLASS, OFFSET=0.\n5.5E0, 5\n");
         assert!(!t.contains("*SHELL SECTION, ELSET=EALL"));
+    }
+
+    #[test]
+    fn tetrahedra_have_no_controls() {
+        let mut m = block(ElementType::C3D8R);
+        m.loads.clear();
+        m.mesh = m.mesh.into_tet4();
+        m.loads.push(Load::Pressure { element: 2, face: 3, pressure: 5.0 });
+        let t = solid("", &m, &Step::Linear).unwrap();
+        has(&t, "*ELEMENT, TYPE=C3D4, ELSET=EALL\n1, ");
+        has(&t, "*SOLID SECTION, ELSET=EALL, MATERIAL=MATERIAL-1\n*MATERIAL");
+        has(&t, "*DLOAD\n3, P4, 5.E0\n");
+        assert!(!t.contains("C3D8") && !t.contains("CONTROLS"));
+        m.mesh = m.mesh.into_tet10();
+        let t = solid("", &m, &Step::Linear).unwrap();
+        let first = t.split("TYPE=C3D10, ELSET=EALL\n").nth(1).unwrap().lines().next().unwrap();
+        assert_eq!(first.split(',').count(), 11);
+    }
+
+    #[test]
+    fn elements_continue_the_numbering() {
+        let mut t = String::new();
+        elements(&mut t, 0, &[[0usize; 4]; 0], "C3D4");
+        assert!(t.is_empty());
+        elements(&mut t, 7, &[[0, 1, 2], [3, 4, 5]], "S3R");
+        assert_eq!(t, "*ELEMENT, TYPE=S3R, ELSET=EALL\n8, 1, 2, 3\n9, 4, 5, 6\n");
+        t.clear();
+        nodes(&mut t, &[[1.0, 0.0, 2.0]]);
+        assert_eq!(t, "*NODE, NSET=NALL\n1, 1.E0, 0., 2.E0\n");
+    }
+
+    #[test]
+    fn set_is_written_only_for_part_of_the_elements() {
+        let mut t = String::new();
+        assert_eq!((set(&mut t, 0, &[0, 1], 2).as_str(), t.as_str()), ("EALL", ""));
+        assert_eq!((set(&mut t, 1, &[0, 2], 3).as_str(), t.as_str()), ("SECTION-2", "*ELSET, ELSET=SECTION-2\n1, 3\n"));
+    }
+
+    #[test]
+    fn triangular_shells_follow_the_quads() {
+        let nodes = vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [2.0, 0.0, 0.0]];
+        let mesh = QuadMesh { nodes, quads: vec![[0, 1, 2, 3]], tris: vec![[1, 4, 2]] };
+        let mut m = ShellModel::new(mesh, Elastic::new(1.0, 0.0).unwrap(), Section { thickness: 0.1, middle: 0.0 });
+        let t = shell("", &m).unwrap();
+        has(&t, "TYPE=S4R, ELSET=EALL\n1, 1, 2, 3, 4\n*ELEMENT, TYPE=S3R, ELSET=EALL\n2, 2, 5, 3\n");
+        assert!(t.contains("CONTROLS=HOURGLASS"));
+        m.mesh.quads.clear();
+        m.sections.pop();
+        assert!(!shell("", &m).unwrap().contains("HOURGLASS"));
+    }
+
+    #[test]
+    fn profiles_use_the_abaqus_library() {
+        assert_eq!(profile(&Profile::Rect { a: 1.0, b: 2.0 }), ("RECT", vec![1.0, 2.0]));
+        assert_eq!(profile(&Profile::Circ { r: 3.0 }), ("CIRC", vec![3.0]));
+        assert_eq!(profile(&Profile::Pipe { r: 3.0, t: 1.0 }), ("PIPE", vec![3.0, 1.0]));
+        assert_eq!(profile(&Profile::Box { a: 3.0, b: 4.0, t: 1.0 }), ("BOX", vec![3.0, 4.0, 1.0, 1.0, 1.0, 1.0]));
+        assert_eq!(profile(&Profile::I { h: 10.0, b: 5.0, tf: 2.0, tw: 1.0 }), ("I", vec![5.0, 10.0, 5.0, 5.0, 2.0, 2.0, 1.0]));
+    }
+
+    #[test]
+    fn beams_carry_their_section_and_direction() {
+        let rect = (Profile::Rect { a: 1.0, b: 2.0 }, [0.0, 1.0, 0.0]);
+        let mut m = BeamModel {
+            nodes: vec![[0.0; 3], [4.0, 0.0, 0.0], [8.0, 0.0, 0.0]], lines: vec![[0, 1], [1, 2]], sections: vec![rect; 2],
+            material: Elastic::new(1.0, 0.0).unwrap(), loads: vec![BeamLoad::Line { element: 1, force: [0.0, 0.0, 2.0], moment: [0.0; 3] }], fixed: BTreeMap::new(),
+        };
+        m.fix([0], &[0, 5]);
+        let t = beam("", &m).unwrap();
+        has(&t, "*ELEMENT, TYPE=B31, ELSET=EALL\n1, 1, 2\n2, 2, 3\n*BEAM SECTION, ELSET=EALL, MATERIAL=MATERIAL-1, SECTION=RECT\n1.E0, 2.E0\n0., 1.E0, 0.\n*MATERIAL");
+        has(&t, "*BOUNDARY\n1, 1, 1, 0.\n1, 6, 6, 0.\n*CLOAD\n2, 3, 4.E0\n3, 3, 4.E0\n");
+        has(&t, "SUMMARY=NO\nSF\n");
+        has(&t, "SUMMARY=NO\nSM\n");
+        m.sections[1].0 = Profile::Circ { r: 1.0 };
+        has(&beam("", &m).unwrap(), "*ELSET, ELSET=SECTION-2\n2\n*BEAM SECTION, ELSET=SECTION-2,");
+        m.sections.pop();
+        assert!(beam("", &m).is_err());
     }
 
     #[test]

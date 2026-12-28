@@ -8,6 +8,7 @@ use crate::{
     merge_nodes, partial_within,
     remesh::{Chain, remesh},
     sizing::{Sizing, Source, curved},
+    surface::{ShellMesh, borders, used_parts},
     tet::{self, Shape, Surface, normal},
     tolerance,
 };
@@ -229,6 +230,30 @@ pub fn facets(solids: &[&Solid], faces: &[FaceId], seeds: &Seeds) -> Result<Face
     out.triangles.iter_mut().for_each(|t| t.nodes = t.nodes.map(|n| new[n]));
     out.curves = out.curves.into_iter().map(|(e, c)| (sorted(e.map(|n| new[n])), c)).collect();
     Ok(Facets { surface: out, faces: kept, twins, curves, sizes })
+}
+
+/// 殼用的三角形網格。面不限形狀，中間有孔也可以。
+pub fn tri_shell_mesh(solids: &[&Solid], faces: &[FaceId], seeds: &Seeds) -> Result<ShellMesh, Error> {
+    if faces.is_empty() {
+        return Err(Error::NoFaces);
+    }
+    used_parts(solids, faces)?;
+    let f = facets(solids, faces, seeds)?;
+    if let Some((&twin, &k)) = f.twins.iter().next() {
+        return Err(Error::SameFace(f.faces[k], twin));
+    }
+    let mut out = ShellMesh::default();
+    out.mesh.nodes = f.surface.points;
+    for (e, t) in f.surface.triangles.iter().enumerate() {
+        out.mesh.tris.push(t.nodes);
+        out.element_face.push(f.faces[t.face]);
+        out.faces.entry(f.faces[t.face]).or_default().push(e);
+    }
+    let mut segments = BTreeMap::<(usize, usize), Vec<[usize; 2]>>::new();
+    f.surface.curves.iter().for_each(|(&e, &c)| segments.entry(f.curves[c]).or_default().push(e));
+    segments.values_mut().for_each(|s| s.sort_unstable());
+    out.borders = borders(solids, &out.faces, &segments);
+    Ok(out)
 }
 
 /// 四面體網格。`bodies` 是每塊屬於哪個零件；`joined` 為 `false` 時，不同零件不共用節點。
@@ -469,6 +494,28 @@ mod tests {
         assert!(one.surface.triangles.iter().all(|t| t.face == 0) && one.sizes.at([0.0; 3]) == 0.5);
         assert!(matches!(facets(&solids, &faces, &Seeds::size(0.0)), Err(Error::Size)));
         assert!(matches!(facets(&solids, &faces, &Seeds::size(1e-4)), Err(Error::TooMany(_))));
+    }
+
+    #[test]
+    fn tri_shell_mesh_accepts_holes_and_joins_faces() {
+        let s = plate_hole();
+        let hi = s.bounds().unwrap()[1];
+        let (top, side) = ((0, face_at(&s, [50.0, 30.0, hi[2]])), (0, face_at(&s, [hi[0], 0.0, 0.5 * hi[2]])));
+        let run = |faces: &[FaceId]| tri_shell_mesh(&[&s], faces, &Seeds::size(10.0));
+        let m = run(&[top, side]).unwrap();
+        let area = |f: FaceId| m.faces[&f].iter().map(|&e| m.mesh.area(e)).sum::<f64>();
+        assert!((area(top) / (20_000.0 - 400.0 * std::f64::consts::PI) - 1.0).abs() < 4e-3, "{}", area(top));
+        assert!((area(side) - 100.0 * hi[2]).abs() < 1e-6);
+        assert!(m.pieces() == 1 && m.worst().0 > 0.4);
+        assert!(m.faces[&top].iter().all(|&e| m.mesh.weights(e)[0].0[2] > 0.0), "法線朝外");
+        // 孔壁沒切網格，但碰得到孔邊。
+        let wall = (0..s.faces().len()).find(|&f| s.faces()[f].kind == FaceKind::Cylinder).unwrap();
+        assert!(m.borders[&(0, wall)].len() >= 4);
+        assert!(m.face_nodes((0, wall)).iter().all(|&n| (m.mesh.nodes[n][0].hypot(m.mesh.nodes[n][1]) - 20.0).abs() < 1e-6));
+        assert!(matches!(run(&[]), Err(Error::NoFaces)));
+        let parts = halves();
+        let touching: Vec<FaceId> = parts.iter().enumerate().map(|(p, s)| (p, face_at(s, [2.0, 1.0, 0.5]))).collect();
+        assert!(matches!(tri_shell_mesh(&parts.iter().collect::<Vec<_>>(), &touching, &Seeds::size(0.5)), Err(Error::SameFace(..))));
     }
 
     #[test]

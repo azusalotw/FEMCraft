@@ -4,7 +4,7 @@
 //! 共用邊的面共用節點，三個以上的面接在同一條邊也可以。
 
 use crate::{Error, MAX_ELEMENTS, Seeds, body::Body, contact, grid::{Sheet, average, combine, curve, even, mean, sheet}, merge_nodes, seeds::{self, Divisions, Groups}, tolerance};
-use fem_core::{QuadMesh, shell4};
+use fem_core::{QuadMesh, shell3, shell4};
 use fem_geom::{OrientedEdge, P3, Solid, distance, same_edge};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -40,14 +40,14 @@ pub struct ShellMesh {
 impl ShellMesh {
     /// 面上的節點；沒切網格的面則是它碰到殼的那些邊上的節點。
     pub fn face_nodes(&self, face: FaceId) -> Vec<usize> {
-        let quads = self.faces.get(&face).into_iter().flatten().flat_map(|&e| self.mesh.quads[e]);
+        let quads = self.faces.get(&face).into_iter().flatten().flat_map(|&e| self.mesh.element(e).iter().copied());
         let mut nodes: Vec<usize> = quads.chain(self.borders.get(&face).into_iter().flatten().copied().flatten()).collect();
         nodes.sort_unstable();
         nodes.dedup();
         nodes
     }
 
-    /// 最差的元素品質與它的編號：1 是長方形，0 以下不能分析。
+    /// 最差的元素品質與它的編號：1 是長方形或正三角形，0 以下不能分析。
     pub fn worst(&self) -> (f64, usize) {
         worst(&self.mesh)
     }
@@ -55,11 +55,38 @@ impl ShellMesh {
     /// 網格分成幾個不相連的部分。
     pub fn pieces(&self) -> usize {
         let mut links = Groups::new(self.mesh.nodes.len());
-        self.mesh.quads.iter().for_each(|q| (1..4).for_each(|i| links.join(q[0], q[i])));
-        let mut roots: Vec<usize> = self.mesh.quads.iter().map(|q| links.root(q[0])).collect();
+        let elements = || (0..self.mesh.count()).map(|e| self.mesh.element(e));
+        elements().for_each(|q| q[1..].iter().for_each(|&n| links.join(q[0], n)));
+        let mut roots: Vec<usize> = elements().map(|q| links.root(q[0])).collect();
         roots.sort_unstable();
         roots.dedup();
         roots.len()
+    }
+
+    /// 每個四邊形沿較短的對角線切成兩個三角形。
+    pub fn into_triangles(mut self) -> Self {
+        let quads = std::mem::take(&mut self.mesh.quads);
+        self.mesh.tris = quads.iter().flat_map(|&[a, b, c, d]| {
+            let long = |p: usize, q: usize| distance(self.mesh.nodes[p], self.mesh.nodes[q]);
+            // 一樣長時固定選同一條，每次結果才會相同。
+            if long(a, c) <= long(b, d) * (1.0 + 1e-9) { [[a, b, c], [a, c, d]] } else { [[a, b, d], [b, c, d]] }
+        }).collect();
+        let twice = |v: Vec<usize>| v.into_iter().flat_map(|e| [2 * e, 2 * e + 1]).collect();
+        self.faces = std::mem::take(&mut self.faces).into_iter().map(|(f, e)| (f, twice(e))).collect();
+        self.element_face = self.element_face.iter().flat_map(|&f| [f; 2]).collect();
+        self.thickness = self.thickness.iter().flat_map(|&t| [t; 2]).collect();
+        self
+    }
+}
+
+/// 有殼的塊；它們之間只有部分接觸時無法切網格。
+pub fn used_parts(solids: &[&Solid], faces: &[FaceId]) -> Result<Vec<usize>, Error> {
+    let mut parts: Vec<usize> = faces.iter().map(|f| f.0).collect();
+    parts.sort_unstable();
+    parts.dedup();
+    match contact::partial(&parts.iter().map(|&p| solids[p]).collect::<Vec<_>>()) {
+        Some((a, b)) => Err(Error::PartialContact(parts[a], parts[b])),
+        None => Ok(parts),
     }
 }
 
@@ -83,13 +110,7 @@ pub fn shell_mesh(solids: &[&Solid], faces: &[FaceId], seeds: &Seeds) -> Result<
         check_face(solids[p], f).map_err(|e| Error::Face((p, f), e))?;
     }
     // 只看有殼的塊，其他塊的接觸與這個分析無關。
-    let mut parts: Vec<usize> = faces.iter().map(|f| f.0).collect();
-    parts.sort_unstable();
-    parts.dedup();
-    if let Some((a, b)) = contact::partial(&parts.iter().map(|&p| solids[p]).collect::<Vec<_>>()) {
-        return Err(Error::PartialContact(parts[a], parts[b]));
-    }
-
+    let parts = used_parts(solids, faces)?;
     let rings: Vec<(usize, Vec<OrientedEdge>)> = faces.iter().map(|&(p, f)| (p, solids[p].faces()[f].loops[0].clone())).collect();
     let divisions = seeds::divide_faces(solids, &rings, seeds);
     let rings: Vec<Ring> = faces.iter().zip(rings).map(|(&(part, face), (_, edges))| Ring { part, face, edges }).collect();
@@ -170,7 +191,11 @@ pub fn quads<B: Body>(bodies: &[&B], rings: &[Ring], divisions: &[Divisions], na
 }
 
 fn worst(mesh: &QuadMesh) -> (f64, usize) {
-    (0..mesh.quads.len()).map(|e| (shell4::quality(&mesh.corners(e)), e))
+    (0..mesh.count()).map(|e| (match mesh.corners(e)[..] {
+        [a, b, c] => shell3::quality(&[a, b, c]),
+        [a, b, c, d] => shell4::quality(&[a, b, c, d]),
+        _ => 0.0,
+    }, e))
         .fold((f64::INFINITY, 0), |a, b| if b.0 < a.0 { b } else { a })
 }
 
@@ -256,7 +281,7 @@ fn face_outwards(solids: &[&Solid], parts: &[usize], out: &mut ShellMesh) -> Res
 }
 
 /// 沒切網格的面碰到殼的元素邊。相鄰的塊各有一份重合的邊，所以要用位置比對。
-fn borders(
+pub fn borders(
     solids: &[&Solid],
     faces: &BTreeMap<FaceId, Vec<usize>>,
     lines: &BTreeMap<(usize, usize), Vec<[usize; 2]>>,
@@ -355,6 +380,26 @@ mod tests {
         assert_eq!(joint.len(), 2);
         assert!(joint.iter().flatten().all(|&n| q.mesh.nodes[n][0] == 4.0 && q.mesh.nodes[n][2] == 1.0));
         assert_eq!(worst(&q.mesh), (ShellMesh { mesh: q.mesh.clone(), ..Default::default() }).worst());
+    }
+
+    #[test]
+    fn into_triangles_halves_every_quad() {
+        let (b, quads) = topped();
+        let tris = ShellMesh { thickness: vec![2.0; 8], ..quads.clone() }.into_triangles();
+        assert_eq!((tris.mesh.quads.len(), tris.mesh.tris.len(), tris.thickness.len(), tris.element_face.len()), (0, 16, 16, 16));
+        let id = (0, top(&b));
+        assert_eq!((tris.faces[&id].len(), tris.face_nodes(id)), (16, quads.face_nodes(id)));
+        assert!((0..16).all(|e| (tris.mesh.area(e) - 0.5).abs() < 1e-12 && tris.mesh.weights(e)[0].0[2] > 0.0));
+        assert_eq!(tris.pieces(), 1);
+        assert!((tris.worst().0 - 3f64.sqrt() / 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn used_parts_are_listed_once() {
+        let (b, half) = (brick(), Solid::block([4.0, 0.0, 0.0], [5.0, 1.0, 1.0]).unwrap());
+        let solids = [&b, &b, &half];
+        assert_eq!(used_parts(&solids[..1], &[(0, 3), (0, 1)]).unwrap(), [0]);
+        assert!(matches!(used_parts(&solids, &[(0, 0), (2, 0)]), Err(Error::PartialContact(0, 2))));
     }
 
     #[test]

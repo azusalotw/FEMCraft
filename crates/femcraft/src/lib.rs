@@ -3,6 +3,7 @@
 mod abaqus;
 mod app;
 mod background;
+mod beam;
 mod camera;
 mod contact;
 mod contour;

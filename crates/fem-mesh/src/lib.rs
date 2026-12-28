@@ -1,4 +1,4 @@
-//! 實體的六面體網格，以及殼用的四邊形網格（見 `shell_mesh`）。
+//! 實體的六面體與四面體網格、殼的四邊形與三角形網格（見 `shell_mesh`、`tri_shell_mesh`），以及樑的線網格（見 `beam_mesh`）。
 //!
 //! 六面體網格（相當於 Abaqus 的 structured 與部分 sweep mesh）。
 //!
@@ -10,6 +10,7 @@
 //!
 //! 其他形狀要切六面體時要先切割，`check` 會說明原因。相鄰的塊共用同樣的邊界節點，網格是連續的。
 
+mod beam;
 mod body;
 mod cells;
 mod contact;
@@ -26,7 +27,8 @@ mod tet;
 #[cfg(test)]
 mod testing;
 
-pub use free::tet_mesh;
+pub use beam::{BeamMesh, BeamProblem, Member, OnBeam, beam_mesh, depth, describe, member};
+pub use free::{tet_mesh, tri_shell_mesh};
 pub use middle::{Plate, middle_mesh, plates};
 pub use shape::{Unmeshable, check};
 pub use surface::{FaceId, FaceProblem, ShellMesh, check_face, shell_mesh};
@@ -116,6 +118,8 @@ pub enum Error {
     Stepped(FaceId),
     #[error("第 {} 塊的第 {} 面和第 {} 面抽出中面後接不起來，還不能自動抽中面", .0.0 + 1, .0.1 + 1, .1.1 + 1)]
     Loose(FaceId, FaceId),
+    #[error("第 {} 塊{}，不能用樑元素", .0 + 1, .1)]
+    Beam(usize, BeamProblem),
     #[error("第 {} 塊的第 {} 面切不出三角形，請縮小元素或再切割", .0.0 + 1, .0.1 + 1)]
     Triangles(FaceId),
     #[error("切不出四面體：{0}。請縮小元素或再切割")]

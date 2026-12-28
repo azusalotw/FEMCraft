@@ -3,7 +3,7 @@
 //! 沙漏控制明確指定 `HOURGLASS=STIFFNESS`，不靠 Abaqus 的預設值；係數不同時寫成倍率。
 //! 壓力用 Abaqus 自己的分布載重，其他載重換算成節點力，兩邊的節點力才會完全相同。
 
-use fem_core::{Amplitude, ElementType, Explicit, Load, Model, Nonlinear, Result, ShellLoad, ShellModel};
+use fem_core::{Amplitude, ElementType, Explicit, Load, Model, Nonlinear, Result, Section, ShellLoad, ShellModel};
 use std::{collections::BTreeMap, fmt::Write};
 
 /// 實體模型的分析方式。
@@ -170,14 +170,37 @@ pub fn solid(title: &str, model: &Model, step: &Step) -> Result<String> {
     Ok(out)
 }
 
+/// 截面相同的元素放在一起，依第一次出現的順序。
+fn groups(sections: &[Section]) -> Vec<(Section, Vec<usize>)> {
+    let mut out: Vec<(Section, Vec<usize>)> = Vec::new();
+    for (e, s) in sections.iter().enumerate() {
+        match out.iter_mut().find(|g| g.0 == *s) {
+            Some(g) => g.1.push(e),
+            None => out.push((*s, vec![e])),
+        }
+    }
+    out
+}
+
 /// 殼模型（S4R，線性靜力）。`title` 只留下 ASCII 的部分。
 pub fn shell(title: &str, model: &ShellModel) -> Result<String> {
     let mut out = String::new();
     header(&mut out, title);
     mesh(&mut out, &model.mesh.nodes, &model.mesh.quads, "S4R");
     // Abaqus 的 OFFSET 是網格離中面多遠，正負和 `Section::middle` 相反。
-    line!(out, "*SHELL SECTION, ELSET=EALL, MATERIAL=MATERIAL-1, CONTROLS=HOURGLASS, OFFSET={}", number(-model.section.middle));
-    line!(out, "{}, 5", number(model.section.thickness));
+    for (i, (section, elements)) in groups(&model.sections).into_iter().enumerate() {
+        let mut set = "EALL".to_string();
+        if elements.len() < model.sections.len() {
+            set = format!("SECTION-{}", i + 1);
+            line!(out, "*ELSET, ELSET={set}");
+            // Abaqus 每行最多 16 個編號。
+            for row in elements.chunks(16) {
+                line!(out, "{}", row.iter().map(|e| (e + 1).to_string()).collect::<Vec<_>>().join(", "));
+            }
+        }
+        line!(out, "*SHELL SECTION, ELSET={set}, MATERIAL=MATERIAL-1, CONTROLS=HOURGLASS, OFFSET={}", number(-section.middle));
+        line!(out, "{}, 5", number(section.thickness));
+    }
     let scale = model.hourglass / fem_core::shell4::HOURGLASS;
     controls(&mut out, [scale, scale]);
     elastic(&mut out, &model.material);
@@ -198,7 +221,7 @@ pub fn shell(title: &str, model: &ShellModel) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use fem_core::{Elastic, Hardening, Mesh, QuadMesh, Section};
+    use fem_core::{Elastic, Hardening, Mesh, QuadMesh};
 
     fn block(element: ElementType) -> Model {
         let mut m = Model::new(Mesh::block([0.0; 3], [2.0, 1.0, 1.0], [2, 1, 1]), Elastic::new(210_000.0, 0.3).unwrap(), element);
@@ -289,6 +312,26 @@ mod tests {
         has(&t, "*BOUNDARY\n1, 6, 6, 0.\n");
         has(&t, "*DLOAD\n1, P, -2.E0\n*CLOAD\n3, 5, 3.E0\n");
         has(&t, "SUMMARY=NO\n1, 5\nS\n");
+    }
+
+    #[test]
+    fn groups_collect_equal_sections() {
+        let s = |thickness| Section { thickness, middle: 0.0 };
+        assert_eq!(groups(&[s(1.0), s(2.0), s(1.0)]), [(s(1.0), vec![0, 2]), (s(2.0), vec![1])]);
+        assert!(groups(&[]).is_empty());
+    }
+
+    #[test]
+    fn different_sections_get_their_own_element_sets() {
+        let nodes = (0..=20).flat_map(|i| [[f64::from(i), 0.0, 0.0], [f64::from(i), 1.0, 0.0]]).collect();
+        let mesh = QuadMesh { nodes, quads: (0..20).map(|i| [2 * i, 2 * i + 2, 2 * i + 3, 2 * i + 1]).collect() };
+        let mut m = ShellModel::new(mesh, Elastic::new(1.0, 0.0).unwrap(), Section { thickness: 8.0, middle: 0.0 });
+        has(&shell("", &m).unwrap(), "*SHELL SECTION, ELSET=EALL,");
+        m.sections[1].thickness = 5.5;
+        let t = shell("", &m).unwrap();
+        has(&t, "*ELSET, ELSET=SECTION-1\n1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17\n18, 19, 20\n*SHELL SECTION, ELSET=SECTION-1,");
+        has(&t, "*ELSET, ELSET=SECTION-2\n2\n*SHELL SECTION, ELSET=SECTION-2, MATERIAL=MATERIAL-1, CONTROLS=HOURGLASS, OFFSET=0.\n5.5E0, 5\n");
+        assert!(!t.contains("*SHELL SECTION, ELSET=EALL"));
     }
 
     #[test]

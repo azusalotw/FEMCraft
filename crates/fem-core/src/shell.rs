@@ -44,7 +44,8 @@ pub enum ShellLoad {
 pub struct ShellModel {
     pub mesh: QuadMesh,
     pub material: Elastic,
-    pub section: Section,
+    /// 每個元素的截面，順序和元素相同。
+    pub sections: Vec<Section>,
     /// 沙漏剛度係數，沒有單位，等於 Abaqus 手冊的 r_F；轉角的係數跟著等比例改變。
     pub hourglass: f64,
     pub loads: Vec<ShellLoad>,
@@ -70,8 +71,10 @@ pub struct ShellSolution {
 }
 
 impl ShellModel {
+    /// 全部元素用同一個截面；要不同時再改 `sections`。
     pub fn new(mesh: QuadMesh, material: Elastic, section: Section) -> Self {
-        Self { mesh, material, section, hourglass: HOURGLASS, loads: Vec::new(), fixed: BTreeMap::new() }
+        let sections = vec![section; mesh.quads.len()];
+        Self { mesh, material, sections, hourglass: HOURGLASS, loads: Vec::new(), fixed: BTreeMap::new() }
     }
 
     /// 固定節點的指定自由度。
@@ -82,8 +85,8 @@ impl ShellModel {
     }
 
     pub fn solve(&self) -> Result<ShellSolution> {
-        let t = self.section.thickness;
-        if !(t.is_finite() && t > 0.0 && self.section.middle.is_finite()) {
+        let usable = |s: &Section| s.thickness.is_finite() && s.thickness > 0.0 && s.middle.is_finite();
+        if self.sections.len() != self.mesh.quads.len() || !self.sections.iter().all(usable) {
             return Err(Error::Thickness);
         }
         let n = self.mesh.nodes.len();
@@ -142,7 +145,7 @@ impl ShellModel {
     }
 
     fn element(&self, e: usize) -> Result<Shell4> {
-        Shell4::new(&self.mesh.corners(e), self.section, self.hourglass).ok_or(Error::Distorted(e))
+        Shell4::new(&self.mesh.corners(e), self.sections[e], self.hourglass).ok_or(Error::Distorted(e))
     }
 
     fn check_nodes(&self, n: usize) -> Result<()> {
@@ -227,7 +230,8 @@ impl ShellModel {
         })
     }
 
-    /// 節點四周的元素，局部座標相差 30 度以內的才一起平均。
+    /// 節點四周的元素，局部座標相差 30 度以內、截面也相同的才一起平均。
+    /// 厚度改變的地方應力本來就不連續，平均會把較高的一側蓋掉。
     fn average(&self, stress: &[[Voigt; 2]], axes: &[[P3; 3]]) -> Vec<[[Voigt; 2]; 4]> {
         let mut around = vec![Vec::new(); self.mesh.nodes.len()];
         for (e, quad) in self.mesh.quads.iter().enumerate() {
@@ -236,7 +240,7 @@ impl ShellModel {
         let limit = 30f64.to_radians().cos();
         let close = |a: usize, b: usize| [0, 2].iter().all(|&k| (0..3).map(|i| axes[a][k][i] * axes[b][k][i]).sum::<f64>() >= limit);
         self.mesh.quads.iter().enumerate().map(|(e, quad)| quad.map(|node| {
-            let same: Vec<usize> = around[node].iter().copied().filter(|&o| close(e, o)).collect();
+            let same: Vec<usize> = around[node].iter().copied().filter(|&o| close(e, o) && self.sections[e] == self.sections[o]).collect();
             std::array::from_fn(|side| std::array::from_fn(|r| {
                 same.iter().map(|&o| stress[o][side][r]).sum::<f64>() / same.len() as f64
             }))
@@ -283,6 +287,7 @@ mod tests {
     fn new_uses_the_default_hourglass_stiffness() {
         let m = plate();
         assert_eq!(m.hourglass, HOURGLASS);
+        assert_eq!(m.sections, [Section { thickness: 0.5, middle: 0.0 }; 2]);
         assert!(m.loads.is_empty() && m.fixed.is_empty());
     }
 
@@ -304,8 +309,25 @@ mod tests {
         s.stress.iter().flatten().for_each(|v| close(v, &[4.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
         assert!((s.reaction[0][0] + s.reaction[3][0] + 2.0).abs() < 1e-9);
 
-        m.section.thickness = 0.0;
+        m.sections[1].thickness = 0.0;
         assert_eq!(m.solve().unwrap_err(), Error::Thickness);
+        m.sections.pop();
+        assert_eq!(m.solve().unwrap_err(), Error::Thickness, "少一個元素的截面");
+    }
+
+    /// 兩段厚度不同：同樣的拉力，應力和伸長都與厚度成反比，而且交界不互相平均。
+    #[test]
+    fn each_element_has_its_own_thickness() {
+        let mut m = plate();
+        m.sections[1].thickness = 0.25;
+        m.fix([0, 3], &[0, 1, 2, 3, 4, 5]);
+        m.loads.push(ShellLoad::Edge { nodes: [2, 5], traction: [2.0, 0.0, 0.0] });
+        let s = m.solve().unwrap();
+        close(&[s.displacement[1][0], s.displacement[2][0]], &[0.08, 0.08 + 0.16]);
+        close(&[s.stress[0][1][0], s.stress[1][1][0]], &[4.0, 8.0]);
+        for (e, want) in [(0, 4.0), (1, 8.0)] {
+            s.corner_stress[e].iter().for_each(|c| close(&[c[0][0], c[1][0]], &[want; 2]));
+        }
     }
 
     #[test]

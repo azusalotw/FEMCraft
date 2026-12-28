@@ -3,7 +3,7 @@
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
-use crate::{dynamic::{Dynamic, Method}, files, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::Shell, study::{self, Condition, Kind, Study}};
+use crate::{dynamic::{Dynamic, Method}, files, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::{Custom, Shell}, study::{self, Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,9 @@ use std::path::Path;
 /// 3：加入殼元素。沒用到殼的檔案仍存成 2，只支援 2 的版本也能開。
 /// 4：切割步驟加入邊上的點與面上的線。沒用到時仍存成 2 或 3。
 /// 5：加入塑性與大變形，舊版會把它們忽略掉。沒用到時仍存成 2 到 4。
-const FORMAT: u32 = 5;
+/// 6：接觸。
+/// 7：殼加入自動抽中面與個別厚度。沒用到時仍存成較舊的格式。
+const FORMAT: u32 = 7;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -62,6 +64,17 @@ struct SavedShell {
     outer: bool,
     /// 每個面內部的一點。
     faces: Vec<P3>,
+    #[serde(default)]
+    middle: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    custom: Vec<SavedThickness>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedThickness {
+    thickness: f64,
+    /// 每個面內部的一點。
+    faces: Vec<P3>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -80,11 +93,12 @@ struct SavedEdge {
 impl Project {
     pub fn capture(scene: &Scene, study: &Study, seeds: &Seeds) -> Self {
         let points = |faces: &[_]| faces.iter().filter_map(|&f| scene.point_on(f)).collect();
-        let uses_shell = study.element == study::Element::S4R || !study.shell.faces.is_empty()
+        let newer_shell = study.shell.middle || !study.shell.custom.is_empty();
+        let uses_shell = study.element == study::Element::S4R || !study.shell.faces.is_empty() || newer_shell
             || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
         let uses_lines = scene.cuts.iter().any(|c| matches!(c, Cut::EdgePoint { .. } | Cut::FaceLine { .. }));
         Self {
-            format: if study.nonlinear.active() { FORMAT } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
+            format: if newer_shell { FORMAT } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
@@ -96,6 +110,8 @@ impl Project {
                 thickness: study.shell.thickness,
                 outer: study.shell.outer,
                 faces: points(&study.shell.faces),
+                middle: study.shell.middle,
+                custom: study.shell.custom.iter().map(|c| SavedThickness { thickness: c.thickness, faces: points(&c.faces) }).collect(),
             }),
             method: study.method,
             dynamic: study.dynamic,
@@ -156,6 +172,11 @@ impl Project {
             thickness: s.thickness,
             outer: s.outer,
             faces: s.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
+            middle: s.middle,
+            custom: s.custom.iter().map(|c| Custom {
+                thickness: c.thickness,
+                faces: c.faces.iter().filter_map(|&p| found(scene.face_at(p))).collect(),
+            }).filter(|c| !c.faces.is_empty()).collect(),
         });
         let study = Study { e: self.e, nu: self.nu, element, shell, conditions, method: self.method, dynamic: self.dynamic, nonlinear: self.nonlinear.clone() };
         Ok((scene, study, Seeds { size: self.size, edges, points: Vec::new() }, missing))
@@ -206,7 +227,10 @@ mod tests {
         assert!(!serde_json::to_string(&old).unwrap().contains("shell"));
 
         study.element = study::Element::S4R;
-        study.shell = Shell { thickness: 2.5, outer: false, faces: study.conditions[0].faces.clone() };
+        study.shell = Shell { thickness: 2.5, outer: false, faces: study.conditions[0].faces.clone(), ..Shell::default() };
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 3);
+        study.shell.middle = true;
+        study.shell.set_custom(&study.conditions[1].faces.clone(), Some(4.0));
         study.conditions[1].kind = Kind::Clamp([true, false, true]);
         let bytes = serde_json::to_vec(&Project::capture(&scene, &study, &seeds)).unwrap();
         let (_, study2, _, missing) = Project::read(&bytes).unwrap().restore().unwrap();
@@ -254,7 +278,7 @@ mod tests {
     #[test]
     fn linear_projects_stay_readable_by_older_versions() {
         let (scene, mut study, seeds) = shaft();
-        assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 5);
         study.nonlinear = Nonlinear::default();
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 2);
     }
@@ -369,6 +393,8 @@ mod tests {
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 4);
         study.nonlinear.large = true;
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 5);
+        study.shell.middle = true;
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 7);
     }
 
     #[test]

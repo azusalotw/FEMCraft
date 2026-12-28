@@ -194,6 +194,7 @@ impl App {
                 self.path = None;
                 self.study.conditions.clear();
                 self.study.shell.faces.clear();
+                self.study.shell.custom.clear();
                 self.model_replaced();
                 self.seeds = Seeds::size(nice(self.scene.diagonal() / 40.0));
                 self.mark_saved();
@@ -295,6 +296,7 @@ impl App {
     /// 邊的編號會變，指定的份數不再可靠，必須清掉。
     fn geometry_changed(&mut self) {
         self.seeds.edges.clear();
+        self.shell.plates = None;
         self.pick = Pick::Face;
         self.mesh_outdated();
         self.show(View::Geometry);
@@ -312,12 +314,15 @@ impl App {
 
     /// 切割或復原後，把條件與殼面轉到新的面上。
     fn carry_conditions(&mut self, old: &[Part]) {
-        for faces in self.study.conditions.iter_mut().map(|c| &mut c.faces).chain([&mut self.study.shell.faces]) {
+        let Study { conditions, shell, .. } = &mut self.study;
+        let custom = shell.custom.iter_mut().map(|c| &mut c.faces);
+        for faces in conditions.iter_mut().map(|c| &mut c.faces).chain([&mut shell.faces]).chain(custom) {
             *faces = faces.iter().flat_map(|&f| self.scene.successors(old, f)).collect();
             faces.sort_unstable();
             faces.dedup();
         }
         self.study.conditions.retain(|c| !c.faces.is_empty());
+        self.study.shell.custom.retain(|c| !c.faces.is_empty());
     }
 
     fn study_changed(&mut self) {
@@ -495,9 +500,9 @@ impl App {
                     .map(|(x, u)| std::array::from_fn(|a| x[a] + r.scale * u[a])).collect();
                 contour::draw(&m.mesh, &moved, &self.boundary, Some((&r.values, r.range)), part)
             }
-            (View::Mesh, ..) if self.shell.mesh.is_some() => self.shell.draw(false),
-            (View::Result, ..) if self.shell.results.is_some() => self.shell.draw(true),
-            _ => self.scene.drawing(if self.study.element == Element::S4R { &self.study.shell.faces } else { &[] }),
+            (View::Mesh, ..) if self.shell.mesh.is_some() => self.shell.draw(&self.study.shell, false),
+            (View::Result, ..) if self.shell.results.is_some() => self.shell.draw(&self.study.shell, true),
+            _ => self.scene.drawing(&if self.study.element == Element::S4R { self.study.shell.marked(self.shell.plates.as_ref()) } else { Vec::new() }),
         };
         self.version += 1;
         d.version = self.version;
@@ -622,12 +627,19 @@ impl App {
         });
         let shell = self.study.element == Element::S4R;
         if shell {
-            match self.study.shell.tools(ui, &mut self.scene) {
+            if self.study.shell.middle && self.shell.plates.is_none() {
+                self.shell.find_plates(&self.scene.parts.iter().map(|p| &p.solid).collect::<Vec<_>>());
+                self.dirty = true;
+            }
+            match self.study.shell.tools(ui, &mut self.scene, self.shell.plates.as_ref()) {
                 Some(shell::Changed::Faces) => {
                     self.mesh_outdated();
                     self.dirty = true;
                 }
-                Some(shell::Changed::Section) => self.study_changed(),
+                Some(shell::Changed::Section) => {
+                    self.study_changed();
+                    self.dirty = true;
+                }
                 None => {}
             }
         }
@@ -658,7 +670,7 @@ impl App {
             });
         }
         let (ready, why) = if shell {
-            (self.study.shell.ready(&self.scene), "先指定殼面；標示的面要再切割")
+            (self.study.shell.ready(&self.scene, self.shell.plates.as_ref()), if self.study.shell.middle { "這個零件還不能自動抽中面" } else { "先指定殼面；標示的面要再切割" })
         } else {
             (self.scene.parts.iter().all(|p| p.meshable.is_ok()), "上面標示的塊要先再切割")
         };
@@ -672,7 +684,7 @@ impl App {
         ui.weak(if n == 0 { "先點選面（⌘ 或 Ctrl 可選多個）".into() } else { format!("已選 {n} 個面") });
         let shell = self.study.element == Element::S4R;
         if shell {
-            ui.weak("沒有切網格的面，條件會作用在它和殼面的交線上");
+            ui.weak("沒有切網格的面（例如端面），條件會作用在它和殼面的交線上");
         }
         let mut new = None;
         ui.add_enabled_ui(n > 0, |ui| {
@@ -780,7 +792,7 @@ impl App {
                 ui.weak(why);
             }
         });
-        self.dirty |= self.shell.result_tools(ui);
+        self.dirty |= self.shell.result_tools(ui, self.study.shell.middle);
         if let Some(r) = &mut self.results {
             let mut field = r.field;
             ComboBox::from_label("顯示").selected_text(field.name()).show_ui(ui, |ui| {
@@ -1330,6 +1342,24 @@ mod tests {
         a.study.shell.faces = vec![face(&a.scene, TOP)];
         a.build_mesh();
         assert!(a.shell.mesh.is_some() && a.message.starts_with("80 個元素"));
+    }
+
+    /// 切割後，個別指定的厚度跟著面走；匯入別的零件就清掉。
+    #[test]
+    fn custom_thickness_follows_cuts_and_is_cleared_on_import() {
+        let mut h = loaded();
+        let a = h.state_mut();
+        let custom = |a: &App| a.study.shell.custom.iter().map(|c| (c.thickness, c.faces.len())).collect::<Vec<_>>();
+        a.study.shell.custom = vec![crate::shell::Custom { thickness: 3.0, faces: vec![face(&a.scene, TOP)] }];
+        let old = a.scene.parts.clone();
+        a.scene.cut(x(30.0)).unwrap();
+        a.carry_conditions(&old);
+        assert_eq!(custom(a), [(3.0, 2)]);
+        a.shell.plates = Some(Err("舊的".into()));
+        a.geometry_changed();
+        assert!(a.shell.plates.is_none(), "形狀變了，板要重新找");
+        a.import("新", BEAM);
+        assert_eq!(custom(a), []);
     }
 
     #[test]

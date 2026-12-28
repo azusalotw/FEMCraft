@@ -1,14 +1,14 @@
 # 和 Abaqus 對照
 
-這裡有 16 題，網格、材料、載重、拘束都已經寫在 `.inp` 裡，直接交給 Abaqus 算就好，不必開 CAE 設定。每題都不到 1000 個節點，免費的 Abaqus Learning Edition 也能算。
+這裡有 17 題，網格、材料、載重、拘束都已經寫在 `.inp` 裡，直接交給 Abaqus 算就好，不必開 CAE 設定。每題都不到 1000 個節點，免費的 Abaqus Learning Edition 也能算。
 
 ## 怎麼做
 
 1. 把這個資料夾複製到裝有 Abaqus 的電腦，在資料夾裡開啟命令列。
-2. 先跑靜力的 14 題。Windows 的命令提示字元可以貼這一行，一次跑完：
+2. 先跑靜力的 15 題。Windows 的命令提示字元可以貼這一行，一次跑完：
 
    ```bat
-   for %f in (single_*.inp coarse_*.inp linear_*.inp cylinder_*.inp twist_*.inp plastic_*.inp large_*.inp bending_*.inp) do call abaqus job=%~nf interactive
+   for %f in (single_*.inp coarse_*.inp linear_*.inp cylinder_*.inp twist_*.inp hbeam_*.inp plastic_*.inp large_*.inp bending_*.inp) do call abaqus job=%~nf interactive
    ```
 
    也可以逐題執行，把 `<題目>` 換成下表的名稱（不加 `.inp`）：
@@ -27,7 +27,7 @@
 
 4. 把下面的檔案傳回來，或放進 `results/`，檔名不要改：
    - 動態的兩題：`.csv`
-   - 其他 14 題：`.dat`
+   - 其他 15 題：`.dat`
    - 有題目算不完時，再加上那一題的 `.msg` 和 `.sta`
 5. 也請告訴我們 Abaqus 的版本。
 
@@ -44,6 +44,7 @@
 | `linear_c3d8`、`linear_c3d8r` | 歪斜網格的懸臂樑，壓力加合力 | 位移、反力、積分點應力 | 1% |
 | `cylinder_s4r` | 受壓圓柱的八分之一 | 薄殼彎曲 | 1% |
 | `twist_s4r` | 扭轉的板，網格在外表面 | 不是平面的元素、偏移、壓力方向 | 3% |
+| `hbeam_s4r` | H 型鋼懸臂樑，端面受力 | 板互相垂直相接、翼板與腹板厚度不同 | 3% |
 | `plastic_c3d8`、`plastic_c3d8r` | 厚壁圓筒由內往外降伏 | 塑性 | 3% |
 | `large_c3d8`、`large_c3d8r` | 細長樑大變形，壓力跟著轉向 | 大變形 | 3% |
 | `bending_c3d8`、`bending_c3d8r` | 樑受彎，降伏加大變形 | 塑性加大變形 | 5% |

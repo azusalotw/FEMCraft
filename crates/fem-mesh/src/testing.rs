@@ -56,3 +56,21 @@ pub fn edge_at(s: &Solid, p: P3) -> usize {
 pub fn triangle(s: &Solid) -> usize {
     s.faces().iter().position(|f| f.loops[0].len() == 3).unwrap()
 }
+
+/// 沿 x 長 `length` 的 H 型鋼，沒有孔；斷面中心在原點。根部可以有圓角。
+pub fn rolled(h: f64, b: f64, tw: f64, tf: f64, r: f64, length: f64) -> Solid {
+    let block = |y: f64, z: [f64; 2]| Solid::block([0.0, -y, z[0]], [length, y, z[1]]).unwrap();
+    let (top, inner) = (h / 2.0, h / 2.0 - tf);
+    let whole = Solid::union(&[block(b / 2.0, [-top, -inner]), block(tw / 2.0, [-inner, inner]), block(b / 2.0, [inner, top])]).unwrap();
+    if r == 0.0 {
+        return whole;
+    }
+    let roots = [[1.0, 1.0], [1.0, -1.0], [-1.0, 1.0], [-1.0, -1.0]].map(|[y, z]| [length / 2.0, y * tw / 2.0, z * inner]);
+    whole.fillet(&roots, r).unwrap()
+}
+
+/// 沿 x 長 `length` 的方管，外形 b×h，厚 t。
+pub fn tube(b: f64, h: f64, t: f64, length: f64) -> Solid {
+    let block = |y: [f64; 2], z: [f64; 2]| Solid::block([0.0, y[0], z[0]], [length, y[1], z[1]]).unwrap();
+    Solid::union(&[block([0.0, b], [0.0, t]), block([0.0, b], [h - t, h]), block([0.0, t], [t, h - t]), block([b - t, b], [t, h - t])]).unwrap()
+}

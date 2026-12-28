@@ -3,10 +3,10 @@
 //! 四條邊的面切成規則網格；三、五、六條邊的面從中心連到各邊中點，分成幾個四邊形再切。
 //! 共用邊的面共用節點，三個以上的面接在同一條邊也可以。
 
-use crate::{Error, MAX_ELEMENTS, Seeds, contact, grid::{Sheet, average, combine, curve, even, mean, sheet}, merge_nodes, seeds::{self, Divisions}, tolerance};
+use crate::{Error, MAX_ELEMENTS, Seeds, body::Body, contact, grid::{Sheet, average, combine, curve, even, mean, sheet}, merge_nodes, seeds::{self, Divisions, Groups}, tolerance};
 use fem_core::{QuadMesh, shell4};
-use fem_geom::{FaceKind, OrientedEdge, P3, Solid, distance, same_edge};
-use std::collections::BTreeMap;
+use fem_geom::{OrientedEdge, P3, Solid, distance, same_edge};
+use std::collections::{BTreeMap, BTreeSet};
 
 /// (第幾塊, 第幾面)
 pub type FaceId = (usize, usize);
@@ -27,8 +27,12 @@ pub struct ShellMesh {
     pub mesh: QuadMesh,
     /// 每個元素來自哪個面。
     pub element_face: Vec<FaceId>,
-    /// 有切網格的面和它的元素。
+    /// 抽中面時量到的厚度，每個元素一個。直接切在實體的面上時是空的。
+    pub thickness: Vec<f64>,
+    /// 有切網格的面和它的元素。抽中面時，板的正反兩面都在這裡。
     pub faces: BTreeMap<FaceId, Vec<usize>>,
+    /// 這些面朝向元素的背面（SNEG）。只有抽中面時才有。
+    pub back: BTreeSet<FaceId>,
     /// 沒切網格、但邊界碰到殼的面，和它碰到的元素邊（兩端節點）。拘束與載重可以設在這些面上。
     pub borders: BTreeMap<FaceId, Vec<[usize; 2]>>,
 }
@@ -45,8 +49,17 @@ impl ShellMesh {
 
     /// 最差的元素品質與它的編號：1 是長方形，0 以下不能分析。
     pub fn worst(&self) -> (f64, usize) {
-        (0..self.mesh.quads.len()).map(|e| (shell4::quality(&self.mesh.corners(e)), e))
-            .fold((f64::INFINITY, 0), |a, b| if b.0 < a.0 { b } else { a })
+        worst(&self.mesh)
+    }
+
+    /// 網格分成幾個不相連的部分。
+    pub fn pieces(&self) -> usize {
+        let mut links = Groups::new(self.mesh.nodes.len());
+        self.mesh.quads.iter().for_each(|q| (1..4).for_each(|i| links.join(q[0], q[i])));
+        let mut roots: Vec<usize> = self.mesh.quads.iter().map(|q| links.root(q[0])).collect();
+        roots.sort_unstable();
+        roots.dedup();
+        roots.len()
     }
 }
 
@@ -79,51 +92,86 @@ pub fn shell_mesh(solids: &[&Solid], faces: &[FaceId], seeds: &Seeds) -> Result<
 
     let rings: Vec<(usize, Vec<OrientedEdge>)> = faces.iter().map(|&(p, f)| (p, solids[p].faces()[f].loops[0].clone())).collect();
     let divisions = seeds::divide_faces(solids, &rings, seeds);
-    let total = rings.iter().map(|(p, r)| element_count(r, &divisions[*p])).fold(0, usize::saturating_add);
+    let rings: Vec<Ring> = faces.iter().zip(rings).map(|(&(part, face), (_, edges))| Ring { part, face, edges }).collect();
+    let Quads { mesh, elements, segments } = quads(solids, &rings, &divisions, |i| faces[i])?;
+    let mut out = ShellMesh { mesh, ..Default::default() };
+    for (&id, mine) in faces.iter().zip(elements) {
+        out.element_face.resize(out.element_face.len() + mine.len(), id);
+        out.faces.insert(id, mine);
+    }
+    face_outwards(solids, &parts, &mut out)?;
+    out.borders = borders(solids, &out.faces, &segments);
+    Ok(out)
+}
+
+/// 要切的一個面：第幾個物體的第幾面，以及依序的邊。
+pub struct Ring {
+    pub part: usize,
+    pub face: usize,
+    pub edges: Vec<OrientedEdge>,
+}
+
+/// 切好並合併節點的網格。
+pub struct Quads {
+    pub mesh: QuadMesh,
+    /// 每個 `Ring` 的元素。
+    pub elements: Vec<Vec<usize>>,
+    /// (第幾個物體, 邊) 上的元素邊。
+    pub segments: BTreeMap<(usize, usize), Vec<[usize; 2]>>,
+}
+
+/// 把每個面切成四邊形再接起來。`name` 是第幾個 `Ring` 對應的面，出錯時用來說明。
+pub fn quads<B: Body>(bodies: &[&B], rings: &[Ring], divisions: &[Divisions], name: impl Fn(usize) -> FaceId) -> Result<Quads, Error> {
+    let total = rings.iter().map(|r| element_count(&r.edges, &divisions[r.part])).fold(0, usize::saturating_add);
     if total > MAX_ELEMENTS {
         return Err(Error::TooMany(total));
     }
-
-    let mut out = ShellMesh::default();
-    for (&id, (p, ring)) in faces.iter().zip(&rings) {
-        let mine = &mut out.faces.entry(id).or_default();
-        for s in sheets(solids[*p], id.1, ring, &divisions[*p]) {
-            append(&mut out.mesh, &s, mine);
+    let mut mesh = QuadMesh::default();
+    let mut elements = Vec::new();
+    let mut owner = Vec::new();
+    for (i, r) in rings.iter().enumerate() {
+        let mut mine = Vec::new();
+        for s in sheets(bodies[r.part], r.face, &r.edges, &divisions[r.part]) {
+            append(&mut mesh, &s, &mut mine);
         }
-        out.element_face.resize(out.mesh.quads.len(), id);
+        owner.resize(mesh.quads.len(), i);
+        elements.push(mine);
     }
     // 每條有切到的邊上的節點，先當成多出來的點，跟著一起合併，才能得到合併後的編號。
     let mut lines = BTreeMap::<(usize, usize), std::ops::Range<usize>>::new();
-    let shortest = (0..out.mesh.quads.len()).flat_map(|e| {
-        let x = out.mesh.corners(e);
+    let shortest = (0..mesh.quads.len()).flat_map(|e| {
+        let x = mesh.corners(e);
         [0, 1, 2, 3].map(|i| distance(x[i], x[(i + 1) % 4]))
     }).fold(f64::INFINITY, f64::min);
-    for (p, ring) in &rings {
-        for e in ring {
-            let start = out.mesh.nodes.len();
-            out.mesh.nodes.extend(curve(solids[*p], &divisions[*p], OrientedEdge { forward: true, ..*e }));
-            lines.insert((*p, e.edge), start..out.mesh.nodes.len());
+    for r in rings {
+        for e in &r.edges {
+            let start = mesh.nodes.len();
+            mesh.nodes.extend(curve(bodies[r.part], &divisions[r.part], OrientedEdge { forward: true, ..*e }));
+            lines.insert((r.part, e.edge), start..mesh.nodes.len());
         }
     }
-    let new_id = merge_nodes(&mut out.mesh.nodes, 1e-3 * shortest);
-    out.mesh.quads.iter_mut().flatten().for_each(|i| *i = new_id[*i]);
+    let new_id = merge_nodes(&mut mesh.nodes, 1e-3 * shortest);
+    mesh.quads.iter_mut().flatten().for_each(|i| *i = new_id[*i]);
 
     let mut seen = BTreeMap::new();
-    for (e, quad) in out.mesh.quads.iter().enumerate() {
+    for (e, quad) in mesh.quads.iter().enumerate() {
         let mut key = *quad;
         key.sort_unstable();
         if let Some(other) = seen.insert(key, e) {
-            return Err(Error::SameFace(out.element_face[other], out.element_face[e]));
+            return Err(Error::SameFace(name(owner[other]), name(owner[e])));
         }
     }
-    let (quality, e) = out.worst();
+    let (quality, e) = worst(&mesh);
     if quality <= 0.0 {
-        return Err(Error::Face(out.element_face[e], FaceProblem::Distorted));
+        return Err(Error::Face(name(owner[e]), FaceProblem::Distorted));
     }
-    face_outwards(solids, &parts, &mut out)?;
-    let segments = |r: &std::ops::Range<usize>| -> Vec<[usize; 2]> { new_id[r.clone()].windows(2).map(|w| [w[0], w[1]]).collect() };
-    out.borders = borders(solids, &out.faces, &lines.iter().map(|(&k, r)| (k, segments(r))).collect());
-    Ok(out)
+    let segments = |r: std::ops::Range<usize>| new_id[r].windows(2).map(|w| [w[0], w[1]]).collect();
+    Ok(Quads { mesh, elements, segments: lines.into_iter().map(|(k, r)| (k, segments(r))).collect() })
+}
+
+fn worst(mesh: &QuadMesh) -> (f64, usize) {
+    (0..mesh.quads.len()).map(|e| (shell4::quality(&mesh.corners(e)), e))
+        .fold((f64::INFINITY, 0), |a, b| if b.0 < a.0 { b } else { a })
 }
 
 fn element_count(ring: &[OrientedEdge], d: &Divisions) -> usize {
@@ -140,8 +188,8 @@ fn reversed(mut p: Vec<P3>) -> Vec<P3> {
 }
 
 /// 一個面切成的規則區塊。
-fn sheets(solid: &Solid, face: usize, ring: &[OrientedEdge], d: &Divisions) -> Vec<Sheet> {
-    let on = Some((solid, face));
+fn sheets<B: Body>(solid: &B, face: usize, ring: &[OrientedEdge], d: &Divisions) -> Vec<Sheet> {
+    let on = solid.curved(face);
     let lines: Vec<Vec<P3>> = ring.iter().map(|&e| curve(solid, d, e)).collect();
     if let [a, b, c, e] = &lines[..] {
         let (c, e) = (reversed(c.clone()), reversed(e.clone()));
@@ -151,18 +199,15 @@ fn sheets(solid: &Solid, face: usize, ring: &[OrientedEdge], d: &Divisions) -> V
     let n = ring.len();
     let prev = |i: usize| (i + n - 1) % n;
     let middle: Vec<usize> = ring.iter().map(|&e| d.halves(e)[0]).collect();
-    let curved = solid.faces()[face].kind != FaceKind::Plane;
     let mut centre = mean((0..n).map(|i| lines[i][middle[i]]));
-    if curved {
+    if let Some((solid, face)) = on {
         centre = solid.project(face, &[centre])[0];
     }
     // 輻線：從第 i 邊中點到中心。
     let spokes: Vec<Vec<P3>> = (0..n).map(|i| {
         let from = lines[i][middle[i]];
         let points: Vec<P3> = even(d.halves(ring[(i + 1) % n])[0]).iter().map(|&s| combine(&[(1.0 - s, from), (s, centre)])).collect();
-        if !curved {
-            return points;
-        }
+        let Some((solid, face)) = on else { return points };
         let mut on = solid.project(face, &points);
         // 兩端已經在曲面上，保留原值才能和相鄰的邊完全一致。
         let last = on.len() - 1;
@@ -284,6 +329,32 @@ mod tests {
         m.mesh.nodes[node][0] += 0.3;
         let (quality, e) = m.worst();
         assert!(quality < 0.97 && m.mesh.quads[e].contains(&node));
+    }
+
+    #[test]
+    fn pieces_count_unconnected_faces() {
+        let b = brick();
+        let run = |faces: &[FaceId]| shell_mesh(&[&b], faces, &Seeds::size(1.0)).unwrap().pieces();
+        let bottom = (0, face_at(&b, [2.0, 1.0, 0.0]));
+        assert_eq!((run(&[(0, top(&b)), (0, end(&b))]), run(&[(0, top(&b)), bottom])), (1, 2));
+        assert_eq!(ShellMesh::default().pieces(), 0);
+    }
+
+    /// 兩個面有一條共同的邊，節點只留一份，但各自知道自己的元素與邊上的線段。
+    #[test]
+    fn quads_reports_elements_and_segments() {
+        let b = brick();
+        let ids = [top(&b), end(&b)];
+        let rings = ids.map(|face| Ring { part: 0, face, edges: b.faces()[face].loops[0].clone() });
+        let links: Vec<_> = rings.iter().map(|r| (0, r.edges.clone())).collect();
+        let d = seeds::divide_faces(&[&b], &links, &Seeds::size(1.0));
+        let q = quads(&[&b], &rings, &d, |i| (0, ids[i])).unwrap();
+        assert_eq!(q.elements.iter().map(Vec::len).collect::<Vec<_>>(), [8, 2]);
+        assert_eq!((q.mesh.nodes.len(), q.segments.len()), (18, 7));
+        let joint = &q.segments[&(0, edge_at(&b, [4.0, 1.0, 1.0]))];
+        assert_eq!(joint.len(), 2);
+        assert!(joint.iter().flatten().all(|&n| q.mesh.nodes[n][0] == 4.0 && q.mesh.nodes[n][2] == 1.0));
+        assert_eq!(worst(&q.mesh), (ShellMesh { mesh: q.mesh.clone(), ..Default::default() }).worst());
     }
 
     #[test]

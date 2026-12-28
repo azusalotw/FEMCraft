@@ -1,6 +1,6 @@
 //! 線性靜力分析：組裝 K u = f、處理拘束、直接法求解、算應力與反力。
 
-use crate::{Contact, Elastic, ElementType, Error, Mesh, P3, Result, Voigt, hex8::Hex8, system};
+use crate::{Contact, Elastic, ElementType, Error, Mesh, P3, Result, Voigt, hex8::Hex8, system, tet::{self, Tet}};
 use faer::{Mat, sparse::Triplet};
 use std::collections::BTreeMap;
 
@@ -73,7 +73,7 @@ impl Model {
         }
         let n = self.mesh.nodes.len();
         self.check_nodes(n)?;
-        let elements = self.elements()?;
+        let (elements, tets) = (self.hexes()?, self.tets()?);
 
         let mut u = vec![[0.0; 3]; n];
         for (&(i, d), &v) in &self.fixed {
@@ -89,25 +89,31 @@ impl Model {
                 }
             }
         }
-        let mut triplets = Vec::with_capacity(300 * elements.len());
-        for (hex, el) in self.mesh.hexes.iter().zip(&elements) {
-            let k = el.stiffness(&self.material);
-            for r in 0..24 {
-                let row = unknown[hex[r / 3]][r % 3];
+        let mut triplets = Vec::with_capacity(300 * elements.len() + 465 * tets.len());
+        let mut add = |nodes: &[usize], k: &[f64]| {
+            let size = 3 * nodes.len();
+            for r in 0..size {
+                let row = unknown[nodes[r / 3]][r % 3];
                 if row == usize::MAX {
                     continue;
                 }
-                for c in 0..24 {
-                    let (node, d) = (hex[c / 3], c % 3);
+                for c in 0..size {
+                    let (node, d, k) = (nodes[c / 3], c % 3, k[r * size + c]);
                     let col = unknown[node][d];
                     if col == usize::MAX {
-                        rhs[(row, 0)] -= k[r][c] * u[node][d];
+                        rhs[(row, 0)] -= k * u[node][d];
                     } else if row >= col {
                         // 對稱，只存下三角。
-                        triplets.push(Triplet::new(row, col, k[r][c]));
+                        triplets.push(Triplet::new(row, col, k));
                     }
                 }
             }
+        };
+        for (hex, el) in self.mesh.hexes.iter().zip(&elements) {
+            add(hex, el.stiffness(&self.material).as_flattened());
+        }
+        for (e, el) in tets.iter().enumerate() {
+            add(self.mesh.element(elements.len() + e), &el.stiffness(&self.material));
         }
         if count > 0 {
             let x = system::solve(count, triplets, &rhs)?;
@@ -119,14 +125,14 @@ impl Model {
                 }
             }
         }
-        Ok(self.recover(&elements, u, &applied))
+        Ok(self.recover(&elements, &tets, u, &applied))
     }
 
     /// 每個節點三個方向的未知數編號，以及總數；有拘束的是 `usize::MAX`。
     /// 不屬於任何元素的節點沒有剛度，也不放進方程式。
     pub(crate) fn unknowns(&self) -> (Vec<[usize; 3]>, usize) {
         let mut used = vec![false; self.mesh.nodes.len()];
-        self.mesh.hexes.iter().flatten().for_each(|&i| used[i] = true);
+        self.connected().for_each(|i| used[i] = true);
         let mut unknown = vec![[usize::MAX; 3]; used.len()];
         let mut count = 0;
         for i in (0..used.len()).filter(|&i| used[i]) {
@@ -138,13 +144,35 @@ impl Model {
         (unknown, count)
     }
 
+    /// 所有元素用到的節點，會重複。
+    fn connected(&self) -> impl Iterator<Item = usize> + '_ {
+        (0..self.mesh.count()).flat_map(|e| self.mesh.element(e).iter().copied())
+    }
+
     pub(crate) fn check_nodes(&self, n: usize) -> Result<()> {
         let forced = self.loads.iter().filter_map(|l| if let Load::Force { node, .. } = l { Some(*node) } else { None });
-        let mut all = self.mesh.hexes.iter().flatten().copied().chain(self.fixed.keys().map(|k| k.0)).chain(forced);
+        let mut all = self.connected().chain(self.fixed.keys().map(|k| k.0)).chain(forced);
         all.find(|&i| i >= n).map_or(Ok(()), |i| Err(Error::NoNode(i)))
     }
 
+    /// 只有六面體元素能做的分析用這個；有四面體時會說明不支援。
     pub(crate) fn elements(&self) -> Result<Vec<Hex8>> {
+        if self.mesh.count() > self.mesh.hexes.len() {
+            return Err(Error::TetNeedsLinear);
+        }
+        self.hexes()
+    }
+
+    /// 四面體，依元素編號排列。
+    fn tets(&self) -> Result<Vec<Tet>> {
+        (self.mesh.hexes.len()..self.mesh.count()).map(|e| Tet::new(&self.positions(self.mesh.element(e))).ok_or(Error::Distorted(e))).collect()
+    }
+
+    fn positions(&self, nodes: &[usize]) -> Vec<P3> {
+        nodes.iter().map(|&i| self.mesh.nodes[i]).collect()
+    }
+
+    fn hexes(&self) -> Result<Vec<Hex8>> {
         self.mesh.hexes.iter().enumerate().map(|(e, hex)| {
             Hex8::new(self.element, &hex.map(|i| self.mesh.nodes[i]), self.material.shear()).ok_or(Error::Distorted(e))
         }).collect()
@@ -155,7 +183,7 @@ impl Model {
         self.check_nodes(self.mesh.nodes.len())?;
         let mut m = self.clone();
         m.loads.retain(|l| !matches!(l, Load::Pressure { .. }));
-        Ok(m.load_vector(&m.elements()?))
+        Ok(m.load_vector(&m.hexes()?))
     }
 
     pub(crate) fn load_vector(&self, elements: &[Hex8]) -> Vec<P3> {
@@ -180,20 +208,32 @@ impl Model {
                             add(*node, force.map(|c| c * w));
                         }
                     }
+                    for e in self.mesh.hexes.len()..self.mesh.count() {
+                        let nodes = self.mesh.element(e);
+                        // 形狀不合格的元素在建立時就會回報。
+                        let shares = Tet::new(&self.positions(nodes)).map(|t| t.node_volumes()).unwrap_or_default();
+                        for (node, w) in nodes.iter().zip(shares) {
+                            add(*node, force.map(|c| c * w));
+                        }
+                    }
                 }
             }
         }
         f
     }
 
-    /// 面上每個節點分到的 (節點, 有方向的面積, 面積)，用 2×2 高斯積分。
-    fn face_weights(&self, element: usize, face: usize) -> [(usize, P3, f64); 4] {
-        let ids = self.mesh.face_nodes((element, face));
-        let w = system::quad_weights(&ids.map(|i| self.mesh.nodes[i]));
-        std::array::from_fn(|i| (ids[i], w[i].0, w[i].1))
+    /// 面上每個節點分到的 (節點, 有方向的面積, 面積)，用高斯積分。
+    fn face_weights(&self, element: usize, face: usize) -> Vec<(usize, P3, f64)> {
+        let ids = self.mesh.facet((element, face));
+        let x = self.positions(&ids);
+        let weights = match x[..] {
+            [a, b, c, d] => system::quad_weights(&[a, b, c, d]).to_vec(),
+            _ => tet::face_weights(&x),
+        };
+        ids.into_iter().zip(weights).map(|(i, (directed, area))| (i, directed, area)).collect()
     }
 
-    pub(crate) fn recover(&self, elements: &[Hex8], displacement: Vec<P3>, applied: &[P3]) -> Solution {
+    pub(crate) fn recover(&self, elements: &[Hex8], tets: &[Tet], displacement: Vec<P3>, applied: &[P3]) -> Solution {
         let n = displacement.len();
         let mut internal = vec![[0.0; 3]; n];
         let mut nodal_stress = vec![[0.0; 6]; n];
@@ -212,6 +252,19 @@ impl Model {
                 shared[i] += 1;
             }
             hourglass_energy += el.hourglass_energy(&u);
+            stress.push(s);
+        }
+        for (e, el) in tets.iter().enumerate() {
+            let nodes = self.mesh.element(elements.len() + e);
+            let u: Vec<P3> = nodes.iter().map(|&i| displacement[i]).collect();
+            for (&i, f) in nodes.iter().zip(el.force(&self.material, &u)) {
+                (0..3).for_each(|a| internal[i][a] += f[a]);
+            }
+            let s = el.stresses(&self.material, &u);
+            for (&i, v) in nodes.iter().zip(el.to_nodes(&s)) {
+                (0..6).for_each(|r| nodal_stress[i][r] += v[r]);
+                shared[i] += 1;
+            }
             stress.push(s);
         }
         for (s, &c) in nodal_stress.iter_mut().zip(&shared) {
@@ -322,6 +375,42 @@ mod tests {
         assert!(matches!(bar().check_nodes(3), Err(Error::NoNode(_))), "元素用到的節點");
     }
 
+    /// 同一根桿改用兩種四面體。
+    fn tets() -> [Model; 2] {
+        let mesh = bar().mesh.into_tet4();
+        [mesh.clone(), mesh.into_tet10()].map(|mesh| Model { mesh, ..bar() })
+    }
+
+    /// 載重的總和與每種元素無關，拉伸的答案也相同。
+    #[test]
+    fn tetrahedra_carry_the_same_loads() {
+        for mut m in tets() {
+            assert_eq!(m.elements().err(), Some(Error::TetNeedsLinear));
+            assert_eq!((m.hexes().unwrap().len(), m.tets().unwrap().len()), (0, 12));
+            assert_eq!(m.connected().max(), Some(m.mesh.nodes.len() - 1));
+            let area: f64 = m.mesh.boundary().iter().map(|&f| m.face_area(f)).sum();
+            assert!((area - 18.0).abs() < 1e-12);
+            m.loads.push(Load::Body { force: [0.0, 0.0, -3.0] });
+            close(total(&m.load_vector(&[])), [0.0, 0.0, -12.0]);
+            m.loads.clear();
+            m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0, 1, 2]);
+            for (element, face) in m.mesh.boundary() {
+                if m.positions(&m.mesh.facet((element, face))).iter().all(|p| p[0] == 4.0) {
+                    m.loads.push(Load::Pressure { element, face, pressure: -1.0 });
+                }
+            }
+            let s = m.solve().unwrap();
+            for (x, u) in m.mesh.nodes.iter().zip(&s.displacement) {
+                close(*u, [0.01 * x[0], 0.0, 0.0]);
+            }
+            assert!(s.stress.iter().flatten().chain(&s.nodal_stress).all(|s| (s[0] - 1.0).abs() < 1e-9));
+            close(total(&s.reaction), [-1.0, 0.0, 0.0]);
+            m.mesh.tet4.iter_mut().for_each(|t| t.swap(0, 1));
+            m.mesh.tet10.iter_mut().for_each(|t| t.swap(0, 1));
+            assert_eq!(m.solve().unwrap_err(), Error::Distorted(0));
+        }
+    }
+
     #[test]
     fn elements_names_the_distorted_one() {
         assert_eq!(bar().elements().unwrap().len(), 2);
@@ -348,7 +437,7 @@ mod tests {
     fn face_weights_name_the_nodes_of_the_face() {
         let m = bar();
         let w = m.face_weights(1, 3);
-        assert_eq!(w.map(|w| w.0), m.mesh.face_nodes((1, 3)));
+        assert_eq!(w.iter().map(|w| w.0).collect::<Vec<_>>(), m.mesh.face_nodes((1, 3)));
         for (node, directed, area) in w {
             assert_eq!(m.mesh.nodes[node][0], 4.0);
             close(directed, [0.25, 0.0, 0.0]);
@@ -362,7 +451,7 @@ mod tests {
         let mut m = bar();
         m.fix(m.mesh.nodes_where(|p| p[0] == 0.0), &[0]);
         let u: Vec<P3> = m.mesh.nodes.iter().map(|p| [0.01 * p[0], 0.0, 0.0]).collect();
-        let s = m.recover(&m.elements().unwrap(), u.clone(), &vec![[0.0; 3]; u.len()]);
+        let s = m.recover(&m.elements().unwrap(), &[], u.clone(), &vec![[0.0; 3]; u.len()]);
         assert_eq!(s.displacement, u);
         close(total(&s.reaction), [-1.0, 0.0, 0.0]);
         assert_eq!(s.stress.iter().map(Vec::len).collect::<Vec<_>>(), [8, 8]);

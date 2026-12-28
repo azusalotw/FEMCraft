@@ -6,19 +6,27 @@
 //! - 變形的長方體：6 個面、每面 4 條邊，直接切成規則網格。
 //! - 柱體：兩端是三、五或六邊形，側面都是四邊形。端面從中心連到各邊中點，分成幾個四邊形再切。
 //!
-//! 其他形狀要先切割，`check` 會說明原因。相鄰的塊共用同樣的邊界節點，網格是連續的。
+//! 四面體網格（`tet_mesh`）不限形狀，見 `free`。
+//!
+//! 其他形狀要切六面體時要先切割，`check` 會說明原因。相鄰的塊共用同樣的邊界節點，網格是連續的。
 
 mod body;
 mod cells;
 mod contact;
+mod delaunay;
+mod free;
 mod grid;
 mod middle;
+mod remesh;
 mod seeds;
 mod shape;
+mod sizing;
 mod surface;
+mod tet;
 #[cfg(test)]
 mod testing;
 
+pub use free::tet_mesh;
 pub use middle::{Plate, middle_mesh, plates};
 pub use shape::{Unmeshable, check};
 pub use surface::{FaceId, FaceProblem, ShellMesh, check_face, shell_mesh};
@@ -47,16 +55,19 @@ impl HexMesh {
 
     /// 貼在某個幾何面上的節點。
     pub fn face_nodes(&self, part: usize, face: usize) -> Vec<usize> {
-        let mut nodes: Vec<_> = self.faces[part][face].iter().flat_map(|&f| self.mesh.face_nodes(f)).collect();
+        let mut nodes: Vec<_> = self.faces[part][face].iter().flat_map(|&f| self.mesh.facet(f)).collect();
         nodes.sort_unstable();
         nodes.dedup();
         nodes
     }
 
-    /// 最差的元素品質與它的編號：1 是長方體，0 以下不能分析。
+    /// 最差的元素品質與它的編號：1 是長方體或正四面體，0 以下不能分析。
     pub fn worst(&self) -> (f64, usize) {
-        self.mesh.hexes.iter().enumerate()
-            .map(|(e, h)| (fem_core::hex8::quality(&h.map(|i| self.mesh.nodes[i])), e))
+        (0..self.mesh.count()).map(|e| {
+            let at = |i: usize| self.mesh.nodes[self.mesh.element(e)[i]];
+            let hex = self.mesh.element(e).len() == 8;
+            (if hex { fem_core::hex8::quality(&std::array::from_fn(at)) } else { fem_core::tet::quality(&std::array::from_fn(at)) }, e)
+        })
             .fold((f64::INFINITY, 0), |a, b| if b.0 < a.0 { b } else { a })
     }
 }
@@ -105,6 +116,10 @@ pub enum Error {
     Stepped(FaceId),
     #[error("第 {} 塊的第 {} 面和第 {} 面抽出中面後接不起來，還不能自動抽中面", .0.0 + 1, .0.1 + 1, .1.1 + 1)]
     Loose(FaceId, FaceId),
+    #[error("第 {} 塊的第 {} 面切不出三角形，請縮小元素或再切割", .0.0 + 1, .0.1 + 1)]
+    Triangles(FaceId),
+    #[error("切不出四面體：{0}。請縮小元素或再切割")]
+    Tets(tet::Problem),
     #[error("板和孔太多，中面分得太細，請先把零件切成幾段")]
     Crowded,
 }

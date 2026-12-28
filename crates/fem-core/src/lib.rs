@@ -18,6 +18,7 @@ mod shell;
 mod solve;
 mod symmetric;
 mod system;
+pub mod tet;
 
 pub use contact::{Contact, ContactPair};
 pub use explicit::{Amplitude, Energy, Explicit, Frame, History, Progress};
@@ -65,6 +66,8 @@ pub enum Error {
     NeedsNonlinear,
     #[error("初速度的數量必須和節點一樣多")]
     Velocity,
+    #[error("四面體元素目前只能做線性靜力分析，不能用塑性、大變形、接觸或動態分析")]
+    TetNeedsLinear,
     #[error("已停止計算")]
     Stopped,
 }

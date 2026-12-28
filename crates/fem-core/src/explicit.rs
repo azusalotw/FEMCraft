@@ -305,7 +305,7 @@ impl Model {
 
     /// 由目前的節點狀態整理結果，時刻與累計的能量由呼叫者填。
     fn frame(&self, hexes: &[Hex8], nodes: &[Node], mass: &[f64], external: &[P3], lag: f64) -> Frame {
-        let s = self.recover(hexes, nodes.iter().map(|n| n.displacement).collect(), external);
+        let s = self.recover(hexes, &[], nodes.iter().map(|n| n.displacement).collect(), external);
         let kinetic = nodes.iter().zip(mass).map(|(node, m)| {
             let v: P3 = std::array::from_fn(|a| node.velocity[a] + lag * node.acceleration[a]);
             0.5 * m * dot(v, v)

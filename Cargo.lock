@@ -1302,6 +1302,7 @@ version = "0.1.0"
 dependencies = [
  "fem-core",
  "fem-geom",
+ "robust",
  "thiserror 2.0.24",
 ]
 

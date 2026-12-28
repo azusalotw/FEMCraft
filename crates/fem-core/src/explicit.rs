@@ -7,7 +7,7 @@
 //! 每個元素的步長上限是 2/ω，ω 是單獨一個元素的最高自然頻率；整個模型的最高頻率不會超過
 //! 各元素中最大的 ω，所以取最小的上限一定安全。邊長 h 的正方體在 ν = 0 時，2/ω 正好是 h / 波速。
 
-use crate::{Error, Model, P3, Result, Voigt, hex8::Hex8};
+use crate::{Error, Model, P3, Result, Voigt, contact::{Grip, Mark, Pace, Surfaces}, hex8::Hex8, search::Tree};
 use rayon::prelude::*;
 
 /// 線性體積黏性係數，和 Abaqus/Explicit 的預設值相同。只用來壓制元素尺度的高頻振盪。
@@ -34,7 +34,7 @@ impl Amplitude {
     }
 }
 
-/// 動態分析的設定。模型從靜止開始。
+/// 動態分析的設定。初速度設在 `Model::velocity`，沒有時從靜止開始。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Explicit {
     pub density: f64,
@@ -45,7 +45,7 @@ pub struct Explicit {
     pub frames: usize,
 }
 
-/// 能量收支。外力作的功應該等於其他各項的和。
+/// 能量收支。外力作的功加上一開始的動能，應該等於其他各項的和。
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Energy {
     pub kinetic: f64,
@@ -54,6 +54,8 @@ pub struct Energy {
     pub hourglass: f64,
     /// 到目前為止體積黏性消耗的能量。
     pub viscous: f64,
+    /// 到目前為止接觸面吸收的能量：摩擦與接觸阻尼消耗的，加上極小的穿透所儲存的。
+    pub contact: f64,
     /// 到目前為止外力作的功。
     pub work: f64,
 }
@@ -68,6 +70,10 @@ pub struct Frame {
     pub nodal_stress: Vec<Voigt>,
     /// 每個元素各積分點的應力，不含體積黏性。
     pub stress: Vec<Vec<Voigt>>,
+    /// 其他零件推節點的力，包含摩擦力。沒有接觸時是空的。
+    pub contact_force: Vec<P3>,
+    /// 節點上的接觸壓力。沒有接觸時是空的。
+    pub contact_pressure: Vec<f64>,
     pub energy: Energy,
 }
 
@@ -114,6 +120,41 @@ impl Corners {
     }
 }
 
+/// 接觸的狀態，每一步更新一次。
+struct Touching {
+    surfaces: Surfaces,
+    trees: Vec<Tree>,
+    grips: Vec<Grip>,
+    marks: Vec<Option<Mark>>,
+    pace: Pace,
+    /// 節點抵抗接觸的力，和被推的方向相反。
+    force: Vec<P3>,
+}
+
+impl Touching {
+    fn new(surfaces: Surfaces, x: &[P3], mass: &[f64], step: f64) -> Self {
+        let (trees, grips) = (surfaces.trees(x), surfaces.fresh_grips());
+        let pace = Pace { inertia: surfaces.inertia(mass), step };
+        Self { trees, marks: vec![None; grips.len()], grips, pace, force: vec![[0.0; 3]; x.len()], surfaces }
+    }
+
+    /// 由目前的位置與速度算接觸力，回傳更新前的力。
+    fn update(&mut self, original: &[P3], nodes: &[Node]) -> Vec<P3> {
+        let x: Vec<P3> = original.iter().zip(nodes).map(|(x, n)| std::array::from_fn(|a| x[a] + n.displacement[a])).collect();
+        let v: Vec<P3> = nodes.iter().map(|n| n.velocity).collect();
+        self.surfaces.refit(&mut self.trees, &x);
+        self.marks.fill(None);
+        let before = std::mem::replace(&mut self.force, vec![[0.0; 3]; x.len()]);
+        for (pushes, first, marks) in self.surfaces.strike(&self.trees, &x, &v, &self.pace, &mut self.grips) {
+            self.marks[first..first + marks.len()].copy_from_slice(&marks);
+            for (ids, force) in pushes {
+                ids.iter().zip(force).for_each(|(&i, f)| (0..3).for_each(|a| self.force[i][a] += f[a]));
+            }
+        }
+        before
+    }
+}
+
 /// 節點目前的運動狀態。
 #[derive(Clone, Copy)]
 struct Node {
@@ -121,7 +162,7 @@ struct Node {
     /// 比位移早半步的速度。
     velocity: P3,
     acceleration: P3,
-    /// 內力加體積黏性力。
+    /// 內力加體積黏性力與接觸力。
     internal: P3,
 }
 
@@ -141,6 +182,9 @@ impl Model {
             return Err(Error::Prescribed);
         }
         let n = self.mesh.nodes.len();
+        if !self.velocity.is_empty() && self.velocity.len() != n {
+            return Err(Error::Velocity);
+        }
         self.check_nodes(n)?;
         let hexes = self.elements()?;
 
@@ -162,10 +206,14 @@ impl Model {
         let free: Vec<[bool; 3]> = (0..n).map(|i| std::array::from_fn(|d| mass[i] > 0.0 && !self.fixed.contains_key(&(i, d)))).collect();
 
         let mut nodes = vec![Node { displacement: [0.0; 3], velocity: [0.0; 3], acceleration: [0.0; 3], internal: [0.0; 3] }; n];
+        for ((node, v), free) in nodes.iter_mut().zip(&self.velocity).zip(&free) {
+            node.velocity = std::array::from_fn(|a| if free[a] { v[a] } else { 0.0 });
+        }
+        let mut touching = Surfaces::new(self, &hexes)?.map(|s| Touching::new(s, &self.mesh.nodes, &mass, dt));
         let mut forces = vec![([[0.0; 3]; 8], 0.0); hexes.len()];
         let mut out = History { frames: Vec::new(), steps, increment: dt };
         let wanted = frames.clamp(1, steps);
-        let (mut work, mut viscous) = (0.0, 0.0);
+        let (mut work, mut viscous, mut absorbed) = (0.0, 0.0, 0.0);
         // 太頻繁回報會拖慢小模型。
         let mut reported = std::time::Instant::now();
 
@@ -174,8 +222,13 @@ impl Model {
             forces.par_iter_mut().zip(&hexes).zip(&limit).zip(&self.mesh.hexes).with_min_len(512).for_each(|(((f, el), l), hex)| {
                 *f = el.force(&self.material, &hex.map(|i| nodes[i].displacement), &hex.map(|i| nodes[i].velocity), l.1);
             });
+            // 上一步的速度正好介於兩次接觸力之間。
+            let before = touching.as_mut().map(|t| t.update(&self.mesh.nodes, &nodes));
+            if let (Some(before), Some(t)) = (before, &touching) {
+                absorbed += 0.5 * dt * nodes.iter().zip(before.iter().zip(&t.force)).map(|(n, (a, b))| dot(n.velocity, *a) + dot(n.velocity, *b)).sum::<f64>();
+            }
             nodes.par_iter_mut().enumerate().with_min_len(2048).for_each(|(i, node)| {
-                node.internal = [0.0; 3];
+                node.internal = touching.as_ref().map_or([0.0; 3], |t| t.force[i]);
                 for &(e, c) in corners.of(i) {
                     (0..3).for_each(|a| node.internal[a] += forces[e].0[c][a]);
                 }
@@ -191,7 +244,11 @@ impl Model {
                 let external: Vec<P3> = applied.iter().map(|f| f.map(|c| load * c)).collect();
                 let mut frame = self.frame(&hexes, &nodes, &mass, &external, lag);
                 frame.time = step as f64 * dt;
-                (frame.energy.work, frame.energy.viscous) = (work, viscous);
+                (frame.energy.work, frame.energy.viscous, frame.energy.contact) = (work, viscous, absorbed);
+                if let Some(t) = &touching {
+                    frame.contact_force = t.force.iter().map(|f| f.map(|c| -c)).collect();
+                    frame.contact_pressure = t.surfaces.nodal_pressure(n, &t.marks);
+                }
                 if !(frame.energy.kinetic + frame.energy.strain).is_finite() {
                     return Err(Error::Diverged);
                 }
@@ -263,6 +320,8 @@ impl Model {
             reaction,
             nodal_stress: s.nodal_stress,
             stress: s.stress,
+            contact_force: Vec::new(),
+            contact_pressure: Vec::new(),
             energy: Energy { kinetic, strain: s.strain_energy, hourglass: s.hourglass_energy, ..Default::default() },
         }
     }
@@ -372,5 +431,48 @@ mod tests {
     #[test]
     fn dot_multiplies_and_adds() {
         assert_eq!(dot([1.0, 2.0, 3.0], [4.0, -5.0, 6.0]), 12.0);
+    }
+
+    /// 上面的方塊陷進下面的方塊 0.001。
+    fn pressed() -> (Model, Vec<Node>) {
+        let mut mesh = Mesh::block([0.0; 3], [1.0; 3], [1; 3]);
+        let high = Mesh::block([0.0, 0.0, 1.0], [1.0, 1.0, 2.0], [1; 3]);
+        mesh.nodes.extend(high.nodes);
+        mesh.hexes.push(high.hexes[0].map(|i| i + 8));
+        let mut m = Model::new(mesh, Elastic::new(100.0, 0.0).unwrap(), ElementType::C3D8);
+        m.contact = Some(crate::Contact { bodies: vec![0, 1], friction: 0.0 });
+        let nodes = (0..16).map(|i| Node { displacement: [0.0, 0.0, if i < 8 { 0.0 } else { -0.001 }], velocity: [0.0; 3], acceleration: [0.0; 3], internal: [0.0; 3] }).collect();
+        (m, nodes)
+    }
+
+    #[test]
+    fn touching_new_and_update_push_parts_apart() {
+        let (m, mut nodes) = pressed();
+        let s = Surfaces::new(&m, &m.elements().unwrap()).unwrap().unwrap();
+        let mut t = Touching::new(s, &m.mesh.nodes, &[0.125; 16], 0.01);
+        assert!(t.force.iter().flatten().all(|&f| f == 0.0) && t.marks.len() == t.grips.len());
+        assert!(t.update(&m.mesh.nodes, &nodes).iter().flatten().all(|&f| f == 0.0), "回傳更新前的力");
+        let up: f64 = t.force[8..].iter().map(|f| f[2]).sum();
+        let down: f64 = t.force[..8].iter().map(|f| f[2]).sum();
+        // `force` 是抵抗的力：上面的方塊要被往上推，所以是負的。
+        assert!(up < -0.1 && (up + down).abs() < 1e-12, "{up}");
+        assert!(t.marks.iter().any(Option::is_some));
+        nodes.iter_mut().for_each(|n| n.displacement = [0.0; 3]);
+        let before = t.update(&m.mesh.nodes, &nodes);
+        assert!((before[8..].iter().map(|f| f[2]).sum::<f64>() - up).abs() < 1e-12);
+        assert!(t.force.iter().flatten().all(|&f| f == 0.0) && t.marks.iter().all(Option::is_none), "分開後要歸零");
+    }
+
+    #[test]
+    fn march_starts_from_the_given_velocity() {
+        let mut m = bar();
+        m.loads.clear();
+        m.velocity = vec![[0.0, 0.0, 1.0]; 12];
+        let h = m.march(&settings(), |_| true).unwrap();
+        // 左端固定的 4 個節點不動，其餘 8 個節點的質量是 1.5。
+        assert!((h.frames[0].energy.kinetic - 0.75).abs() < 1e-12);
+        assert!(h.frames[1].displacement[2][2] > 0.0);
+        m.velocity.pop();
+        assert_eq!(m.march(&settings(), |_| true).unwrap_err(), Error::Velocity);
     }
 }

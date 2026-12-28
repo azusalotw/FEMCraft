@@ -271,6 +271,8 @@ impl Study {
                     let traction = force.map(|c| c / area);
                     m.loads.extend(elements.into_iter().map(|element| ShellLoad::Traction { element, traction }));
                 }
+                // 殼只有靜力分析，用不到。
+                Kind::Velocity(_) => {}
             }
         }
         Ok(m)
@@ -319,8 +321,8 @@ impl Results {
         self.values = match self.field {
             Field::Mises => self.solution.corner_stress.iter().map(|e| e.map(|c| mises(&c[side]))).collect(),
             Field::Stress(i) => self.solution.corner_stress.iter().map(|e| e.map(|c| c[side][i])).collect(),
-            // 殼目前沒有塑性，選單裡也沒有這一項。
-            Field::Plastic => vec![[0.0; 4]; mesh.mesh.quads.len()],
+            // 殼目前沒有塑性與接觸，選單裡也沒有這兩項。
+            Field::Plastic | Field::Contact => vec![[0.0; 4]; mesh.mesh.quads.len()],
             Field::Displacement => mesh.mesh.quads.iter().map(|q| q.map(|n| length(&self.solution.displacement[n]))).collect(),
         };
         self.range = contour::range(self.values.as_flattened());

@@ -76,7 +76,7 @@ pub fn check(solid: &Solid) -> Result<(), Unmeshable> {
 fn try_mesh(solid: &Solid) -> Result<(), Unmeshable> {
     let shape = classify(solid)?;
     let longest = (0..solid.edges().len()).map(|e| solid.edge_length(e)).fold(0.0, f64::max);
-    match build(&[solid], &[shape], &Seeds::size(longest / 6.0)) {
+    match build(&[solid], &[shape], &[0], &Seeds::size(longest / 6.0)) {
         Ok(m) if m.worst().0 > 0.05 => Ok(()),
         _ => Err(Unmeshable::Distorted),
     }
@@ -238,7 +238,7 @@ mod tests {
             let shape = [classify(&s).ok().unwrap()];
             let seeds = Seeds::size(0.5);
             let count = shape[0].element_count(&divide(&[&s], &shape, &seeds)[0]);
-            assert_eq!(count, build(&[&s], &shape, &seeds).unwrap().mesh.hexes.len());
+            assert_eq!(count, build(&[&s], &shape, &[0], &seeds).unwrap().mesh.hexes.len());
         }
     }
 

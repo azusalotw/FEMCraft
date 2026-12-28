@@ -7,6 +7,7 @@ pub const BANDS: usize = 12;
 const EDGE: [u8; 3] = [25, 28, 34];
 
 /// 某一時刻或某一段載重的結果。線性靜力分析只有一個。
+#[derive(Default)]
 pub struct State {
     /// 顯示在時間列上的時刻或載重。
     pub title: String,
@@ -14,6 +15,8 @@ pub struct State {
     pub nodal_stress: Vec<Voigt>,
     /// 等效塑性應變；材料不會降伏時是空的。
     pub nodal_plastic: Vec<f64>,
+    /// 接觸壓力；沒有設定接觸時是空的。
+    pub contact_pressure: Vec<f64>,
 }
 
 /// 可以畫成雲圖的結果。
@@ -24,12 +27,14 @@ pub enum Field {
     Displacement,
     /// 等效塑性應變。
     Plastic,
+    /// 零件互相壓著的壓力。
+    Contact,
 }
 
 impl Field {
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::Mises, Self::Stress(0), Self::Stress(1), Self::Stress(2),
-        Self::Stress(3), Self::Stress(4), Self::Stress(5), Self::Displacement, Self::Plastic,
+        Self::Stress(3), Self::Stress(4), Self::Stress(5), Self::Displacement, Self::Plastic, Self::Contact,
     ];
 
     /// 沿用 Abaqus 的變數名稱。
@@ -39,6 +44,16 @@ impl Field {
             Self::Stress(i) => ["S11 (MPa)", "S22 (MPa)", "S33 (MPa)", "S12 (MPa)", "S13 (MPa)", "S23 (MPa)"][i],
             Self::Displacement => "位移大小 (mm)",
             Self::Plastic => "塑性應變 PEEQ",
+            Self::Contact => "接觸壓力 CPRESS (MPa)",
+        }
+    }
+
+    /// 這次分析有沒有算出這個結果。
+    pub fn available(self, s: &State) -> bool {
+        match self {
+            Self::Plastic => !s.nodal_plastic.is_empty(),
+            Self::Contact => !s.contact_pressure.is_empty(),
+            _ => true,
         }
     }
 
@@ -47,6 +62,7 @@ impl Field {
             Self::Mises => s.nodal_stress.iter().map(mises).collect(),
             Self::Stress(i) => s.nodal_stress.iter().map(|v| v[i]).collect(),
             Self::Plastic => s.nodal_plastic.clone(),
+            Self::Contact => s.contact_pressure.clone(),
             Self::Displacement => s.displacement.iter().map(|u| u.iter().map(|c| c * c).sum::<f64>().sqrt()).collect(),
         }
     }
@@ -106,6 +122,7 @@ mod tests {
             displacement: vec![[3.0, 0.0, 4.0], [0.0; 3]],
             nodal_stress: vec![[-7.0, 0.0, 0.0, 0.0, 0.0, 0.0], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0]],
             nodal_plastic: vec![0.1, 0.2],
+            contact_pressure: vec![0.0, 9.0],
         }
     }
 
@@ -124,6 +141,14 @@ mod tests {
         assert_eq!(Field::Stress(4).values(&state()), [0.0, 5.0]);
         assert_eq!(Field::Displacement.values(&state()), [5.0, 0.0]);
         assert_eq!(Field::Plastic.values(&state()), [0.1, 0.2]);
+        assert_eq!(Field::Contact.values(&state()), [0.0, 9.0]);
+    }
+
+    #[test]
+    fn available_hides_what_was_not_computed() {
+        assert!(Field::ALL.iter().all(|f| f.available(&state())));
+        let left: Vec<_> = Field::ALL.into_iter().filter(|f| !f.available(&State::default())).collect();
+        assert_eq!(left, [Field::Plastic, Field::Contact]);
     }
 
     #[test]

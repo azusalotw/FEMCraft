@@ -1,14 +1,14 @@
 # 和 Abaqus 對照
 
-這裡有 17 題，網格、材料、載重、拘束都已經寫在 `.inp` 裡，直接交給 Abaqus 算就好，不必開 CAE 設定。每題都不到 1000 個節點，免費的 Abaqus Learning Edition 也能算。
+這裡有 21 題，網格、材料、載重、拘束都已經寫在 `.inp` 裡，直接交給 Abaqus 算就好，不必開 CAE 設定。每題都不到 1000 個節點，免費的 Abaqus Learning Edition 也能算。
 
 ## 怎麼做
 
 1. 把這個資料夾複製到裝有 Abaqus 的電腦，在資料夾裡開啟命令列。
-2. 先跑靜力的 15 題。Windows 的命令提示字元可以貼這一行，一次跑完：
+2. 先跑靜力的 17 題。Windows 的命令提示字元可以貼這一行，一次跑完：
 
    ```bat
-   for %f in (single_*.inp coarse_*.inp linear_*.inp cylinder_*.inp twist_*.inp hbeam_*.inp plastic_*.inp large_*.inp bending_*.inp) do call abaqus job=%~nf interactive
+   for %f in (single_*.inp coarse_*.inp linear_*.inp cylinder_*.inp twist_*.inp hbeam_*.inp plastic_*.inp large_*.inp bending_*.inp contact_*.inp) do call abaqus job=%~nf interactive
    ```
 
    也可以逐題執行，把 `<題目>` 換成下表的名稱（不加 `.inp`）：
@@ -17,17 +17,19 @@
    abaqus job=<題目> interactive
    ```
 
-3. 再跑兩題動態分析。它們要用雙精度，算完還要轉檔：
+3. 再跑四題動態分析。它們要用雙精度，算完還要轉檔：
 
    ```sh
    abaqus job=explicit_c3d8 double=both interactive
    abaqus job=explicit_c3d8r double=both interactive
-   abaqus python odb_to_csv.py explicit_c3d8.odb explicit_c3d8r.odb
+   abaqus job=explicit_impact_c3d8 double=both interactive
+   abaqus job=explicit_impact_c3d8r double=both interactive
+   abaqus python odb_to_csv.py explicit_c3d8.odb explicit_c3d8r.odb explicit_impact_c3d8.odb explicit_impact_c3d8r.odb
    ```
 
 4. 把下面的檔案傳回來，或放進 `results/`，檔名不要改：
-   - 動態的兩題：`.csv`
-   - 其他 15 題：`.dat`
+   - 動態的四題：`.csv`
+   - 其他 17 題：`.dat`
    - 有題目算不完時，再加上那一題的 `.msg` 和 `.sta`
 5. 也請告訴我們 Abaqus 的版本。
 
@@ -49,6 +51,8 @@
 | `large_c3d8`、`large_c3d8r` | 細長樑大變形，壓力跟著轉向 | 大變形 | 3% |
 | `bending_c3d8`、`bending_c3d8r` | 樑受彎，降伏加大變形 | 塑性加大變形 | 5% |
 | `explicit_c3d8`、`explicit_c3d8r` | 懸臂樑動態受力 | 動態分析 | 5% |
+| `contact_c3d8`、`contact_c3d8r` | 方塊放在底座上，網格對不上，往下壓又往旁邊推 | 接觸與摩擦 | 5% |
+| `explicit_impact_c3d8`、`explicit_impact_c3d8r` | 方塊以 1 m/s 撞底座 | 碰撞 | 10% |
 
 容許差是最大的差除以 Abaqus 那一組結果的最大絕對值。這是我們暫定的，看過第一批結果再調整。
 

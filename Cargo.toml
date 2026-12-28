@@ -24,3 +24,21 @@ debug = false
 # 有限元素計算在測試裡的運算量大。
 [profile.dev.package.fem-core]
 opt-level = 2
+
+# 網頁版每次開啟都要下載，所以多數套件以縮小為主；計算的部分仍以速度為主。
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "thin"
+
+[profile.web.package]
+fem-core = { opt-level = 3 }
+fem-mesh = { opt-level = 3 }
+faer = { opt-level = 3 }
+gemm = { opt-level = 3 }
+gemm-common = { opt-level = 3 }
+gemm-f64 = { opt-level = 3 }
+nano-gemm = { opt-level = 3 }
+nano-gemm-f64 = { opt-level = 3 }
+pulp = { opt-level = 3 }
+solidcore-kernel = { opt-level = 3 }

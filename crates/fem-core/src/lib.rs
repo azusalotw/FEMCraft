@@ -29,11 +29,13 @@ pub use plastic::Hardening;
 pub use shell::{QuadMesh, Section, ShellLoad, ShellModel, ShellSolution};
 pub use solve::{Load, Model, Solution, mises};
 
+use serde::{Deserialize, Serialize};
+
 pub type P3 = [f64; 3];
 /// 11、22、33、12、13、23。
 pub type Voigt = [f64; 6];
 
-#[derive(Debug, thiserror::Error, PartialEq)]
+#[derive(Debug, thiserror::Error, PartialEq, Serialize, Deserialize)]
 pub enum Error {
     #[error("材料參數不合理：需要 E > 0 且 -1 < ν < 0.5，得到 E = {e}、ν = {nu}")]
     Material { e: f64, nu: f64 },

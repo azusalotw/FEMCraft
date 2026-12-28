@@ -3,11 +3,12 @@
 use crate::{Elastic, Error, P3, Result, Voigt, shell4::{HOURGLASS, Shell4}, system};
 use faer::{Mat, sparse::Triplet};
 use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
 
 pub use crate::shell4::Section;
 
 /// 四邊形網格。節點順序決定法線（右手定則），法線指向正面（SPOS）。
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct QuadMesh {
     pub nodes: Vec<P3>,
     pub quads: Vec<[usize; 4]>,
@@ -27,7 +28,7 @@ impl QuadMesh {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum ShellLoad {
     /// 節點上的集中力與力矩。
     Node { node: usize, force: P3, moment: P3 },
@@ -39,7 +40,7 @@ pub enum ShellLoad {
     Edge { nodes: [usize; 2], traction: P3 },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShellModel {
     pub mesh: QuadMesh,
     pub material: Elastic,
@@ -52,7 +53,7 @@ pub struct ShellModel {
     pub fixed: BTreeMap<(usize, usize), f64>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ShellSolution {
     pub displacement: Vec<P3>,
     pub rotation: Vec<P3>,

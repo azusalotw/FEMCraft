@@ -5,11 +5,12 @@
 //! 切線剛度由同一套公式微分而來，Newton 迭代才會快速收斂。
 
 use crate::{Elastic, Error, Result, Voigt};
+use serde::{Deserialize, Serialize};
 
 /// 降伏應力隨等效塑性應變的變化，各點之間是直線，超出最後一點後不再硬化。
 ///
 /// 和 Abaqus 的 `*PLASTIC` 相同：大變形時應填真實應力與對數塑性應變。
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Hardening(Vec<[f64; 2]>);
 
 impl Hardening {

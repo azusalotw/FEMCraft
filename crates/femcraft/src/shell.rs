@@ -1,4 +1,4 @@
-//! 殼元素（S4R）：指定哪些面是殼或自動抽中面、截面設定、把條件轉到殼網格，以及結果顯示。
+//! 殼元素（S4R 與 S3R）：指定哪些面是殼或自動抽中面、截面設定、把條件轉到殼網格，以及結果顯示。
 
 use crate::{
     app::nice,
@@ -12,7 +12,7 @@ use crate::{
 use eframe::egui::{self, Button, Color32, ComboBox, DragValue, RichText, Ui};
 use fem_core::{Elastic, P3, Section, ShellLoad, ShellModel, ShellSolution, mises};
 use fem_geom::Solid;
-use fem_mesh::{Plate, Seeds, ShellMesh, check_face, middle_mesh, plates, shell_mesh};
+use fem_mesh::{Plate, Seeds, ShellMesh, check_face, middle_mesh, plates, shell_mesh, tri_shell_mesh};
 use std::{collections::BTreeMap, sync::mpsc::{Receiver, TryRecvError}};
 
 /// 哪些面是殼，以及截面。
@@ -77,11 +77,12 @@ fn thickness_input<'a>(value: &'a mut f64) -> DragValue<'a> {
 }
 
 impl Shell {
-    pub fn ready(&self, scene: &Scene, found: Option<&Found>) -> bool {
+    /// `free` 是三角形網格，面的形狀沒有限制。
+    pub fn ready(&self, scene: &Scene, found: Option<&Found>, free: bool) -> bool {
         if self.middle {
             return matches!(found, Some(Ok(_)));
         }
-        !self.faces.is_empty() && self.problems(scene).next().is_none()
+        !self.faces.is_empty() && (free || self.problems(scene).next().is_none())
     }
 
     /// 另外指定的厚度。
@@ -122,7 +123,7 @@ impl Shell {
         self.faces.iter().filter_map(|&(p, f)| check_face(&scene.parts[p].solid, f).err().map(|e| ((p, f), e)))
     }
 
-    pub fn tools(&mut self, ui: &mut Ui, scene: &mut Scene, found: Option<&Found>) -> Option<Changed> {
+    pub fn tools(&mut self, ui: &mut Ui, scene: &mut Scene, found: Option<&Found>, free: bool) -> Option<Changed> {
         let before = self.middle;
         ui.horizontal(|ui| {
             ui.label("殼面");
@@ -133,7 +134,7 @@ impl Shell {
         if self.middle != before {
             return Some(Changed::Faces);
         }
-        if self.middle { self.plate_tools(ui, scene, found) } else { self.face_tools(ui, scene) }
+        if self.middle { self.plate_tools(ui, scene, found) } else { self.face_tools(ui, scene, free) }
     }
 
     /// 列出找到的板，厚度可以改。
@@ -173,7 +174,7 @@ impl Shell {
         changed
     }
 
-    fn face_tools(&mut self, ui: &mut Ui, scene: &mut Scene) -> Option<Changed> {
+    fn face_tools(&mut self, ui: &mut Ui, scene: &mut Scene, free: bool) -> Option<Changed> {
         let mut changed = None;
         ui.horizontal(|ui| {
             if ui.add_enabled(!scene.selection.is_empty(), Button::new("設為殼面"))
@@ -196,7 +197,7 @@ impl Shell {
                 changed = Some(Changed::Faces);
             }
         });
-        for ((p, f), why) in self.problems(scene) {
+        for ((p, f), why) in self.problems(scene).filter(|_| !free) {
             warn(ui, format!("　第 {} 塊的第 {} 面{why}", p + 1, f + 1));
         }
         ui.horizontal(|ui| {
@@ -289,9 +290,10 @@ impl Study {
 /// 每條元素邊的厚度；兩側不同時取較厚的。
 fn edge_thickness(mesh: &ShellMesh, sections: &[Section]) -> BTreeMap<[usize; 2], f64> {
     let mut out = BTreeMap::new();
-    for (q, s) in mesh.mesh.quads.iter().zip(sections) {
-        for i in 0..4 {
-            let (a, b) = (q[i], q[(i + 1) % 4]);
+    for (e, s) in sections.iter().enumerate() {
+        let q = mesh.mesh.element(e);
+        for i in 0..q.len() {
+            let (a, b) = (q[i], q[(i + 1) % q.len()]);
             let t = out.entry([a.min(b), a.max(b)]).or_insert(0.0);
             *t = s.thickness.max(*t);
         }
@@ -313,7 +315,7 @@ pub struct Results {
     /// 0 是內側（SNEG），1 是外側（SPOS）。
     side: usize,
     scale: f64,
-    /// 每個元素四個角的值。
+    /// 每個元素四個角的值；三角形的第四個不用。
     values: Vec<[f64; 4]>,
     pub range: [f64; 2],
 }
@@ -336,9 +338,12 @@ impl Results {
         self.values = match self.field {
             Field::Mises => self.solution.corner_stress.iter().map(|e| e.map(|c| mises(&c[side]))).collect(),
             Field::Stress(i) => self.solution.corner_stress.iter().map(|e| e.map(|c| c[side][i])).collect(),
-            // 殼目前沒有塑性與接觸，選單裡也沒有這兩項。
-            Field::Plastic | Field::Contact => vec![[0.0; 4]; mesh.mesh.quads.len()],
-            Field::Displacement => mesh.mesh.quads.iter().map(|q| q.map(|n| length(&self.solution.displacement[n]))).collect(),
+            // 殼目前沒有塑性與接觸，選單裡也沒有這些。
+            Field::Plastic | Field::Contact | Field::Force(_) => vec![[0.0; 4]; mesh.mesh.count()],
+            Field::Displacement => (0..mesh.mesh.count()).map(|e| {
+                let q = mesh.mesh.element(e);
+                std::array::from_fn(|i| length(&self.solution.displacement[q[i.min(q.len() - 1)]]))
+            }).collect(),
         };
         self.range = contour::range(self.values.as_flattened());
     }
@@ -393,9 +398,14 @@ impl Work {
         self.solving = None;
     }
 
-    pub fn build(&mut self, solids: &[&Solid], shell: &Shell, seeds: &Seeds) -> Result<String, fem_mesh::Error> {
-        let m = if shell.middle { middle_mesh(solids, seeds)? } else { shell_mesh(solids, &shell.faces, seeds)? };
-        let mut text = format!("{} 個元素、{} 個節點，最差品質 {:.2}", m.mesh.quads.len(), m.mesh.nodes.len(), m.worst().0);
+    pub fn build(&mut self, solids: &[&Solid], shell: &Shell, free: bool, seeds: &Seeds) -> Result<String, fem_mesh::Error> {
+        let m = match (shell.middle, free) {
+            (true, false) => middle_mesh(solids, seeds)?,
+            (true, true) => middle_mesh(solids, seeds)?.into_triangles(),
+            (false, false) => shell_mesh(solids, &shell.faces, seeds)?,
+            (false, true) => tri_shell_mesh(solids, &shell.faces, seeds)?,
+        };
+        let mut text = format!("{} 個元素、{} 個節點，最差品質 {:.2}", m.mesh.count(), m.mesh.nodes.len(), m.worst().0);
         if shell.middle {
             text += &check_middle(&m, solids);
         }
@@ -478,13 +488,15 @@ impl Work {
         kinds.sort_by(f64::total_cmp);
         kinds.dedup_by(|a, b| (*a - *b).abs() < 1e-6 * *a);
         let color = |e: usize| if kinds.len() > 1 { kinds.partition_point(|k| *k < thickness[e] * (1.0 - 1e-6)) } else { m.element_face[e].0 };
-        for (e, quad) in m.mesh.quads.iter().enumerate() {
-            let at = |n: usize| -> P3 {
+        for e in 0..m.mesh.count() {
+            let nodes = m.mesh.element(e);
+            let at = |&n: &usize| -> P3 {
                 let x = m.mesh.nodes[n];
                 results.map_or(x, |r| std::array::from_fn(|a| x[a] + r.scale * r.solution.displacement[n][a]))
             };
             let plain = PALETTE[color(e) % PALETTE.len()];
-            contour::quad(&mut d, quad.map(at), plain, results.map(|r| (r.values[e], r.range)));
+            let points: Vec<P3> = nodes.iter().map(at).collect();
+            contour::polygon(&mut d, &points, plain, results.map(|r| (&r.values[e][..nodes.len()], r.range)));
         }
         d
     }
@@ -547,7 +559,7 @@ mod tests {
             Condition { kind: Kind::Clamp([true; 3]), faces: vec![left] },
         ];
         let mut w = Work::default();
-        w.build(&[&scene.parts[0].solid], &study.shell, &Seeds::size(5.0)).unwrap();
+        w.build(&[&scene.parts[0].solid], &study.shell, false, &Seeds::size(5.0)).unwrap();
         w.solve(&study, &egui::Context::default()).unwrap();
         while w.results.is_none() {
             w.receive(scene.diagonal());
@@ -585,7 +597,7 @@ mod tests {
             Condition { kind: Kind::Pressure(1.0), faces: vec![top] },
         ];
         let mut w = Work::default();
-        w.build(&[&scene.parts[0].solid], &study.shell, &Seeds::size(5.0)).unwrap();
+        w.build(&[&scene.parts[0].solid], &study.shell, false, &Seeds::size(5.0)).unwrap();
         w.solve(&study, &egui::Context::default()).unwrap();
         while w.results.is_none() {
             if let Some(text) = w.receive(scene.diagonal()) {
@@ -604,13 +616,14 @@ mod tests {
     #[test]
     fn ready_needs_faces_without_problems() {
         let (scene, _, _, study) = beam();
-        assert!(!Shell::default().ready(&scene, None));
-        assert!(study.shell.ready(&scene, None) && study.shell.problems(&scene).next().is_none());
+        assert!(!Shell::default().ready(&scene, None, false));
+        assert!(study.shell.ready(&scene, None, false) && study.shell.problems(&scene).next().is_none());
         let shaft = crate::testing::scene(crate::testing::SHAFT);
         // 階梯面是有孔的圓環。
         let ring = shaft.face_at([15.0, 3.0, 60.0]).unwrap();
         let shell = Shell { faces: vec![ring], ..Shell::default() };
-        assert!(!shell.ready(&shaft, None));
+        assert!(!shell.ready(&shaft, None, false));
+        assert!(shell.ready(&shaft, None, true), "三角形可以有孔");
         assert_eq!(shell.problems(&shaft).collect::<Vec<_>>(), [(ring, fem_mesh::FaceProblem::Hole)]);
     }
 
@@ -619,7 +632,7 @@ mod tests {
         let (mut scene, _, [top, ..], _) = beam();
         scene.pick(&fem_geom::Ray { origin: [50.0, 10.0, 99.0], direction: [0.0, 0.0, -1.0] }, false);
         let mut h = panel([800.0, 600.0], |ui, (shell, scene, faces, section): &mut (Shell, Scene, bool, bool)| {
-            match shell.tools(ui, scene, None) {
+            match shell.tools(ui, scene, None, false) {
                 Some(Changed::Faces) => *faces = true,
                 Some(Changed::Section) => *section = true,
                 None => {}
@@ -646,9 +659,9 @@ mod tests {
     fn build_reports_the_mesh_and_errors() {
         let (scene, _, _, study) = beam();
         let mut w = Work::default();
-        let text = w.build(&[&scene.parts[0].solid], &study.shell, &Seeds::size(5.0)).unwrap();
+        let text = w.build(&[&scene.parts[0].solid], &study.shell, false, &Seeds::size(5.0)).unwrap();
         assert_eq!(text, "80 個元素、105 個節點，最差品質 1.00");
-        assert!(w.build(&[&scene.parts[0].solid], &Shell::default(), &Seeds::size(5.0)).is_err());
+        assert!(w.build(&[&scene.parts[0].solid], &Shell::default(), false, &Seeds::size(5.0)).is_err());
         assert!(w.mesh.is_some(), "失敗時留著原本的網格");
     }
 
@@ -729,6 +742,37 @@ mod tests {
         assert!(result.surface.iter().any(|v| v.position[2] < 9.0), "往下彎，而且有放大");
     }
 
+    /// 三角形殼：選面與抽中面都要能切、能算、能畫，撓度接近四邊形。
+    #[test]
+    fn triangles_mesh_solve_and_draw() {
+        let (scene, _, [top, left, _], mut study) = beam();
+        study.element = study::Element::S3R;
+        study.conditions = vec![
+            Condition { kind: Kind::Clamp([true; 3]), faces: vec![left] },
+            Condition { kind: Kind::Pressure(1.0), faces: vec![top] },
+        ];
+        let mut w = Work::default();
+        w.build(&[&scene.parts[0].solid], &study.shell, true, &Seeds::size(5.0)).unwrap();
+        w.solve(&study, &egui::Context::default()).unwrap();
+        while w.results.is_none() {
+            w.receive(scene.diagonal());
+            std::thread::yield_now();
+        }
+        let tip = |w: &Work| w.results.as_ref().unwrap().solution.displacement.iter().map(|u| u[2]).fold(0.0, f64::min);
+        assert!((tip(&w) / tip(&solved().0) - 1.0).abs() < 0.03, "{} {}", tip(&w), tip(&solved().0));
+        let (count, r) = (w.mesh.as_ref().unwrap().mesh.count(), w.results.as_mut().unwrap());
+        assert!(w.mesh.as_ref().unwrap().mesh.quads.is_empty() && r.values.len() == count);
+        r.field = Field::Displacement;
+        r.update(w.mesh.as_ref().unwrap());
+        assert_eq!(w.draw(&study.shell, true).surface.len(), 3 * count);
+
+        let h = crate::testing::scene(crate::testing::H_BEAM);
+        let middle = Shell { middle: true, ..Shell::default() };
+        w.build(&[&h.parts[0].solid], &middle, true, &Seeds::size(30.0)).unwrap();
+        let m = w.mesh.as_ref().unwrap();
+        assert!(m.mesh.quads.is_empty() && m.thickness.len() == m.mesh.tris.len());
+    }
+
     #[test]
     fn frames_use_abaqus_names() {
         let (w, _) = solved();
@@ -745,7 +789,7 @@ mod tests {
         let study = Study { element: study::Element::S4R, shell: Shell { middle: true, ..Shell::default() }, ..Default::default() };
         let mut w = Work::default();
         w.find_plates(&[&scene.parts[0].solid]);
-        w.build(&[&scene.parts[0].solid], &study.shell, &Seeds::size(size)).unwrap();
+        w.build(&[&scene.parts[0].solid], &study.shell, false, &Seeds::size(size)).unwrap();
         (scene, w, study)
     }
 
@@ -773,7 +817,7 @@ mod tests {
         // 上下翼板各有外側一面、內側兩面，腹板兩面。
         assert_eq!(found.iter().map(|p| plate_faces(p).count()).sum::<usize>(), 8);
         assert_eq!(study.shell.marked(w.plates.as_ref()).len(), 8);
-        assert!(study.shell.ready(&scene, w.plates.as_ref()) && !study.shell.ready(&scene, None));
+        assert!(study.shell.ready(&scene, w.plates.as_ref(), false) && !study.shell.ready(&scene, None, false));
         assert!(study.shell.marked(None).is_empty());
         let chosen = Shell { faces: vec![(0, 1)], ..Shell::default() };
         assert_eq!(chosen.marked(w.plates.as_ref()), [(0, 1)], "自己選面時只看選的面");
@@ -784,14 +828,14 @@ mod tests {
         w.plates = None;
         w.find_plates(&[&shaft.parts[0].solid]);
         assert!(w.plates.as_ref().unwrap().as_ref().unwrap_err().contains("找不到薄板"));
-        assert!(!study.shell.ready(&shaft, w.plates.as_ref()));
+        assert!(!study.shell.ready(&shaft, w.plates.as_ref(), false));
     }
 
     #[test]
     fn build_in_the_middle_checks_the_volume() {
         let (scene, mut w, study) = h_beam(30.0);
         let solids = [&scene.parts[0].solid];
-        let text = w.build(&solids, &study.shell, &Seeds::size(30.0)).unwrap();
+        let text = w.build(&solids, &study.shell, false, &Seeds::size(30.0)).unwrap();
         assert!(text.contains("體積和零件差 +1.") && !text.contains("注意"), "{text}");
         let mut m = w.mesh.unwrap();
         m.thickness.iter_mut().for_each(|t| *t *= 2.0);
@@ -857,7 +901,7 @@ mod tests {
             let m = study.shell_model(mesh).unwrap();
             m.loads.iter().map(|l| match *l {
                 ShellLoad::Pressure { element, pressure } => {
-                    let [a, b, c, _] = m.mesh.corners(element);
+                    let [a, b, c, _] = m.mesh.corners(element)[..] else { panic!("四邊形") };
                     let (u, v): (P3, P3) = (std::array::from_fn(|i| b[i] - a[i]), std::array::from_fn(|i| c[i] - a[i]));
                     -pressure * fem_geom::cross(u, v)[axis].signum() * m.mesh.area(element)
                 }
@@ -884,7 +928,7 @@ mod tests {
         let (mut scene, w, study) = h_beam(30.0);
         scene.pick(&fem_geom::Ray { origin: [100.0, 20.0, 999.0], direction: [0.0, 0.0, -1.0] }, false);
         let mut h = panel([800.0, 600.0], |ui, (shell, scene, found, last): &mut (Shell, Scene, Option<Found>, Option<bool>)| {
-            if let Some(c) = shell.tools(ui, scene, found.as_ref()) {
+            if let Some(c) = shell.tools(ui, scene, found.as_ref(), false) {
                 *last = Some(matches!(c, Changed::Faces));
             }
         }, (study.shell, scene, w.plates, None));

@@ -1,7 +1,7 @@
 //! 指定位移：直接說零件的面要移動多少，由程式算出需要多大的力。
 
 use crate::study::{Condition, FaceId, Kind};
-use eframe::egui::{Button, DragValue, Role, Ui, WidgetInfo};
+use eframe::egui::{DragValue, Role, Ui, WidgetInfo};
 use fem_core::P3;
 use std::collections::BTreeMap;
 
@@ -27,24 +27,17 @@ impl Motion {
     }
 }
 
-/// 輸入移動量。按下按鈕時回傳要加的條件。
-pub fn tools(ui: &mut Ui, m: &mut Motion) -> Option<Kind> {
-    // 數字長時換行，不要把左側面板撐寬。
-    ui.horizontal_wrapped(|ui| {
-        let s = ui.spacing_mut();
-        (s.item_spacing.x, s.icon_spacing, s.button_padding.x, s.interact_size.x) = (4.0, 2.0, 4.0, 36.0);
-        for ((on, by), name) in m.on.iter_mut().zip(&mut m.by).zip(["Ux", "Uy", "Uz"]) {
+/// 輸入移動量，回傳目前設定的條件。
+pub fn tools(ui: &mut Ui, m: &mut Motion) -> Kind {
+    for ((on, by), name) in m.on.iter_mut().zip(&mut m.by).zip(["Ux", "Uy", "Uz"]) {
+        ui.horizontal(|ui| {
             ui.checkbox(on, name).on_hover_text("沒勾的方向可以自由移動；勾選並填 0 就是不能動");
-            ui.add_enabled(*on, DragValue::new(by).speed(0.01))
+            ui.add_enabled(*on, DragValue::new(by).speed(0.01).suffix(" mm"))
                 .widget_info(|| WidgetInfo::labeled(Role::SpinButton, true, format!("{name} 移動量")));
-        }
-    });
-    ui.horizontal(|ui| {
-        ui.label("mm，選取的面整個移動");
-        let clicked = ui.add_enabled(m.on.contains(&true), Button::new("指定位移"))
-            .on_hover_text("適合知道要壓下或拉開多少、不知道力多大的情況，算完會列出需要的力。\n和固定的面共用的邊，以固定為準。").clicked();
-        clicked.then(|| m.kind())
-    }).inner
+        });
+    }
+    ui.weak("適合知道要壓下或拉開多少、不知道力多大的情況。和固定的面共用的邊，以固定為準");
+    m.kind()
 }
 
 /// 每一項指定位移作用在哪些節點、移動多少。和固定共用的節點以固定為準，指定位移互相重疊時以後加的為準。
@@ -118,16 +111,13 @@ mod tests {
     }
 
     #[test]
-    fn tools_give_a_condition_when_clicked() {
-        let mut h = panel([400.0, 200.0], |ui, (m, got): &mut (Motion, Option<Kind>)| *got = got.or(tools(ui, m)), (Motion::default(), None));
+    fn tools_give_the_checked_directions() {
+        let mut h = panel([400.0, 200.0], |ui, (m, got): &mut (Motion, Option<Kind>)| *got = Some(tools(ui, m)), (Motion::default(), None));
         h.run();
-        assert_eq!(h.state().1, None);
-        click(&mut h, "Uz");
-        click(&mut h, "指定位移");
-        assert_eq!(h.state().1, None, "一個方向都沒勾");
-        click(&mut h, "Uz");
-        click(&mut h, "指定位移");
         assert_eq!(h.state().1, Some(Kind::Move([None, None, Some(-1.0)])));
+        click(&mut h, "Ux");
+        click(&mut h, "Uz");
+        assert_eq!(h.state().1, Some(Kind::Move([Some(0.0), None, None])));
     }
 
     #[test]

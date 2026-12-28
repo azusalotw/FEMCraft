@@ -4,10 +4,12 @@
 //! 動態分析的時間用秒時，密度必須是 公噸/mm³（鋼是 7.85e-9）。
 //! 應力與應變分量的順序和 Abaqus 相同：11、22、33、12、13、23，剪應變用工程剪應變。
 
+mod beam;
 mod contact;
 mod explicit;
 mod finite;
 pub mod hex8;
+pub mod shell3;
 pub mod shell4;
 mod material;
 mod mesh;
@@ -18,7 +20,9 @@ mod shell;
 mod solve;
 mod symmetric;
 mod system;
+pub mod tet;
 
+pub use beam::{BeamLoad, BeamModel, BeamSolution, Profile, Properties};
 pub use contact::{Contact, ContactPair};
 pub use explicit::{Amplitude, Energy, Explicit, Frame, History, Progress};
 pub use hex8::ElementType;
@@ -43,6 +47,8 @@ pub enum Error {
     Distorted(usize),
     #[error("殼的厚度必須大於 0")]
     Thickness,
+    #[error("樑的斷面尺寸不合理：都必須大於 0，而且壁厚要放得進去")]
+    Profile,
     #[error("節點編號 {0} 不存在")]
     NoNode(usize),
     #[error("方程式無法求解：模型的拘束可能不足，還能自由移動或轉動")]
@@ -67,6 +73,8 @@ pub enum Error {
     NeedsNonlinear,
     #[error("初速度的數量必須和節點一樣多")]
     Velocity,
+    #[error("四面體元素目前只能做線性靜力分析，不能用塑性、大變形、接觸或動態分析")]
+    TetNeedsLinear,
     #[error("已停止計算")]
     Stopped,
 }

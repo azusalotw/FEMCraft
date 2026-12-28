@@ -10,4 +10,5 @@ repository.workspace = true
 [dependencies]
 fem-core = { path = "../fem-core" }
 fem-geom = { path = "../fem-geom" }
+robust = "1.2"
 thiserror.workspace = true

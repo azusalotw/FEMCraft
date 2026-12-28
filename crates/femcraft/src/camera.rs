@@ -14,6 +14,19 @@ pub struct Camera {
     radius: f64,
 }
 
+/// 標準視角。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standard {
+    /// 一開始的斜視角度。
+    Free,
+    /// 從 -Y 往 +Y 看。
+    Front,
+    /// 從上往下看。
+    Top,
+    /// 從 +X 往 -X 看。
+    Right,
+}
+
 impl Default for Camera {
     fn default() -> Self {
         Self { yaw: -0.9, pitch: 0.5, target: [0.0; 3], half_height: 100.0, radius: 100.0 }
@@ -27,6 +40,17 @@ impl Camera {
         let d: f64 = (0..3).map(|i| (hi[i] - lo[i]).powi(2)).sum::<f64>().sqrt();
         self.radius = (0.5 * d).max(1e-6);
         self.half_height = 1.1 * self.radius;
+    }
+
+    /// 換到標準的方向，位置與大小不變。
+    pub fn look(&mut self, from: Standard) {
+        use std::f64::consts::FRAC_PI_2;
+        (self.yaw, self.pitch) = match from {
+            Standard::Free => (Self::default().yaw, Self::default().pitch),
+            Standard::Front => (-FRAC_PI_2, 0.0),
+            Standard::Top => (-FRAC_PI_2, FRAC_PI_2),
+            Standard::Right => (0.0, 0.0),
+        };
     }
 
     /// (右, 上, 朝觀看者) 三個單位向量。
@@ -122,6 +146,24 @@ mod tests {
         let c = Camera::default();
         let near = c.axes()[2].map(|v| 10.0 * v);
         assert!(c.project(near, 1.0)[2] < c.project([0.0; 3], 1.0)[2]);
+    }
+
+    #[test]
+    fn look_faces_the_model_and_keeps_the_place() {
+        let mut c = Camera::default();
+        (c.target, c.half_height) = ([1.0, 2.0, 3.0], 7.0);
+        for (from, right, up) in [
+            (Standard::Front, [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]),
+            (Standard::Top, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]),
+            (Standard::Right, [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        ] {
+            c.look(from);
+            close(c.axes()[0], right);
+            close(c.axes()[1], up);
+        }
+        c.look(Standard::Free);
+        assert_eq!((c.yaw, c.pitch), (Camera::default().yaw, Camera::default().pitch));
+        assert_eq!((c.target, c.half_height), ([1.0, 2.0, 3.0], 7.0));
     }
 
     fn close(got: P3, want: P3) {

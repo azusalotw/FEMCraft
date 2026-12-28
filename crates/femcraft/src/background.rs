@@ -60,10 +60,11 @@ fn work<J: Job>(job: &[u8], reply: &(dyn Fn(Vec<u8>) + Sync)) {
 /// 依名稱決定做哪一種計算。
 #[cfg(any(target_arch = "wasm32", test))]
 pub fn dispatch(name: &str, job: &[u8], reply: &(dyn Fn(Vec<u8>) + Sync)) {
-    use {crate::study::Solid, fem_core::ShellModel};
+    use {crate::study::Solid, fem_core::{BeamModel, ShellModel}};
     match name {
         Solid::NAME => work::<Solid>(job, reply),
         ShellModel::NAME => work::<ShellModel>(job, reply),
+        BeamModel::NAME => work::<BeamModel>(job, reply),
         _ => {}
     }
 }
@@ -113,7 +114,7 @@ mod tests {
     #[test]
     fn dispatch_gives_the_same_answer_as_a_direct_solve() {
         use crate::study::{Analysis, Outcome, Solid, Update};
-        use fem_core::{Elastic, ElementType, Load, Mesh, Model, QuadMesh, Section, ShellLoad, ShellModel, ShellSolution};
+        use fem_core::{BeamLoad, BeamModel, BeamSolution, Elastic, ElementType, Load, Mesh, Model, Profile, QuadMesh, Section, ShellLoad, ShellModel, ShellSolution};
         let run = |name: &str, job: Vec<u8>| {
             let out = Mutex::new(Vec::new());
             dispatch(name, &job, &|m| out.lock().unwrap().push(m));
@@ -128,13 +129,23 @@ mod tests {
         let Ok(Update::Done(Ok(Outcome::Static(s)))) = postcard::from_bytes(&out[0]) else { panic!("沒有算完") };
         assert_eq!((out.len(), s.displacement, s.stress), (1, direct.displacement, direct.stress));
 
-        let mesh = QuadMesh { nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], quads: vec![[0, 1, 2, 3]] };
+        let mesh = QuadMesh { nodes: vec![[0.0; 3], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0]], quads: vec![[0, 1, 2, 3]], tris: Vec::new() };
         let mut shell = ShellModel::new(mesh, steel, Section { thickness: 0.1, middle: 0.0 });
         shell.fix([0, 3], &[0, 1, 2, 3, 4, 5]);
         shell.loads.push(ShellLoad::Pressure { element: 0, pressure: 1.0 });
         let direct = shell.solve().unwrap();
         let out = run(ShellModel::NAME, postcard::to_allocvec(&shell).unwrap());
         let answer: fem_core::Result<ShellSolution> = postcard::from_bytes(&out[0]).unwrap();
+        assert_eq!(answer.unwrap().displacement, direct.displacement);
+
+        let mut beam = BeamModel {
+            nodes: vec![[0.0; 3], [100.0, 0.0, 0.0]], lines: vec![[0, 1]], sections: vec![(Profile::Circ { r: 5.0 }, [0.0, 1.0, 0.0])],
+            material: steel, loads: vec![BeamLoad::Node { node: 1, force: [0.0, 0.0, 1.0], moment: [0.0; 3] }], fixed: Default::default(),
+        };
+        beam.fix([0], &[0, 1, 2, 3, 4, 5]);
+        let direct = beam.solve().unwrap();
+        let out = run(BeamModel::NAME, postcard::to_allocvec(&beam).unwrap());
+        let answer: fem_core::Result<BeamSolution> = postcard::from_bytes(&out[0]).unwrap();
         assert_eq!(answer.unwrap().displacement, direct.displacement);
         assert!(run("沒有這種計算", Vec::new()).is_empty());
     }

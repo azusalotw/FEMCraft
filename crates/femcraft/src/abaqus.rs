@@ -3,7 +3,8 @@
 use crate::files::Chosen;
 use crate::study::{Analysis, Element, Outcome, Study};
 use fem_abaqus::{Frame, Step};
-use fem_mesh::{HexMesh, ShellMesh};
+use fem_core::ElementType;
+use fem_mesh::{BeamMesh, HexMesh, ShellMesh};
 
 impl From<Analysis> for Step {
     fn from(a: Analysis) -> Self {
@@ -36,21 +37,24 @@ pub fn job_name(name: &str) -> String {
 }
 
 /// 目前模型的 .inp。沒有對應的網格時沒有內容。
-pub fn input(name: &str, study: &Study, solid: Option<&HexMesh>, shell: Option<&ShellMesh>) -> Result<Option<String>, String> {
+pub fn input(name: &str, study: &Study, solid: Option<&HexMesh>, shell: Option<&ShellMesh>, beam: Option<&BeamMesh>) -> Result<Option<String>, String> {
     let text = |e: fem_core::Error| e.to_string();
-    let written = match (study.element, solid, shell) {
-        (Element::Solid(element), Some(mesh), _) => {
-            fem_abaqus::solid(name, &study.model(mesh, element).map_err(text)?, &study.analysis().map_err(text)?.into())
-        }
-        (Element::S4R, _, Some(mesh)) => fem_abaqus::shell(name, &study.shell_model(mesh).map_err(|e| e.to_string())?),
-        _ => return Ok(None),
+    let written = if let Some(mesh) = solid {
+        let element = if let Element::Solid(element) = study.element { element } else { ElementType::C3D8 };
+        fem_abaqus::solid(name, &study.model(mesh, element).map_err(text)?, &study.analysis().map_err(text)?.into())
+    } else if let Some(mesh) = shell {
+        fem_abaqus::shell(name, &study.shell_model(mesh).map_err(|e| e.to_string())?)
+    } else if let Some(mesh) = beam {
+        fem_abaqus::beam(name, &study.beam_model(mesh).map_err(text)?)
+    } else {
+        return Ok(None);
     };
     written.map(Some).map_err(text)
 }
 
 /// 匯出後要怎麼用。動態分析的結果只在 .odb 裡，要另外轉檔。
 pub fn next_step(study: &Study, job: &str) -> String {
-    let explicit = matches!(study.element, Element::Solid(_)) && matches!(study.analysis(), Ok(Analysis::Explicit(_)));
+    let explicit = matches!(study.analysis(), Ok(Analysis::Explicit(_)));
     if explicit {
         format!("在 Abaqus 執行 abaqus job={job} double=both interactive，再用 odb_to_csv.py 把 .odb 轉成 .csv")
     } else {
@@ -104,7 +108,7 @@ mod tests {
     fn every_analysis_has_its_own_step() {
         let (mesh, mut study) = block();
         let has = |study: &Study, want: &str| {
-            let text = input("job", study, Some(&mesh), None).unwrap().unwrap();
+            let text = input("job", study, Some(&mesh), None, None).unwrap().unwrap();
             assert!(text.contains(want), "少了 {want}");
         };
         has(&study, "NLGEOM=NO\n*STATIC");
@@ -119,12 +123,30 @@ mod tests {
         assert!(next_step(&study, "job").contains("odb_to_csv.py"));
         study.element = Element::Solid(ElementType::C3D8);
         has(&study, "TYPE=C3D8,");
-        // 殼要用殼的網格。
-        study.element = Element::S4R;
-        assert_eq!(input("job", &study, Some(&mesh), None), Ok(None));
+        assert_eq!(input("job", &study, None, None, None), Ok(None));
         study.element = Element::Solid(ElementType::C3D8);
         study.e = -1.0;
-        assert!(input("job", &study, Some(&mesh), None).is_err());
+        assert!(input("job", &study, Some(&mesh), None, None).is_err());
+    }
+
+    /// 新元素各自寫成對應的 Abaqus 元素，不管先前選了什麼分析方式。
+    #[test]
+    fn new_elements_are_written_with_their_names() {
+        let solid = Solid::block([0.0; 3], [80.0, 10.0, 10.0]).unwrap();
+        let (solids, seeds) = ([&solid], fem_mesh::Seeds::size(10.0));
+        let mut study = Study { method: Method::Explicit, ..Study::default() };
+        study.element = Element::C3D10;
+        let mesh = fem_mesh::tet_mesh(&solids, &[0], true, true, &seeds).unwrap();
+        let text = input("job", &study, Some(&mesh), None, None).unwrap().unwrap();
+        assert!(text.contains("TYPE=C3D10,") && text.contains("*STATIC") && next_step(&study, "job").contains(".dat"));
+        study.element = Element::S3R;
+        let mesh = fem_mesh::tri_shell_mesh(&solids, &[(0, 0)], &seeds).unwrap();
+        assert!(input("job", &study, None, Some(&mesh), None).unwrap().unwrap().contains("TYPE=S3R,"));
+        study.element = Element::B31;
+        let mesh = fem_mesh::beam_mesh(&solids, &seeds).unwrap();
+        assert!(input("job", &study, None, None, Some(&mesh)).unwrap().unwrap().contains("SECTION=RECT"));
+        study.e = -1.0;
+        assert!(input("job", &study, None, None, Some(&mesh)).is_err());
     }
 
     /// 三種分析都留有反力與每個積分點的應力。

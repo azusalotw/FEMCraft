@@ -10,18 +10,8 @@ use fem_geom::CutPlane;
 const LINE: Color32 = Color32::from_rgb(20, 90, 200);
 
 impl App {
-    pub(super) fn partition_tools(&mut self, ui: &mut Ui) {
-        ui.horizontal_wrapped(|ui| {
-            self.mode(ui, "點切線", "在邊上加點。切網格時這裡一定會有節點，也可以拿來畫線或決定切割平面",
-                matches!(self.pick, Pick::Split(..)), Pick::Split(None, 0.5), "請在畫面上點一條邊");
-            self.mode(ui, "線切面", "在面的邊界上點兩個點，畫一條線把面分開。常用來限定載重的範圍，或分割殼面",
-                matches!(self.pick, Pick::Line(_)), Pick::Line(Vec::new()), "請點同一個面上的兩個點。需要新的點時，先用「點切線」");
-            let lines = self.lines().next().is_some();
-            ui.add_enabled_ui(lines, |ui| {
-                self.mode(ui, "沿線切體", "點一條畫在平面上的線，沿它垂直切開實體。要先用「線切面」畫線",
-                    self.pick == Pick::Along, Pick::Along, "請點一條藍色的線");
-            });
-        });
+    /// 點切線：調整選到的邊上，要加點的位置。
+    pub(super) fn split_edge_panel(&mut self, ui: &mut Ui) {
         let Pick::Split(Some((p, e)), at) = &mut self.pick else { return };
         let solid = &self.scene.parts[*p].solid;
         let length = solid.edge_length(*e);
@@ -34,7 +24,6 @@ impl App {
             }
             ui.weak(format!("全長 {}", (length * 1e4).round() / 1e4));
         });
-        // 分成兩行，選了邊之後側欄才不會變寬、讓模型在滑鼠下移動。
         ui.horizontal(|ui| {
             if ui.button("中點").clicked() {
                 *at = 0.5;
@@ -45,17 +34,6 @@ impl App {
         });
         if let Some(point) = add {
             self.cut(Cut::EdgePoint { point });
-        }
-    }
-
-    /// 切換點選模式的按鈕。
-    fn mode(&mut self, ui: &mut Ui, name: &str, help: &str, on: bool, pick: Pick, message: &str) {
-        if ui.selectable_label(on, name).on_hover_text(help).on_disabled_hover_text(help).clicked() {
-            self.pick = if on { Pick::Face } else { pick };
-            if !on {
-                self.show(View::Geometry);
-                self.message = message.into();
-            }
         }
     }
 
@@ -155,13 +133,13 @@ mod tests {
     }
 
     fn tools(app: App) -> Harness<'static, App> {
-        let mut h = panel([400.0, 300.0], |ui, a: &mut App| a.partition_tools(ui), app);
+        let mut h = panel([400.0, 300.0], |ui, a: &mut App| a.split_edge_panel(ui), app);
         h.run();
         h
     }
 
     #[test]
-    fn partition_tools_add_a_point_at_the_middle() {
+    fn split_edge_panel_adds_a_point_at_the_middle() {
         let mut app = beam();
         let edge = app.scene.edge_at([50.0, 0.0, 10.0]).unwrap();
         app.pick = Pick::Split(Some(edge), 0.2);
@@ -172,22 +150,6 @@ mod tests {
         click(&mut h, "加點");
         assert_eq!(h.state().scene.points().collect::<Vec<_>>(), [[50.0, 0.0, 10.0]]);
         assert!(h.query_by_label("加點").is_none());
-    }
-
-    #[test]
-    fn mode_buttons_switch_on_and_off() {
-        let mut h = tools(beam());
-        click(&mut h, "點切線");
-        assert!(h.state().pick == Pick::Split(None, 0.5) && h.state().message == "請在畫面上點一條邊");
-        click(&mut h, "線切面");
-        assert!(h.state().pick == Pick::Line(Vec::new()));
-        click(&mut h, "線切面");
-        assert!(h.state().pick == Pick::Face);
-        click(&mut h, "沿線切體");
-        assert!(h.state().pick == Pick::Face, "還沒有線");
-        let mut h = tools(marked());
-        click(&mut h, "沿線切體");
-        assert!(h.state().pick == Pick::Along);
     }
 
     #[test]

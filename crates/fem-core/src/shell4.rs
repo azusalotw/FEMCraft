@@ -25,14 +25,14 @@ const BENDING: f64 = 0.75;
 /// γ 的正規化：位移是 (1/4)²，由手冊的 CPS4R 懸臂樑定出，每一位數都相同；轉角是 (1/2)²，由斜板定出。
 const NORMAL: [f64; 2] = [1.0 / 16.0, 1.0 / 4.0];
 /// 麥田圈模式的剛度佔真實剛度的比例。
-const CROP_CIRCLE: f64 = 0.005;
+pub const CROP_CIRCLE: f64 = 0.005;
 /// 繞法線轉角的剛度，相對於 G·厚度·面積：平均值、沙漏模式、節點之間的其他差異。
 /// 最後一項只是讓方程式解得出來。
-const DRILLING: [f64; 3] = [0.1, 0.01, 1e-4];
+pub const DRILLING: [f64; 3] = [0.1, 0.01, 1e-4];
 /// 沙漏模式的形狀。
 const PATTERN: [f64; 4] = [1.0, -1.0, 1.0, -1.0];
 /// 橫向剪力修正係數。
-const SHEAR_FACTOR: f64 = 5.0 / 6.0;
+pub const SHEAR_FACTOR: f64 = 5.0 / 6.0;
 
 /// 節點的自然座標，順序和 Abaqus 相同；從正面（SPOS）看是逆時針。
 const CORNERS: [[f64; 2]; 4] = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]];
@@ -64,11 +64,11 @@ pub struct Frame {
     height: [f64; 4],
 }
 
-fn dot(a: P3, b: P3) -> f64 {
+pub fn dot(a: P3, b: P3) -> f64 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-fn cross(a: P3, b: P3) -> P3 {
+pub fn cross(a: P3, b: P3) -> P3 {
     [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
 
@@ -77,18 +77,42 @@ fn unit(a: P3) -> Option<P3> {
     (len.is_finite() && len > 0.0).then(|| a.map(|c| c / len))
 }
 
-fn sub(a: P3, b: P3) -> P3 {
+pub fn sub(a: P3, b: P3) -> P3 {
     std::array::from_fn(|i| a[i] - b[i])
+}
+
+/// 殼的局部座標：1、2 方向與單位法線。1 是全域 X 在面上的投影；X 幾乎垂直於面時改用 Z（和 Abaqus 相同）。
+pub fn directions(normal: P3) -> Option<[P3; 3]> {
+    let n = unit(normal)?;
+    let along = |a: P3| -> P3 { std::array::from_fn(|i| a[i] - dot(a, n) * n[i]) };
+    // 0.1 度以內算垂直。
+    let e1 = if n[0].abs() < 0.1f64.to_radians().cos() { along([1.0, 0.0, 0.0]) } else { along([0.0, 0.0, 1.0]) };
+    let e1 = unit(e1)?;
+    Some([e1, cross(n, e1), n])
+}
+
+impl Section {
+    /// 單位面積的內力：軸力、彎矩、橫向剪力。`e` 依序是中面應變、曲率、橫向剪應變，`thin` 是橫向剪力剛度的折減。
+    pub fn resultant(&self, material: &Elastic, thin: f64, e: [f64; 8]) -> [f64; 8] {
+        let h = self.thickness;
+        let n = material.plane_stress([e[0], e[1], e[2]]).map(|s| s * h);
+        let m = material.plane_stress([e[3], e[4], e[5]]).map(|s| s * h * h * h / 12.0);
+        let q = SHEAR_FACTOR * thin * material.shear() * h;
+        [n[0], n[1], n[2], m[0], m[1], m[2], q * e[6], q * e[7]]
+    }
+
+    /// 背面（SNEG）與正面（SPOS）的應力 11、22、12。
+    pub fn stresses(&self, material: &Elastic, e: &[f64; 8]) -> [[f64; 3]; 2] {
+        [-0.5, 0.5].map(|side| {
+            let z = side * self.thickness;
+            material.plane_stress([e[0] + z * e[3], e[1] + z * e[4], e[2] + z * e[5]])
+        })
+    }
 }
 
 impl Frame {
     fn new(x: &[P3; 4]) -> Option<Self> {
-        let n = unit(cross(sub(x[2], x[0]), sub(x[3], x[1])))?;
-        let along = |a: P3| -> P3 { std::array::from_fn(|i| a[i] - dot(a, n) * n[i]) };
-        // 0.1 度以內算垂直。
-        let e1 = if n[0].abs() < 0.1f64.to_radians().cos() { along([1.0, 0.0, 0.0]) } else { along([0.0, 0.0, 1.0]) };
-        let e1 = unit(e1)?;
-        let e2 = cross(n, e1);
+        let [e1, e2, n] = directions(cross(sub(x[2], x[0]), sub(x[3], x[1])))?;
         let centre: P3 = std::array::from_fn(|a| x.iter().map(|p| p[a]).sum::<f64>() / 4.0);
         let local = x.map(|p| sub(p, centre));
         Some(Self { axes: [e1, e2, n], flat: local.map(|p| [dot(p, e1), dot(p, e2)]), height: local.map(|p| dot(p, n)) })
@@ -266,19 +290,10 @@ impl Shell4 {
         })
     }
 
-    /// 單位面積的內力：軸力、彎矩、橫向剪力。
-    fn resultant(&self, material: &Elastic, e: [f64; 8]) -> [f64; 8] {
-        let h = self.section.thickness;
-        let n = material.plane_stress([e[0], e[1], e[2]]).map(|s| s * h);
-        let m = material.plane_stress([e[3], e[4], e[5]]).map(|s| s * h * h * h / 12.0);
-        let q = SHEAR_FACTOR * self.thin * material.shear() * h;
-        [n[0], n[1], n[2], m[0], m[1], m[2], q * e[6], q * e[7]]
-    }
-
     pub fn stiffness(&self, material: &Elastic) -> Stiffness {
         let mut k = [[0.0; 24]; 24];
         for j in 0..24 {
-            let s = self.resultant(material, self.centre.map(|row| row[j]));
+            let s = self.section.resultant(material, self.thin, self.centre.map(|row| row[j]));
             for (i, row) in k.iter_mut().enumerate() {
                 row[j] += self.area * (0..8).map(|r| self.centre[r][i] * s[r]).sum::<f64>();
             }
@@ -293,11 +308,7 @@ impl Shell4 {
 
     /// 中心在背面（SNEG）與正面（SPOS）的應力 11、22、12，局部座標。
     pub fn stresses(&self, material: &Elastic, u: &[f64; 24]) -> [[f64; 3]; 2] {
-        let e = apply(&self.centre, u);
-        [-0.5, 0.5].map(|side| {
-            let z = side * self.section.thickness;
-            material.plane_stress([e[0] + z * e[3], e[1] + z * e[4], e[2] + z * e[5]])
-        })
+        self.section.stresses(material, &apply(&self.centre, u))
     }
 
     /// 人工剛度（沙漏與繞法線轉角）吸收的能量。
@@ -364,6 +375,21 @@ mod tests {
         close(&upright.axes[0], &[0.0, 0.0, 1.0], 1e-15);
         close(&upright.axes[2], &[1.0, 0.0, 0.0], 1e-15);
         assert!(Frame::new(&[[1.0; 3]; 4]).is_none(), "四點重合");
+    }
+
+    #[test]
+    fn directions_are_orthonormal() {
+        let d = directions([1.0, 2.0, -2.0]).unwrap();
+        close(&d[2], &[1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0], 1e-15);
+        assert!(dot(d[0], d[2]).abs() < 1e-15 && (dot(cross(d[0], d[1]), d[2]) - 1.0).abs() < 1e-15 && d[0][0] > 0.0);
+        assert_eq!(directions([0.0; 3]), None);
+    }
+
+    #[test]
+    fn section_stresses_add_bending() {
+        let [back, front] = SECTION.stresses(&material(), &[0.01, 0.0, 0.0, 0.02, 0.0, 0.0, 0.0, 0.0]);
+        close(&back, &material().plane_stress([0.005, 0.0, 0.0]), 1e-12);
+        close(&front, &material().plane_stress([0.015, 0.0, 0.0]), 1e-12);
     }
 
     /// 剛體運動換到局部座標後，投影點的位移要符合剛性連接。
@@ -527,7 +553,7 @@ mod tests {
     fn resultant_matches_hand_calculation() {
         let el = element(&FLAT);
         let c = 200.0 / 0.9375;
-        let one = |i: usize| el.resultant(&material(), std::array::from_fn(|j| f64::from(i == j)));
+        let one = |i: usize| el.section.resultant(&material(), el.thin, std::array::from_fn(|j| f64::from(i == j)));
         close(&one(0), &[0.5 * c, 0.125 * c, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-12);
         close(&one(2), &[0.0, 0.0, 40.0, 0.0, 0.0, 0.0, 0.0, 0.0], 1e-12);
         let inertia = 0.125 / 12.0;
@@ -569,7 +595,7 @@ mod tests {
         let k = el.stiffness(&material());
         let total: f64 = 0.5 * (0..24).map(|r| u[r] * (0..24).map(|c| k[r][c] * u[c]).sum::<f64>()).sum::<f64>();
         let e = apply(&el.centre, &u);
-        let real: f64 = 0.5 * el.area * e.iter().zip(el.resultant(&material(), e)).map(|(e, s)| e * s).sum::<f64>();
+        let real: f64 = 0.5 * el.area * e.iter().zip(el.section.resultant(&material(), el.thin, e)).map(|(e, s)| e * s).sum::<f64>();
         let butterfly = 0.5 * material().shear() * el.butterfly.1 * value(&el.butterfly.0, &u).powi(2);
         let artificial = el.artificial_energy(&material(), &u);
         assert!(artificial > 0.0 && (artificial + real + butterfly - total).abs() < 1e-10 * total);
@@ -632,7 +658,7 @@ mod tests {
         let steel = Elastic::new(200.0, 0.25).unwrap();
         let t = 0.002;
         let el = boxed(Section { thickness: t, middle: 0.0 });
-        let q = el.resultant(&steel, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])[6];
+        let q = el.section.resultant(&steel, el.thin, [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0])[6];
         let want = 5.0 / 6.0 * 80.0 * t / (1.0 + 0.25e-4 * 8.0 / (t * t));
         assert!((q / want - 1.0).abs() < 1e-12);
     }

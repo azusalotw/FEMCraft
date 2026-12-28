@@ -1,26 +1,51 @@
-//! 殼的線性靜力分析，每個節點 6 個自由度。
+//! 殼（S4R 與 S3R）的線性靜力分析，每個節點 6 個自由度。
 
-use crate::{Elastic, Error, P3, Result, Voigt, shell4::{HOURGLASS, Shell4}, system};
-use faer::{Mat, sparse::Triplet};
+use crate::{Elastic, Error, P3, Result, Voigt, shell3::Shell3, shell4::{HOURGLASS, Shell4, cross, sub}, system::{self, Six}};
 use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 pub use crate::shell4::Section;
 
-/// 四邊形網格。節點順序決定法線（右手定則），法線指向正面（SPOS）。
+/// 四邊形與三角形的網格，元素編號先四邊形再三角形。節點順序決定法線（右手定則），法線指向正面（SPOS）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct QuadMesh {
     pub nodes: Vec<P3>,
     pub quads: Vec<[usize; 4]>,
+    pub tris: Vec<[usize; 3]>,
 }
 
 impl QuadMesh {
-    pub fn corners(&self, element: usize) -> [P3; 4] {
-        self.quads[element].map(|i| self.nodes[i])
+    /// 元素數量。
+    pub fn count(&self) -> usize {
+        self.quads.len() + self.tris.len()
+    }
+
+    /// 元素的節點，4 個或 3 個。
+    pub fn element(&self, element: usize) -> &[usize] {
+        match element.checked_sub(self.quads.len()) {
+            None => &self.quads[element],
+            Some(t) => &self.tris[t],
+        }
+    }
+
+    pub fn corners(&self, element: usize) -> Vec<P3> {
+        self.element(element).iter().map(|&i| self.nodes[i]).collect()
+    }
+
+    /// 每個節點分到的 (有方向的面積, 面積)。
+    pub fn weights(&self, element: usize) -> Vec<(P3, f64)> {
+        match self.corners(element)[..] {
+            [a, b, c] => {
+                let sixth = cross(sub(b, a), sub(c, a)).map(|c| c / 6.0);
+                vec![(sixth, sixth.iter().map(|c| c * c).sum::<f64>().sqrt()); 3]
+            }
+            [a, b, c, d] => system::quad_weights(&[a, b, c, d]).to_vec(),
+            _ => Vec::new(),
+        }
     }
 
     pub fn area(&self, element: usize) -> f64 {
-        system::quad_weights(&self.corners(element)).iter().map(|w| w.1).sum()
+        self.weights(element).iter().map(|w| w.1).sum()
     }
 
     pub fn nodes_where(&self, keep: impl Fn(P3) -> bool) -> Vec<usize> {
@@ -60,9 +85,9 @@ pub struct ShellSolution {
     /// 有拘束的節點才有非零反力；前三個是力，後三個是力矩。
     pub reaction: Vec<[f64; 6]>,
     /// 每個元素中心在背面（SNEG）與正面（SPOS）的應力，分量是元素局部座標。
-    /// 元素中心就是 S4R 的積分點，可以直接和 Abaqus 的積分點應力比較。
+    /// 元素中心就是 S4R 與 S3R 的積分點，可以直接和 Abaqus 的積分點應力比較。
     pub stress: Vec<[Voigt; 2]>,
-    /// 每個元素四個角的應力，同一節點上方向相近的元素取平均。
+    /// 每個元素四個角的應力，三角形的第四個和第三個相同。同一節點上方向相近的元素取平均。
     /// 折角兩側的局部座標不同，不能平均，所以不是以節點儲存。
     pub corner_stress: Vec<[[Voigt; 2]; 4]>,
     pub strain_energy: f64,
@@ -70,10 +95,46 @@ pub struct ShellSolution {
     pub artificial_energy: f64,
 }
 
+/// 四邊形或三角形的元素。
+enum Element {
+    Quad(Box<Shell4>),
+    Tri(Box<Shell3>),
+}
+
+impl Element {
+    fn stiffness(&self, material: &Elastic) -> Vec<f64> {
+        match self {
+            Self::Quad(q) => q.stiffness(material).concat(),
+            Self::Tri(t) => t.stiffness(material),
+        }
+    }
+
+    fn stresses(&self, material: &Elastic, u: &[f64]) -> [[f64; 3]; 2] {
+        match self {
+            Self::Quad(q) => q.stresses(material, &std::array::from_fn(|i| u[i])),
+            Self::Tri(t) => t.stresses(material, u),
+        }
+    }
+
+    fn artificial_energy(&self, material: &Elastic, u: &[f64]) -> f64 {
+        match self {
+            Self::Quad(q) => q.artificial_energy(material, &std::array::from_fn(|i| u[i])),
+            Self::Tri(t) => t.artificial_energy(material, u),
+        }
+    }
+
+    fn axes(&self) -> [P3; 3] {
+        match self {
+            Self::Quad(q) => q.frame.axes,
+            Self::Tri(t) => t.axes,
+        }
+    }
+}
+
 impl ShellModel {
     /// 全部元素用同一個截面；要不同時再改 `sections`。
     pub fn new(mesh: QuadMesh, material: Elastic, section: Section) -> Self {
-        let sections = vec![section; mesh.quads.len()];
+        let sections = vec![section; mesh.count()];
         Self { mesh, material, sections, hourglass: HOURGLASS, loads: Vec::new(), fixed: BTreeMap::new() }
     }
 
@@ -86,66 +147,23 @@ impl ShellModel {
 
     pub fn solve(&self) -> Result<ShellSolution> {
         let usable = |s: &Section| s.thickness.is_finite() && s.thickness > 0.0 && s.middle.is_finite();
-        if self.sections.len() != self.mesh.quads.len() || !self.sections.iter().all(usable) {
+        if self.sections.len() != self.mesh.count() || !self.sections.iter().all(usable) {
             return Err(Error::Thickness);
         }
         let n = self.mesh.nodes.len();
         self.check_nodes(n)?;
 
-        // 未知數編號；不屬於任何元素的節點沒有剛度，不放進方程式。
-        let mut used = vec![false; n];
-        self.mesh.quads.iter().flatten().for_each(|&i| used[i] = true);
-        let mut u = vec![[0.0; 6]; n];
-        for (&(i, d), &v) in &self.fixed {
-            u[i][d] = v;
-        }
-        let mut unknown = vec![[None; 6]; n];
-        let mut count = 0;
-        for i in (0..n).filter(|&i| used[i]) {
-            for d in 0..6 {
-                if !self.fixed.contains_key(&(i, d)) {
-                    unknown[i][d] = Some(count);
-                    count += 1;
-                }
-            }
-        }
-
-        let applied = self.load_vector();
-        let mut rhs = Mat::<f64>::zeros(count, 1);
-        for (row, f) in unknown.as_flattened().iter().zip(applied.as_flattened()) {
-            if let Some(row) = *row {
-                rhs[(row, 0)] = *f;
-            }
-        }
-        let mut triplets = Vec::with_capacity(300 * self.mesh.quads.len());
-        for (e, quad) in self.mesh.quads.iter().enumerate() {
-            let k = self.element(e)?.stiffness(&self.material);
-            for r in 0..24 {
-                let Some(row) = unknown[quad[r / 6]][r % 6] else { continue };
-                for c in 0..24 {
-                    let (node, d) = (quad[c / 6], c % 6);
-                    match unknown[node][d] {
-                        None => rhs[(row, 0)] -= k[r][c] * u[node][d],
-                        // 對稱，只存下三角。
-                        Some(col) if row >= col => triplets.push(Triplet::new(row, col, k[r][c])),
-                        Some(_) => {}
-                    }
-                }
-            }
-        }
-        if count > 0 {
-            let x = system::solve(count, triplets, &rhs)?;
-            for (u, row) in u.as_flattened_mut().iter_mut().zip(unknown.as_flattened()) {
-                if let Some(row) = *row {
-                    *u = x[(row, 0)];
-                }
-            }
-        }
-        self.recover(&u, &applied)
+        let elements: Vec<&[usize]> = (0..self.mesh.count()).map(|e| self.mesh.element(e)).collect();
+        let answer = Six { fixed: &self.fixed, applied: self.load_vector() }.solve(&elements, |e| Ok(self.element(e)?.stiffness(&self.material)))?;
+        self.recover(answer)
     }
 
-    fn element(&self, e: usize) -> Result<Shell4> {
-        Shell4::new(&self.mesh.corners(e), self.sections[e], self.hourglass).ok_or(Error::Distorted(e))
+    fn element(&self, e: usize) -> Result<Element> {
+        match self.mesh.corners(e)[..] {
+            [a, b, c] => Shell3::new(&[a, b, c], self.sections[e]).map(|s| Element::Tri(Box::new(s))),
+            [a, b, c, d] => Shell4::new(&[a, b, c, d], self.sections[e], self.hourglass).map(|s| Element::Quad(Box::new(s))),
+            _ => None,
+        }.ok_or(Error::Distorted(e))
     }
 
     fn check_nodes(&self, n: usize) -> Result<()> {
@@ -154,7 +172,7 @@ impl ShellModel {
             ShellLoad::Edge { nodes, .. } => nodes.to_vec(),
             _ => Vec::new(),
         });
-        let mut all = self.mesh.quads.iter().flatten().copied().chain(self.fixed.keys().map(|k| k.0)).chain(loaded);
+        let mut all = self.mesh.quads.iter().flatten().chain(self.mesh.tris.iter().flatten()).copied().chain(self.fixed.keys().map(|k| k.0)).chain(loaded);
         all.find(|&i| i >= n).map_or(Ok(()), |i| Err(Error::NoNode(i)))
     }
 
@@ -177,12 +195,12 @@ impl ShellModel {
                     moments.push((node, moment));
                 }
                 ShellLoad::Pressure { element, pressure } => {
-                    for (&i, (area, _)) in self.mesh.quads[element].iter().zip(system::quad_weights(&self.mesh.corners(element))) {
+                    for (&i, (area, _)) in self.mesh.element(element).iter().zip(self.mesh.weights(element)) {
                         add(i, area.map(|c| -pressure * c));
                     }
                 }
                 ShellLoad::Traction { element, traction } => {
-                    for (&i, (_, w)) in self.mesh.quads[element].iter().zip(system::quad_weights(&self.mesh.corners(element))) {
+                    for (&i, (_, w)) in self.mesh.element(element).iter().zip(self.mesh.weights(element)) {
                         add(i, traction.map(|c| c * w));
                     }
                 }
@@ -199,33 +217,24 @@ impl ShellModel {
         f
     }
 
-    fn recover(&self, u: &[[f64; 6]], applied: &[[f64; 6]]) -> Result<ShellSolution> {
-        let n = u.len();
-        let mut internal = vec![[0.0; 6]; n];
+    fn recover(&self, answer: system::Answer) -> Result<ShellSolution> {
+        let u = &answer.u;
         let (mut stress, mut axes) = (Vec::new(), Vec::new());
         let mut artificial_energy = 0.0;
-        for (e, quad) in self.mesh.quads.iter().enumerate() {
+        for e in 0..self.mesh.count() {
             let el = self.element(e)?;
-            let mine: [f64; 24] = std::array::from_fn(|r| u[quad[r / 6]][r % 6]);
-            for (r, row) in el.stiffness(&self.material).iter().enumerate() {
-                internal[quad[r / 6]][r % 6] += row.iter().zip(&mine).map(|(k, u)| k * u).sum::<f64>();
-            }
+            let mine = system::gather(u, self.mesh.element(e));
             stress.push(el.stresses(&self.material, &mine).map(|[s11, s22, s12]| [s11, s22, 0.0, s12, 0.0, 0.0]));
             artificial_energy += el.artificial_energy(&self.material, &mine);
-            axes.push(el.frame.axes);
+            axes.push(el.axes());
         }
-        let mut reaction = vec![[0.0; 6]; n];
-        for &(i, d) in self.fixed.keys() {
-            reaction[i][d] = internal[i][d] - applied[i][d];
-        }
-        let strain_energy = 0.5 * internal.as_flattened().iter().zip(u.as_flattened()).map(|(f, u)| f * u).sum::<f64>();
         Ok(ShellSolution {
             displacement: u.iter().map(|v| [v[0], v[1], v[2]]).collect(),
             rotation: u.iter().map(|v| [v[3], v[4], v[5]]).collect(),
-            reaction,
+            reaction: answer.reaction,
             corner_stress: self.average(&stress, &axes),
             stress,
-            strain_energy,
+            strain_energy: answer.strain_energy,
             artificial_energy,
         })
     }
@@ -234,12 +243,14 @@ impl ShellModel {
     /// 厚度改變的地方應力本來就不連續，平均會把較高的一側蓋掉。
     fn average(&self, stress: &[[Voigt; 2]], axes: &[[P3; 3]]) -> Vec<[[Voigt; 2]; 4]> {
         let mut around = vec![Vec::new(); self.mesh.nodes.len()];
-        for (e, quad) in self.mesh.quads.iter().enumerate() {
-            quad.iter().for_each(|&i| around[i].push(e));
+        for e in 0..self.mesh.count() {
+            self.mesh.element(e).iter().for_each(|&i| around[i].push(e));
         }
         let limit = 30f64.to_radians().cos();
         let close = |a: usize, b: usize| [0, 2].iter().all(|&k| (0..3).map(|i| axes[a][k][i] * axes[b][k][i]).sum::<f64>() >= limit);
-        self.mesh.quads.iter().enumerate().map(|(e, quad)| quad.map(|node| {
+        (0..self.mesh.count()).map(|e| [0, 1, 2, 3].map(|corner| {
+            let nodes = self.mesh.element(e);
+            let node = nodes[corner.min(nodes.len() - 1)];
             let same: Vec<usize> = around[node].iter().copied().filter(|&o| close(e, o) && self.sections[e] == self.sections[o]).collect();
             std::array::from_fn(|side| std::array::from_fn(|r| {
                 same.iter().map(|&o| stress[o][side][r]).sum::<f64>() / same.len() as f64
@@ -255,7 +266,7 @@ mod tests {
     /// 4×1 的板，切成兩個正面朝上的元素。E = 100，ν = 0，厚度 0.5。
     fn plate() -> ShellModel {
         let nodes = (0..2).flat_map(|j| (0..3).map(move |i| [2.0 * f64::from(i), f64::from(j), 0.0])).collect();
-        let mesh = QuadMesh { nodes, quads: vec![[0, 1, 4, 3], [1, 2, 5, 4]] };
+        let mesh = QuadMesh { nodes, quads: vec![[0, 1, 4, 3], [1, 2, 5, 4]], tris: Vec::new() };
         ShellModel::new(mesh, Elastic::new(100.0, 0.0).unwrap(), Section { thickness: 0.5, middle: 0.0 })
     }
 
@@ -266,6 +277,48 @@ mod tests {
 
     fn close(got: &[f64], want: &[f64]) {
         assert!(got.len() == want.len() && got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "得到 {got:?}，應為 {want:?}");
+    }
+
+    /// 同一塊板，右半改成兩個三角形。
+    fn mixed() -> ShellModel {
+        let mut m = plate();
+        let [a, b, c, d] = m.mesh.quads.pop().unwrap();
+        m.mesh.tris = vec![[a, b, c], [a, c, d]];
+        m.sections = vec![m.sections[0]; 3];
+        m
+    }
+
+    #[test]
+    fn elements_count_quads_before_triangles() {
+        let m = mixed().mesh;
+        assert_eq!((m.count(), m.element(0), m.element(2)), (3, &[0, 1, 4, 3][..], &[1, 5, 4][..]));
+        assert_eq!(m.corners(1).len(), 3);
+        assert!((0..3).zip([2.0, 1.0, 1.0]).all(|(e, want)| (m.area(e) - want).abs() < 1e-12));
+        assert!(m.weights(2).iter().all(|w| (w.0[2] - 1.0 / 3.0).abs() < 1e-12));
+    }
+
+    /// 四邊形和三角形混用時，均勻拉伸與純彎曲都精確。
+    #[test]
+    fn quads_and_triangles_work_together() {
+        let mut m = mixed();
+        m.fix(m.mesh.nodes_where(|x| x[0] == 0.0), &[0, 1, 2, 3, 4, 5]);
+        m.loads.push(ShellLoad::Edge { nodes: [2, 5], traction: [5.0, 0.0, 0.0] });
+        let s = m.solve().unwrap();
+        // 應力 5 / 0.5 = 10，伸長 10 / 100 × 4。
+        assert!((s.displacement[2][0] - 0.4).abs() < 1e-9 && s.stress.len() == 3);
+        for e in 0..3 {
+            assert!(s.stress[e].iter().all(|v| (v[0] - 10.0).abs() < 1e-9));
+            assert_eq!(s.corner_stress[e][3], if e == 0 { s.corner_stress[e][3] } else { s.corner_stress[e][2] });
+        }
+        assert!(s.artificial_energy < 1e-12 * s.strain_energy);
+        let el = [0, 1].map(|e| m.element(e).unwrap());
+        assert_eq!([el[0].stiffness(&m.material).len(), el[1].stiffness(&m.material).len()], [24 * 24, 18 * 18]);
+        assert_eq!(el[0].axes(), el[1].axes());
+        for (e, el) in el.iter().enumerate() {
+            let u: Vec<f64> = m.mesh.corners(e).iter().flat_map(|x| [0.1 * x[0], 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
+            assert!((el.stresses(&m.material, &u)[1][0] - 10.0).abs() < 1e-12);
+            assert!(el.artificial_energy(&m.material, &u) < 1e-20);
+        }
     }
 
     #[test]
@@ -333,7 +386,7 @@ mod tests {
     #[test]
     fn element_names_the_distorted_one() {
         let mut m = plate();
-        assert!((m.element(1).unwrap().frame.axes[2][2] - 1.0).abs() < 1e-12);
+        assert!((m.element(1).unwrap().axes()[2][2] - 1.0).abs() < 1e-12);
         m.mesh.quads[1] = [1, 2, 4, 5];
         assert_eq!(m.element(1).err(), Some(Error::Distorted(1)));
     }
@@ -372,12 +425,11 @@ mod tests {
         let mut m = plate();
         m.fix([0, 3], &[0]);
         let u: Vec<[f64; 6]> = m.mesh.nodes.iter().map(|p| [0.01 * p[0], 0.0, 0.0, 0.0, 0.0, 0.0]).collect();
-        let s = m.recover(&u, &[[0.0; 6]; 6]).unwrap();
+        let s = m.recover(system::Answer { u, reaction: vec![[7.0; 6]; 6], strain_energy: 3.0 }).unwrap();
         close(&s.displacement[2], &[0.04, 0.0, 0.0]);
         assert!(s.rotation.iter().flatten().all(|&r| r == 0.0));
         s.corner_stress.iter().flatten().flatten().for_each(|v| close(v, &[1.0, 0.0, 0.0, 0.0, 0.0, 0.0]));
-        close(&[s.reaction[0][0], s.reaction[3][0], s.reaction[2][0]], &[-0.25, -0.25, 0.0]);
-        close(&[s.strain_energy, s.artificial_energy], &[0.5 * 0.01 * 2.0, 0.0]);
+        close(&[s.reaction[5][5], s.strain_energy, s.artificial_energy], &[7.0, 3.0, 0.0]);
     }
 
     #[test]

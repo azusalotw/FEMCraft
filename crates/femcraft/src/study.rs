@@ -52,7 +52,60 @@ impl Kind {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Element {
     Solid(ElementType),
+    C3D10,
+    C3D4,
     S4R,
+    S3R,
+    B31,
+}
+
+impl Element {
+    /// 全部的元素，測試用。
+    #[cfg(test)]
+    pub const ALL: [Self; 7] = [Self::Solid(ElementType::C3D8R), Self::Solid(ElementType::C3D8), Self::C3D10, Self::C3D4, Self::S4R, Self::S3R, Self::B31];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Solid(ElementType::C3D8R { .. }) => "C3D8R",
+            Self::Solid(ElementType::C3D8) => "C3D8",
+            Self::C3D10 => "C3D10",
+            Self::C3D4 => "C3D4",
+            Self::S4R => "S4R",
+            Self::S3R => "S3R",
+            Self::B31 => "B31",
+        }
+    }
+
+    /// 給選單的一句說明。
+    pub fn about(self) -> &'static str {
+        match self {
+            Self::Solid(ElementType::C3D8R { .. }) => "六面體，減積分。較快，彎曲時不會過硬；太粗會有沙漏變形",
+            Self::Solid(ElementType::C3D8) => "六面體，全積分。沒有沙漏；厚度方向元素太少時，彎曲會過硬",
+            Self::C3D10 => "四面體，10 個節點。形狀複雜的零件不必切割，結果準確",
+            Self::C3D4 => "四面體，4 個節點。不必切割，但是過硬，只適合粗略估計",
+            Self::S4R => "四邊形殼。用面加厚度代表薄件",
+            Self::S3R => "三角形殼。面可以有孔、可以是任何形狀；要切得比 S4R 細",
+            Self::B31 => "樑。用一條線代表細長的桿件，斷面自動量出來",
+        }
+    }
+
+    pub fn is_tet(self) -> bool {
+        matches!(self, Self::C3D10 | Self::C3D4)
+    }
+
+    pub fn is_shell(self) -> bool {
+        matches!(self, Self::S4R | Self::S3R)
+    }
+
+    /// 節點有轉角的元素。
+    pub fn turns(self) -> bool {
+        self.is_shell() || self == Self::B31
+    }
+
+    /// 只能做線性靜力分析。
+    pub fn linear_only(self) -> bool {
+        !matches!(self, Self::Solid(_))
+    }
 }
 
 impl Condition {
@@ -110,7 +163,12 @@ impl Default for Study {
 impl Study {
     /// 靜力分析要不要一段一段加載重並反覆修正。
     pub fn iterates(&self) -> bool {
-        self.nonlinear.active() || self.contact.on
+        !self.element.linear_only() && (self.nonlinear.active() || self.contact.on)
+    }
+
+    /// 零件之間用接觸，不是黏在一起。
+    pub fn touching(&self) -> bool {
+        !self.element.linear_only() && self.contact.on
     }
 
     /// 有面被指定要移動。
@@ -120,16 +178,16 @@ impl Study {
 
     /// 有零件一開始就在動。
     pub fn moving(&self) -> bool {
-        self.method == Method::Explicit && self.conditions.iter().any(|c| matches!(c.kind, Kind::Velocity(v) if v != [0.0; 3]))
+        !self.element.linear_only() && self.method == Method::Explicit && self.conditions.iter().any(|c| matches!(c.kind, Kind::Velocity(v) if v != [0.0; 3]))
     }
 
     /// 開始分析之前還缺什麼。零件一開始就在動時，不需要固定或載重。
     pub fn missing(&self) -> Option<&'static str> {
         let supports = |c: &Condition| c.kind.is_support();
         let loads = |c: &Condition| c.kind.is_load();
-        if self.method == Method::Explicit && self.element != Element::S4R && self.moves() {
+        if self.method == Method::Explicit && !self.element.linear_only() && self.moves() {
             Some("動態分析還不能指定位移，請刪掉它，或改用靜力")
-        } else if self.moving() && self.element != Element::S4R {
+        } else if self.moving() {
             None
         } else if !self.conditions.iter().any(supports) {
             Some("還沒設定固定的面")
@@ -142,6 +200,9 @@ impl Study {
 
     /// 實體模型要用哪一種求解器。
     pub fn analysis(&self) -> Result<Analysis> {
+        if self.element.linear_only() {
+            return Ok(Analysis::Linear);
+        }
         Ok(match self.method {
             Method::Explicit => Analysis::Explicit(self.dynamic.settings()),
             Method::Static if self.iterates() => Analysis::Nonlinear(self.nonlinear.settings()?),
@@ -149,7 +210,7 @@ impl Study {
         })
     }
 
-    /// 實體模型。
+    /// 實體模型。四面體的網格不看 `element`。
     pub fn model(&self, mesh: &HexMesh, element: ElementType) -> Result<Model> {
         // Abaqus/Explicit 的沙漏係數和 Abaqus/Standard 不同。
         let element = match (element, self.method) {
@@ -157,7 +218,7 @@ impl Study {
             _ => element,
         };
         let mut m = Model::new(mesh.mesh.clone(), Elastic::new(self.e, self.nu)?, element);
-        if self.contact.on {
+        if self.touching() {
             m.contact = Some(fem_core::Contact { bodies: mesh.element_bodies(), friction: self.contact.friction });
         }
         if self.moving() {
@@ -326,6 +387,54 @@ mod tests {
         assert_eq!(text(Kind::Pressure(2.5)), "壓力 2.5 MPa（2 個面）");
         assert_eq!(text(Kind::Force([1.0, 0.0, -3.0])), "合力 (1, 0, -3) N（2 個面）");
         assert_eq!(text(Kind::Velocity([0.0, 0.0, -3.0])), "初速度 (0, 0, -3) m/s（整個零件）");
+    }
+
+    #[test]
+    fn elements_have_names_and_limits() {
+        assert_eq!(Element::ALL.map(Element::name), ["C3D8R", "C3D8", "C3D10", "C3D4", "S4R", "S3R", "B31"]);
+        assert_eq!(Element::ALL.map(Element::is_tet), [false, false, true, true, false, false, false]);
+        assert_eq!(Element::ALL.map(Element::is_shell), [false, false, false, false, true, true, false]);
+        assert_eq!(Element::ALL.map(Element::turns), [false, false, false, false, true, true, true]);
+        assert_eq!(Element::ALL.map(Element::linear_only), [false, false, true, true, true, true, true]);
+        let mut about = Element::ALL.map(Element::about).to_vec();
+        about.sort_unstable();
+        about.dedup();
+        assert_eq!(about.len(), 7);
+    }
+
+    /// 先設好的動態、非線性、接觸，換成只能線性靜力的元素後都不能有作用。
+    #[test]
+    fn linear_elements_ignore_the_other_settings() {
+        let mut s = Study { conditions: vec![velocity([1.0; 3])], method: Method::Explicit, contact: Contact { on: true, friction: 0.1 }, ..Default::default() };
+        s.nonlinear.large = true;
+        assert!(s.moving() && s.touching() && s.iterates());
+        for element in Element::ALL.into_iter().filter(|e| e.linear_only()) {
+            s.element = element;
+            assert!(!s.moving() && !s.touching() && !s.iterates() && matches!(s.analysis(), Ok(Analysis::Linear)));
+        }
+    }
+
+    /// 條件從幾何面轉到四面體網格，合力和反力要平衡。
+    #[test]
+    fn model_works_with_tetrahedra() {
+        let solid = Solid::block([0.0; 3], [20.0, 10.0, 10.0]).unwrap();
+        for quadratic in [false, true] {
+            let mesh = fem_mesh::tet_mesh(&[&solid], &[0], true, quadratic, &fem_mesh::Seeds::size(5.0)).unwrap();
+            let end = |x: f64| (0, (0..6).find(|&f| mesh.face_nodes(0, f).iter().all(|&n| (mesh.mesh.nodes[n][0] - x).abs() < 1e-9)).unwrap());
+            let study = Study {
+                element: if quadratic { Element::C3D10 } else { Element::C3D4 },
+                conditions: vec![
+                    Condition { kind: Kind::Fix([true; 3]), faces: vec![end(0.0)] },
+                    Condition { kind: Kind::Pressure(2.0), faces: vec![end(20.0)] },
+                    Condition { kind: Kind::Force([0.0, 30.0, 0.0]), faces: vec![end(20.0)] },
+                ],
+                ..Default::default()
+            };
+            let s = study.model(&mesh, ElementType::C3D8).unwrap().solve().unwrap();
+            for (a, want) in [200.0, -30.0, 0.0].into_iter().enumerate() {
+                assert!((s.reaction.iter().map(|r| r[a]).sum::<f64>() - want).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

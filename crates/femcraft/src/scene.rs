@@ -262,6 +262,14 @@ impl Scene {
         }
     }
 
+    /// 改選這些面。
+    pub fn select(&mut self, faces: &[FaceId]) {
+        self.selection = faces.iter().filter_map(|&id| {
+            let point = self.point_on(id)?;
+            Some(Selection { id, point, normal: self.parts[id.0].mesh.face_normal(id.1 as u32, point) })
+        }).collect();
+    }
+
     /// 只選了一個可以延伸的面（平面、圓柱面、圓錐面）時，沿它切割。
     pub fn cut_along_selection(&self) -> Option<Cut> {
         let [s] = self.selection[..] else { return None };
@@ -362,6 +370,19 @@ mod tests {
 
     fn close(got: P3, want: P3) {
         assert!(distance(got, want) < 1e-6, "得到 {got:?}，應為 {want:?}");
+    }
+
+    #[test]
+    fn select_replaces_the_selection() {
+        let mut s = scene(BEAM);
+        s.pick(&Ray { origin: [50.0, 10.0, -99.0], direction: [0.0, 0.0, 1.0] }, false);
+        let top = face(&s, TOP);
+        s.select(&[top]);
+        assert_eq!(s.selection.iter().map(|x| x.id).collect::<Vec<_>>(), [top]);
+        close(s.selection[0].normal, [0.0, 0.0, 1.0]);
+        assert!(s.cut_along_selection().is_some(), "和用滑鼠選的一樣可以拿來切割");
+        s.select(&[]);
+        assert!(s.selection.is_empty());
     }
 
     #[test]

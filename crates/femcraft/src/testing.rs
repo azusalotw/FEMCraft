@@ -7,6 +7,8 @@ use fem_core::P3;
 
 /// 100×20×10 的方樑。
 pub const BEAM: &str = include_str!("../../fem-geom/tests/data/beam.step");
+/// H200×100×5.5×8，沿 x 長 500，底面在 z = 0；腹板中央有直徑 60 的孔。
+pub const H_BEAM: &str = include_str!("../../fem-geom/tests/data/h_beam.step");
 pub const SHAFT: &str = include_str!("../../fem-geom/tests/data/shaft.step");
 
 /// 60×60×20 的底座，中央上面放一個邊長 20 的方塊，是兩個零件。

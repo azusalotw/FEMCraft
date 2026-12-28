@@ -241,9 +241,9 @@ fn bad_models_are_reported() {
     assert_eq!(m.solve().unwrap_err(), Error::Singular, "還能繞一點轉動");
     m.fix([0], &ALL);
     m.solve().unwrap();
-    m.section.thickness = 0.0;
+    m.sections[0].thickness = 0.0;
     assert_eq!(m.solve().unwrap_err(), Error::Thickness);
-    m.section.thickness = 0.1;
+    m.sections[0].thickness = 0.1;
     m.mesh.quads[3].swap(0, 1);
     assert_eq!(m.solve().unwrap_err(), Error::Distorted(3));
     m.mesh.quads[3][0] = 99;

@@ -512,6 +512,49 @@ fn analyse_a_shell() {
     h.get_by_label("還沒切網格");
 }
 
+/// 範例的 H 型鋼不用切割，自動抽中面就能分析：一端固定，另一端往下壓。
+#[test]
+fn analyse_a_whole_h_beam() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "H 型鋼");
+    click(&mut h, "S4R");
+    click(&mut h, "自動抽中面");
+    h.get_by_label_contains("找到 3 塊板");
+    shot(&mut h, "h-beam-1-plates");
+
+    // 點翼板的端面，整個 H 形端面會一起選到。
+    let end = [(1000.0, 355.0)];
+    select(&mut h, &end);
+    click(&mut h, "加合力");
+    half_turn(&mut h);
+    select(&mut h, &end);
+    shot(&mut h, "h-beam-2-end");
+    click(&mut h, "固定");
+    h.get_by_label("固定 XYZ 轉角（1 個面）");
+    half_turn(&mut h);
+    click(&mut h, "切網格");
+    h.get_by_label_contains("個元素");
+    shot(&mut h, "h-beam-3-mesh");
+    solve(&mut h);
+    let done = h.get_by_label_contains("計算完成").value().unwrap_or_default();
+    let largest: f64 = done.split("最大位移 ").nth(1).unwrap().split(' ').next().unwrap().parse().unwrap();
+    // 樑理論：彎曲 0.0110 加剪切 0.0059。合力均勻加在整個端面時，翼板尖端會再往下彎約 0.0075
+    // （沒有孔的樑和實體元素比過，見 fem-mesh 的 tests/middle.rs），孔又多一點。
+    assert!((0.0244..0.0256).contains(&largest), "{done}");
+    h.get_by_label("背面 SNEG");
+    shot(&mut h, "h-beam-4-result");
+    abaqus_round_trip(&mut h, "h_beam", "*ELSET, ELSET=SECTION-2", "截面點 1");
+
+    // 存檔再開，仍然是自動抽中面。
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("h_beam.femcraft");
+    h.state_mut().save(&path);
+    let mut h = window();
+    h.state_mut().open(&path);
+    h.run();
+    h.get_by_label_contains("找到 3 塊板");
+}
+
 /// 點切線、線切面、沿線切體。
 #[test]
 fn partition_with_points_and_lines() {

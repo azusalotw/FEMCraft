@@ -4,8 +4,8 @@
 //! 柱體的端面從各邊中點分開，兩半可以不同份，因此分組以「半條邊」為單位：
 //! 端面第 i-1 邊的後半，和第 i+1 邊的前半，中間隔著第 i 條輻線，份數必須相同。
 
-use crate::{Seeds, shape::Shape, tolerance};
-use fem_geom::{OrientedEdge, P3, Solid, same_edge};
+use crate::{Seeds, body::Body, shape::Shape};
+use fem_geom::{OrientedEdge, P3, Solid};
 
 /// 一塊實體每條邊的分割。
 pub struct Divisions(Vec<Edge>);
@@ -47,8 +47,8 @@ struct Breaks {
 }
 
 impl Breaks {
-    fn new(solid: &Solid, edge: usize, points: &[P3], split: bool) -> Self {
-        let tol = tolerance(solid);
+    fn new<B: Body>(solid: &B, edge: usize, points: &[P3], split: bool) -> Self {
+        let tol = solid.tolerance();
         let mut at: Vec<f64> = points.iter().filter_map(|&p| solid.edge_fraction(edge, p, 10.0 * tol)).chain([0.0, 1.0]).collect();
         at.sort_by(f64::total_cmp);
         at.dedup_by(|a, b| *a - *b < 1e-6);
@@ -63,7 +63,7 @@ impl Breaks {
                 i
             })
         });
-        let [p, q] = solid.edges()[edge].vertices.map(|v| solid.vertices()[v]);
+        let [p, q] = solid.edge_ends(edge);
         let from_start = (0..3).map(|i| p[i] - q[i]).find(|d| d.abs() > tol).is_none_or(|d| d < 0.0);
         Self { at, middle, length: solid.edge_length(edge), from_start }
     }
@@ -104,14 +104,15 @@ fn share(n: usize, lengths: &[f64], from_start: bool) -> Vec<usize> {
     out
 }
 
-struct Groups(Vec<usize>);
+/// 有關聯的編號歸成同一組。
+pub struct Groups(Vec<usize>);
 
 impl Groups {
-    fn new(n: usize) -> Self {
+    pub fn new(n: usize) -> Self {
         Self((0..n).collect())
     }
 
-    fn root(&mut self, mut i: usize) -> usize {
+    pub fn root(&mut self, mut i: usize) -> usize {
         while self.0[i] != i {
             self.0[i] = self.0[self.0[i]];
             i = self.0[i];
@@ -119,7 +120,7 @@ impl Groups {
         i
     }
 
-    fn join(&mut self, a: usize, b: usize) {
+    pub fn join(&mut self, a: usize, b: usize) {
         let (a, b) = (self.root(a), self.root(b));
         self.0[a] = b;
     }
@@ -158,10 +159,10 @@ impl Links {
         }
     }
 
-    fn new(solids: &[&Solid]) -> Self {
+    fn new<B: Body>(solids: &[&B]) -> Self {
         let mut start = vec![0];
         for s in solids {
-            start.push(start[start.len() - 1] + s.edges().len());
+            start.push(start[start.len() - 1] + s.edge_count());
         }
         let total = start[solids.len()];
         Self { start, whole: Groups::new(total), half: Groups::new(2 * total), must_split: Vec::new() }
@@ -191,7 +192,7 @@ pub fn divide(solids: &[&Solid], shapes: &[Shape], seeds: &Seeds) -> Vec<Divisio
 }
 
 /// 面網格的份數；`rings` 是 (塊, 依序的邊)。四邊形的對邊要相同，其他多邊形從中點分開。
-pub fn divide_faces(solids: &[&Solid], rings: &[(usize, Vec<OrientedEdge>)], seeds: &Seeds) -> Vec<Divisions> {
+pub fn divide_faces<B: Body>(solids: &[&B], rings: &[(usize, Vec<OrientedEdge>)], seeds: &Seeds) -> Vec<Divisions> {
     let mut links = Links::new(solids);
     for (p, ring) in rings {
         if let &[a, b, c, d] = ring.as_slice() {
@@ -206,15 +207,15 @@ pub fn divide_faces(solids: &[&Solid], rings: &[(usize, Vec<OrientedEdge>)], see
 }
 
 /// 加上相鄰塊共用的邊，再決定每一組的份數。
-fn settle(solids: &[&Solid], mut links: Links, seeds: &Seeds) -> Vec<Divisions> {
+fn settle<B: Body>(solids: &[&B], mut links: Links, seeds: &Seeds) -> Vec<Divisions> {
     let total = links.start[solids.len()];
     let forward = |edge: usize| OrientedEdge { edge, forward: true };
     for p in 0..solids.len() {
         for q in p + 1..solids.len() {
-            let tol = tolerance(solids[p]).max(tolerance(solids[q]));
-            for a in 0..solids[p].edges().len() {
-                for b in 0..solids[q].edges().len() {
-                    if let Some(same) = same_edge(solids[p], a, solids[q], b, tol) {
+            let tol = solids[p].tolerance().max(solids[q].tolerance());
+            for a in 0..solids[p].edge_count() {
+                for b in 0..solids[q].edge_count() {
+                    if let Some(same) = solids[p].same_edge(a, solids[q], b, tol) {
                         links.same((p, forward(a)), (q, OrientedEdge { edge: b, forward: same }));
                     }
                 }
@@ -227,9 +228,9 @@ fn settle(solids: &[&Solid], mut links: Links, seeds: &Seeds) -> Vec<Divisions> 
         split[links.whole.root(e)] = true;
     }
     let breaks: Vec<Vec<Breaks>> = solids.iter().enumerate().map(|(p, s)| {
-        (0..s.edges().len()).map(|e| {
+        (0..s.edge_count()).map(|e| {
             let split = split[links.whole.root(links.start[p] + e)];
-            Breaks::new(s, e, &seeds.points, split)
+            Breaks::new(*s, e, &seeds.points, split)
         }).collect()
     }).collect();
     // 每一組取需要最多份的邊，元素才不會大於指定大小；有指定份數時以指定的為準，但每段至少一份。

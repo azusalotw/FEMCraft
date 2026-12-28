@@ -8,14 +8,18 @@
 //!
 //! 其他形狀要先切割，`check` 會說明原因。相鄰的塊共用同樣的邊界節點，網格是連續的。
 
+mod body;
+mod cells;
 mod contact;
 mod grid;
+mod middle;
 mod seeds;
 mod shape;
 mod surface;
 #[cfg(test)]
 mod testing;
 
+pub use middle::{Plate, middle_mesh, plates};
 pub use shape::{Unmeshable, check};
 pub use surface::{FaceId, FaceProblem, ShellMesh, check_face, shell_mesh};
 
@@ -95,6 +99,14 @@ pub enum Error {
     Face(FaceId, FaceProblem),
     #[error("第 {} 塊的第 {} 面和第 {} 塊的第 {} 面是同一個面，只能選一個", .0.0 + 1, .0.1 + 1, .1.0 + 1, .1.1 + 1)]
     SameFace(FaceId, FaceId),
+    #[error("第 {} 塊找不到薄板：要有兩個平行的平面，距離比面的寬度小很多。曲面還不能自動抽中面", .0 + 1)]
+    NoPlate(usize),
+    #[error("第 {} 塊的第 {} 面，背後的厚度不只一種，中面不在同一個高度，還不能自動抽中面", .0.0 + 1, .0.1 + 1)]
+    Stepped(FaceId),
+    #[error("第 {} 塊的第 {} 面和第 {} 面抽出中面後接不起來，還不能自動抽中面", .0.0 + 1, .0.1 + 1, .1.1 + 1)]
+    Loose(FaceId, FaceId),
+    #[error("板和孔太多，中面分得太細，請先把零件切成幾段")]
+    Crowded,
 }
 
 /// 避免打錯元素大小時把記憶體用光。

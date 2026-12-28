@@ -2,7 +2,7 @@
 
 use crate::{Contact, Elastic, ElementType, Error, Mesh, P3, Result, Voigt, hex8::Hex8, system};
 use faer::{Mat, sparse::Triplet};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -26,6 +26,8 @@ pub struct Model {
     pub loads: Vec<Load>,
     /// (節點, 方向 0/1/2) 的指定位移，0 就是固定。
     pub fixed: BTreeMap<(usize, usize), f64>,
+    /// `fixed` 之中，非線性分析放開時要放手的。其他的留著，指定位移慢慢回到 0。
+    pub let_go: BTreeSet<(usize, usize)>,
     /// 沒有時，零件之間互不影響。
     pub contact: Option<Contact>,
     /// 每個節點的初速度，只用在動態分析。空的就是從靜止開始。
@@ -53,7 +55,7 @@ pub fn mises(s: &Voigt) -> f64 {
 
 impl Model {
     pub fn new(mesh: Mesh, material: Elastic, element: ElementType) -> Self {
-        Self { mesh, material, element, loads: Vec::new(), fixed: BTreeMap::new(), contact: None, velocity: Vec::new() }
+        Self { mesh, material, element, loads: Vec::new(), fixed: BTreeMap::new(), let_go: BTreeSet::new(), contact: None, velocity: Vec::new() }
     }
 
     /// 元素面的面積。
@@ -259,7 +261,7 @@ mod tests {
     #[test]
     fn new_starts_without_loads_or_supports() {
         let m = bar();
-        assert!(m.loads.is_empty() && m.fixed.is_empty());
+        assert!(m.loads.is_empty() && m.fixed.is_empty() && m.let_go.is_empty());
         assert_eq!((m.element, m.mesh.hexes.len()), (ElementType::C3D8, 2));
     }
 

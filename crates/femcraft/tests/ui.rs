@@ -359,6 +359,41 @@ fn analyse_a_yielding_cantilever() {
     shot(&mut h, "plastic-4-limit");
 }
 
+/// 把樑的端面壓下 4 mm 再放手：根部降伏，所以只彈回一部分，彈回的量就是最大的力除以彈性剛度。
+#[test]
+fn press_a_cantilever_and_let_go() {
+    let mut h = window();
+    click(&mut h, "範例");
+    click(&mut h, "方樑");
+    select(&mut h, &[(995.0, 465.0)]);
+    enter(&mut h, "Uz 移動量", "-4");
+    click(&mut h, "指定位移");
+    h.get_by_label("移動 Z -4 mm（1 個面）");
+    half_turn(&mut h);
+    select(&mut h, &[(995.0, 465.0)]);
+    click(&mut h, "固定");
+    half_turn(&mut h);
+    enter(&mut h, "元素大小", "4");
+    click(&mut h, "切網格");
+    click(&mut h, "會降伏（塑性）");
+    assert!(h.query_by_label("放手").is_none());
+    h.get_by_label("加完後再放開（卸載）").scroll_to_me();
+    h.run();
+    click(&mut h, "加完後再放開（卸載）");
+    h.get_by_label("放手");
+    solve(&mut h);
+    let done = status(&h, "計算完成");
+    let (most, left, force) = (number_after(&done, "最大位移 "), number_after(&done, "放開後剩下 "), number_after(&done, "需要 "));
+    assert!((4.0..4.1).contains(&most) && (1250.0..1700.0).contains(&force), "{done}");
+    // 樑理論是每 1000 N 彎 0.96 mm；厚度只有兩三個減積分元素，會再軟一些。
+    assert!(((most - left) / (0.96e-3 * force) - 1.0).abs() < 0.25, "{done}");
+    h.get_by_label("完全放開");
+    h.get_by_label("力–位移曲線 (N)");
+    click(&mut h, "1. 切割");
+    click(&mut h, "2. 網格");
+    shot(&mut h, "release-1-left");
+}
+
 /// 10 萬 N 會讓線性分析的位移接近樑長，並不合理。
 /// 大變形時 PL²/EI ≈ 3，由 elastica 的表，端點位移的大小約是樑長的 0.65 倍。
 #[test]

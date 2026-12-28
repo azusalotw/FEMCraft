@@ -10,6 +10,7 @@ mod dynamic;
 mod file;
 mod files;
 mod fonts;
+mod motion;
 mod nonlinear;
 mod scene;
 mod shell;

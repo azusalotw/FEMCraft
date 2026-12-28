@@ -32,6 +32,8 @@ pub struct Nonlinear {
     pub large: bool,
     /// 載重平均分成幾段，每一段記錄一次結果。難收斂時程式會自動再細分。
     pub increments: usize,
+    /// 全部加完後再慢慢放開，看剩下多少變形。同樣分成 `increments` 段。
+    pub release: bool,
 }
 
 /// 能量收支。外力作的功應該等於其他各項的和。
@@ -47,13 +49,15 @@ pub struct Balance {
     pub contact: f64,
 }
 
-/// 加到某個載重時的結果。
+/// 加到（或放開到）某個載重時的結果。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Increment {
     /// 載重的比例，1 是全部。
     pub load: f64,
+    /// 加載時和 `load` 相同，放開時由 1 增加到 2（和 Abaqus 每個 step 長度是 1 時的總時間相同）。
+    pub time: f64,
     pub displacement: Vec<P3>,
-    /// 有拘束的節點才有非零反力。
+    /// 有拘束的節點才有非零反力。正在放手的節點，是手還沒放掉的力。
     pub reaction: Vec<P3>,
     /// 真實應力，外插到節點後，相鄰元素取平均。
     pub nodal_stress: Vec<Voigt>,
@@ -79,11 +83,13 @@ pub enum End {
     Stuck,
     /// 再加一點點，平衡就不穩定，也就是挫曲。
     Unstable,
+    /// 放手之後零件撐不住自己，會移動或彈開。這時只有加載的結果。
+    Loose,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Path {
-    /// 依載重排列，第一個是還沒加載。沒算完時，最後一個是最後達到平衡的狀態。
+    /// 依時間排列，第一個是還沒加載。沒算完時，最後一個是最後達到平衡的狀態。
     pub increments: Vec<Increment>,
     pub end: End,
     /// 總共解了幾次方程式。
@@ -93,7 +99,7 @@ pub struct Path {
 /// 目前的進度。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Trial {
-    /// 已經算完的載重比例。
+    /// 已經算完的載重比例。比 `target` 大表示正在放開。
     pub done: f64,
     /// 正在算的載重比例。
     pub target: f64,
@@ -152,6 +158,16 @@ struct Problem<'a> {
     dead: Vec<P3>,
     /// 每個元素上會跟著表面轉向的 (面, 壓力)。
     follower: Vec<Vec<(usize, f64)>>,
+    /// 正在放開時才有。
+    release: Option<Release>,
+}
+
+/// 放開的過程。
+struct Release {
+    /// 放手的 (節點, 方向)，以及放手前的反力。這些力隨載重一起減到 0，已經算在 `dead` 裡。
+    grip: Vec<((usize, usize), f64)>,
+    /// 放開前的力有多大。完全放開後外力與反力都是 0，不平衡的力要和它比較。
+    peak: f64,
 }
 
 type P3Index = [usize; 3];
@@ -162,66 +178,23 @@ enum Attempt {
     Failed,
     /// 找到的平衡不穩定。
     Unstable,
+    /// 放手之後沒有足夠的支撐。
+    Loose,
 }
 
 impl Model {
     /// 非線性靜力分析。`progress` 每次迭代都會收到進度，回傳 `false` 就停止計算。
     ///
-    /// 載重加不完時仍回傳 `Ok`，原因在 `end`。
+    /// 載重加不完或放不開時仍回傳 `Ok`，原因在 `end`。
     pub fn solve_nonlinear(&self, settings: &Nonlinear, mut progress: impl FnMut(Trial) -> bool) -> Result<Path> {
         let mut problem = Problem::new(self, settings)?;
-        let n = self.mesh.nodes.len();
-        let mut now = State {
-            load: 0.0,
-            displacement: vec![[0.0; 3]; n],
-            memory: problem.hexes.iter().map(Hex8::fresh_memory).collect(),
-            internal: vec![[0.0; 3]; n],
-            external: vec![[0.0; 3]; n],
-            stress: problem.hexes.iter().map(|el| vec![[0.0; 6]; el.fresh_memory().len()]).collect(),
-            grips: problem.surfaces.as_ref().map(Surfaces::fresh_grips).unwrap_or_default(),
-            marks: Vec::new(),
-            contact: vec![[0.0; 3]; n],
-            energy: Balance::default(),
-        };
+        let mut now = problem.rest();
         let mut out = Path { increments: vec![problem.record(&now)], end: End::Complete, iterations: 0 };
-        let parts = settings.increments.max(1);
-        let longest = 1.0 / parts as f64;
-        let mut step = longest;
-        // 上一段的位移增量與載重增量，用來預測下一段。
-        let mut last: Option<(Vec<P3>, f64)> = None;
-        let mut goal = 1;
-        while goal <= parts {
-            let end = goal as f64 / parts as f64;
-            // 剩下一點點時一次加完，不要留下極小的一段。
-            let target = if now.load + 1.01 * step >= end { end } else { now.load + step };
-            let guess = last.as_ref().map(|(u, load)| (u, (target - now.load) / load));
-            match problem.attempt(&now, target, guess, &mut out.iterations, &mut progress)? {
-                Attempt::Balanced(next, iterations) => {
-                    let moved = next.displacement.iter().zip(&now.displacement).map(|(a, b)| sub(*a, *b)).collect();
-                    last = Some((moved, target - now.load));
-                    now = *next;
-                    if iterations <= 8 {
-                        step = (1.5 * step).min(longest);
-                    }
-                    if target == end {
-                        out.increments.push(problem.record(&now));
-                        goal += 1;
-                    }
-                }
-                failed @ (Attempt::Failed | Attempt::Unstable) => {
-                    step = 0.25 * (target - now.load);
-                    if step < SHORTEST * longest {
-                        if now.load == 0.0 {
-                            return Err(if problem.surfaces.as_ref().is_some_and(Surfaces::floating) { Error::Loose } else { Error::NoProgress });
-                        }
-                        if out.increments.last().is_some_and(|i| i.load < now.load) {
-                            out.increments.push(problem.record(&now));
-                        }
-                        out.end = if matches!(failed, Attempt::Unstable) { End::Unstable } else { End::Stuck };
-                        break;
-                    }
-                }
-            }
+        problem.follow(&mut now, &mut out, &mut progress)?;
+        if settings.release && out.end == End::Complete {
+            let mut freed = self.clone();
+            freed.fixed.retain(|k, _| !self.let_go.contains(k));
+            Problem::releasing(&freed, settings, self, &now)?.follow(&mut now, &mut out, &mut progress)?;
         }
         Ok(out)
     }
@@ -247,10 +220,95 @@ impl<'a> Problem<'a> {
             });
         }
         let dead = fixed.load_vector(&hexes);
-        Ok(Self { model, settings, hexes, unknown, count, layout, surfaces, dead, follower })
+        Ok(Self { model, settings, hexes, unknown, count, layout, surfaces, dead, follower, release: None })
     }
 
-    /// 從平衡狀態 `from` 把載重加到 `load`。
+    /// 從全部加完的狀態 `from` 開始放開。`model` 是 `held` 去掉要放手的拘束。
+    fn releasing(model: &'a Model, settings: &'a Nonlinear, held: &Model, from: &State) -> Result<Self> {
+        let mut out = Self::new(model, settings)?;
+        let reaction = |&(i, d): &(usize, usize)| from.internal[i][d] - from.external[i][d];
+        let grip: Vec<_> = held.fixed.keys().filter(|k| held.let_go.contains(k)).map(|k| (*k, reaction(k))).collect();
+        for &((i, d), force) in &grip {
+            out.dead[i][d] += force;
+        }
+        let external: f64 = from.external.iter().flatten().map(|f| f * f).sum();
+        let peak = held.fixed.keys().map(|k| reaction(k).powi(2)).sum::<f64>().max(external).sqrt();
+        out.release = Some(Release { grip, peak });
+        Ok(out)
+    }
+
+    /// 還沒受力的狀態。
+    fn rest(&self) -> State {
+        let n = self.model.mesh.nodes.len();
+        let memory: Vec<_> = self.hexes.iter().map(Hex8::fresh_memory).collect();
+        State {
+            load: 0.0,
+            displacement: vec![[0.0; 3]; n],
+            internal: vec![[0.0; 3]; n],
+            external: vec![[0.0; 3]; n],
+            stress: memory.iter().map(|m| vec![[0.0; 6]; m.len()]).collect(),
+            memory,
+            grips: self.surfaces.as_ref().map(Surfaces::fresh_grips).unwrap_or_default(),
+            marks: Vec::new(),
+            contact: vec![[0.0; 3]; n],
+            energy: Balance::default(),
+        }
+    }
+
+    /// 從 `now` 把載重一段一段加完；正在放開時是減到 0。每一段的結果放進 `out`。
+    fn follow(&mut self, now: &mut State, out: &mut Path, progress: &mut impl FnMut(Trial) -> bool) -> Result<()> {
+        let release = self.release.is_some();
+        let load = |done: f64| if release { 1.0 - done } else { done };
+        let parts = self.settings.increments.max(1);
+        let longest = 1.0 / parts as f64;
+        let mut step = longest;
+        // 完成的比例。
+        let mut done = 0.0;
+        // 上一段的位移增量與長度，用來預測下一段。
+        let mut last: Option<(Vec<P3>, f64)> = None;
+        let mut goal = 1;
+        while goal <= parts {
+            let end = goal as f64 / parts as f64;
+            // 剩下一點點時一次加完，不要留下極小的一段。
+            let target = if done + 1.01 * step >= end { end } else { done + step };
+            let guess = last.as_ref().map(|(u, length)| (u, (target - done) / length));
+            match self.attempt(now, load(target), guess, &mut out.iterations, progress)? {
+                Attempt::Balanced(next, iterations) => {
+                    let moved = next.displacement.iter().zip(&now.displacement).map(|(a, b)| sub(*a, *b)).collect();
+                    last = Some((moved, target - done));
+                    *now = *next;
+                    done = target;
+                    if iterations <= 8 {
+                        step = (1.5 * step).min(longest);
+                    }
+                    if target == end {
+                        out.increments.push(self.record(now));
+                        goal += 1;
+                    }
+                }
+                Attempt::Loose => {
+                    out.end = End::Loose;
+                    break;
+                }
+                failed @ (Attempt::Failed | Attempt::Unstable) => {
+                    step = 0.25 * (target - done);
+                    if step < SHORTEST * longest {
+                        if now.load == 0.0 {
+                            return Err(if self.surfaces.as_ref().is_some_and(Surfaces::floating) { Error::Loose } else { Error::NoProgress });
+                        }
+                        if done > (goal - 1) as f64 / parts as f64 {
+                            out.increments.push(self.record(now));
+                        }
+                        out.end = if matches!(failed, Attempt::Unstable) { End::Unstable } else { End::Stuck };
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// 從平衡狀態 `from` 把載重加到（或減到）`load`。
     fn attempt(
         &mut self,
         from: &State,
@@ -263,6 +321,9 @@ impl<'a> Problem<'a> {
         if let Some((moved, ratio)) = guess {
             u.iter_mut().zip(moved).for_each(|(u, m)| (0..3).for_each(|a| u[a] += ratio * m[a]));
         }
+        let peak = self.release.as_ref().map_or(0.0, |r| r.peak);
+        // 剛放手，還沒有任何變形。
+        let letting_go = self.release.as_ref().is_some_and(|r| !r.grip.is_empty()) && from.load == 1.0 && guess.is_none();
         let mut smallest = f64::INFINITY;
         let mut worse = 0;
         let mut marks: Option<Vec<Option<Mark>>> = None;
@@ -324,7 +385,7 @@ impl<'a> Problem<'a> {
             if !left.is_finite() {
                 return Ok(Attempt::Failed);
             }
-            if missing <= 1e-12 && left <= TOLERANCE * f64::max(external, reaction).sqrt() {
+            if missing <= 1e-12 && left <= TOLERANCE * f64::max(external, reaction).sqrt().max(peak) {
                 if self.flow(from, &all) > LARGEST_FLOW {
                     return Ok(Attempt::Failed);
                 }
@@ -363,11 +424,14 @@ impl<'a> Problem<'a> {
                         Some(pulled) => (x, positive) = (pulled, true),
                         // 還沒加載就解不出來，是拘束不足。
                         None if from.load == 0.0 && iteration == 1 => return Err(Error::Loose),
+                        None if letting_go && iteration == 1 => return Ok(Attempt::Loose),
                         None => {}
                     }
                 }
             } else if from.load == 0.0 && iteration == 1 && !sure() {
                 return Err(Error::Singular);
+            } else if letting_go && iteration == 1 && !sure() {
+                return Ok(Attempt::Loose);
             }
             if !positive {
                 // 細長零件大變形時，迭代途中的剛度常常暫時不正定，但仍然能往平衡點走。
@@ -561,8 +625,12 @@ impl<'a> Problem<'a> {
         for &(i, d) in self.model.fixed.keys() {
             reaction[i][d] = s.internal[i][d] - s.external[i][d];
         }
+        for &((i, d), force) in self.release.iter().flat_map(|r| &r.grip) {
+            reaction[i][d] = s.load * force;
+        }
         Increment {
             load: s.load,
+            time: if self.release.is_some() { 2.0 - s.load } else { s.load },
             displacement: s.displacement.clone(),
             reaction,
             nodal_stress,
@@ -639,7 +707,7 @@ mod tests {
     use super::*;
     use crate::{Elastic, ElementType, Mesh};
 
-    const ELASTIC: Nonlinear = Nonlinear { hardening: None, large: false, increments: 1 };
+    const ELASTIC: Nonlinear = Nonlinear { hardening: None, large: false, increments: 1, release: false };
 
     /// 2×1×1 的桿，切成兩個元素，左端固定。E = 100，ν = 0。
     fn bar() -> Model {
@@ -659,22 +727,6 @@ mod tests {
     /// 均勻拉伸，應變 `e`。
     fn stretched(m: &Model, e: f64) -> Vec<P3> {
         m.mesh.nodes.iter().map(|p| [e * p[0], 0.0, 0.0]).collect()
-    }
-
-    fn rest(p: &Problem) -> State {
-        let n = p.model.mesh.nodes.len();
-        State {
-            load: 0.0,
-            displacement: vec![[0.0; 3]; n],
-            memory: p.hexes.iter().map(Hex8::fresh_memory).collect(),
-            internal: vec![[0.0; 3]; n],
-            external: vec![[0.0; 3]; n],
-            stress: vec![vec![[0.0; 6]; 8]; p.hexes.len()],
-            grips: p.surfaces.as_ref().map(Surfaces::fresh_grips).unwrap_or_default(),
-            marks: Vec::new(),
-            contact: vec![[0.0; 3]; n],
-            energy: Balance::default(),
-        }
     }
 
     /// 沒有接觸時的組裝。
@@ -709,6 +761,75 @@ mod tests {
         assert_eq!(m.solve_nonlinear(&ELASTIC, |_| false).unwrap_err(), Error::Stopped);
     }
 
+    /// 右端拉開 0.04，放開時要放手。
+    fn held() -> Model {
+        let mut m = bar();
+        for n in m.mesh.nodes_where(|p| p[0] == 2.0) {
+            m.fixed.insert((n, 0), 0.04);
+            m.let_go.insert((n, 0));
+        }
+        m
+    }
+
+    #[test]
+    fn solve_nonlinear_releases_after_loading() {
+        let m = held();
+        let settings = Nonlinear { increments: 2, release: true, ..ELASTIC };
+        let mut back = Vec::new();
+        let path = m.solve_nonlinear(&settings, |t| {
+            back.push(t.target < t.done);
+            true
+        }).unwrap();
+        assert_eq!(path.increments.iter().map(|i| (i.load, i.time)).collect::<Vec<_>>(), [(0.0, 0.0), (0.5, 0.5), (1.0, 1.0), (0.5, 1.5), (0.0, 2.0)]);
+        // 應變 0.02，力是 2；放手時力和位移一起減少。
+        for (i, want) in path.increments.iter().zip([0.0, 1.0, 2.0, 1.0, 0.0]) {
+            near(m.let_go.iter().map(|&(n, a)| i.reaction[n][a]).sum(), want);
+            near(i.displacement[2][0], 0.02 * want);
+        }
+        assert!(back.is_sorted() && back[back.len() - 1]);
+        assert_eq!(m.solve_nonlinear(&Nonlinear { release: false, ..settings }, |_| true).unwrap().increments.len(), 3);
+    }
+
+    #[test]
+    fn rest_is_free_of_force() {
+        let m = pulled(1.0);
+        let s = Problem::new(&m, &ELASTIC).unwrap().rest();
+        assert_eq!((s.load, s.displacement.len(), s.memory.len(), s.stress[0].len()), (0.0, 12, 2, 8));
+        assert!(s.stress.iter().flatten().flatten().all(|&v| v == 0.0));
+    }
+
+    /// 放手的反力改成外力，所以一開始仍然平衡。
+    #[test]
+    fn releasing_turns_reactions_into_forces() {
+        let m = held();
+        let mut p = Problem::new(&m, &ELASTIC).unwrap();
+        let mut now = p.rest();
+        let mut out = Path { increments: Vec::new(), end: End::Complete, iterations: 0 };
+        p.follow(&mut now, &mut out, &mut |_| true).unwrap();
+        let mut freed = m.clone();
+        freed.fixed.retain(|k, _| !m.let_go.contains(k));
+        let p = Problem::releasing(&freed, &ELASTIC, &m, &now).unwrap();
+        let r = p.release.as_ref().unwrap();
+        near(r.grip.iter().map(|g| g.1).sum(), 2.0);
+        near(sum_x(&p.dead), 2.0);
+        // 兩端各四個節點，每個 0.5。
+        near(r.peak, (8.0f64 * 0.25).sqrt());
+    }
+
+    #[test]
+    fn follow_goes_up_and_then_back_down() {
+        let m = pulled(1.0);
+        let settings = Nonlinear { increments: 2, ..ELASTIC };
+        let mut p = Problem::new(&m, &settings).unwrap();
+        let mut now = p.rest();
+        let mut out = Path { increments: Vec::new(), end: End::Complete, iterations: 0 };
+        p.follow(&mut now, &mut out, &mut |_| true).unwrap();
+        near(now.displacement[2][0], 0.02);
+        Problem::releasing(&m, &settings, &m, &now).unwrap().follow(&mut now, &mut out, &mut |_| true).unwrap();
+        near(now.displacement[2][0], 0.0);
+        assert_eq!((now.load, out.increments.iter().map(|i| i.load).collect::<Vec<_>>()), (0.0, vec![0.5, 1.0, 0.5, 0.0]));
+    }
+
     #[test]
     fn new_separates_pressure_that_follows_the_surface() {
         let mut m = pulled(5.0);
@@ -733,7 +854,7 @@ mod tests {
     fn attempt_balances_an_elastic_bar() {
         let m = pulled(1.0);
         let mut p = Problem::new(&m, &ELASTIC).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let mut total = 0;
         let Attempt::Balanced(next, iterations) = p.attempt(&from, 0.5, None, &mut total, &mut |_| true).unwrap() else { panic!("應該平衡") };
         near(next.displacement[2][0], 0.01);
@@ -750,19 +871,19 @@ mod tests {
         let mut m = pulled(1.0);
         m.fixed.clear();
         let mut p = Problem::new(&m, &ELASTIC).unwrap();
-        assert!(matches!(p.attempt(&rest(&p), 1.0, None, &mut 0, &mut |_| true), Err(Error::Singular)));
+        assert!(matches!(p.attempt(&p.rest(), 1.0, None, &mut 0, &mut |_| true), Err(Error::Singular)));
         // 降伏應力 1、不硬化，拉力 2 不可能平衡。
         let m = pulled(2.0);
         let soft = Nonlinear { hardening: Some(Hardening::new(vec![[1.0, 0.0]]).unwrap()), ..ELASTIC };
         let mut p = Problem::new(&m, &soft).unwrap();
-        assert!(matches!(p.attempt(&rest(&p), 1.0, None, &mut 0, &mut |_| true), Ok(Attempt::Failed)));
+        assert!(matches!(p.attempt(&p.rest(), 1.0, None, &mut 0, &mut |_| true), Ok(Attempt::Failed)));
     }
 
     #[test]
     fn assemble_gives_internal_and_external_forces() {
         let m = pulled(4.0);
         let p = Problem::new(&m, &ELASTIC).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let none = vec![[0.0; 3]; 12];
         let all = assemble(&p, &stretched(&m, 0.01), &none, 0.5, &from.memory).unwrap();
         // 應力 1：左端的內力是 -1，右端是 +1，中間抵消。
@@ -785,7 +906,7 @@ mod tests {
         let m = pulled(4.0);
         let large = Nonlinear { large: true, ..ELASTIC };
         let p = Problem::new(&m, &large).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let none = vec![[0.0; 3]; 12];
         // 截面變成 2 倍寬，合力也是 2 倍。
         let wide: Vec<P3> = m.mesh.nodes.iter().map(|p| [0.0, p[1], 0.0]).collect();
@@ -799,7 +920,7 @@ mod tests {
         let m = pulled(1.0);
         let settings = Nonlinear { hardening: Some(Hardening::new(vec![[1.0, 0.0]]).unwrap()), ..ELASTIC };
         let p = Problem::new(&m, &settings).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let none = vec![[0.0; 3]; 12];
         let run = |e: f64| assemble(&p, &stretched(&m, e), &none, 0.0, &from.memory).unwrap();
         assert_eq!(p.flow(&from, &run(0.005)), 0.0, "還沒降伏");
@@ -818,7 +939,7 @@ mod tests {
         let m = pulled(1.0);
         let p = Problem::new(&m, &ELASTIC).unwrap();
         let u: Vec<P3> = m.mesh.nodes.iter().map(|p| if p[0] == 0.0 { [0.0; 3] } else { [0.01 * p[0] * p[1], -0.02 * p[2], 0.01 * p[0]] }).collect();
-        let all = assemble(&p, &u, &vec![[0.0; 3]; 12], 0.0, &rest(&p).memory).unwrap();
+        let all = assemble(&p, &u, &vec![[0.0; 3]; 12], 0.0, &p.rest().memory).unwrap();
         let k = p.matrix(&all.values).unwrap();
         let mut ku = vec![0.0; p.count];
         let mut x = vec![0.0; p.count];
@@ -841,7 +962,7 @@ mod tests {
     fn accept_accumulates_work_and_energy() {
         let m = pulled(1.0);
         let p = Problem::new(&m, &ELASTIC).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let none = vec![[0.0; 3]; 12];
         let step = |from: &State, e: f64, load: f64| {
             let u = stretched(&m, e);
@@ -862,7 +983,7 @@ mod tests {
     fn record_averages_shared_nodes() {
         let m = pulled(1.0);
         let p = Problem::new(&m, &ELASTIC).unwrap();
-        let mut s = rest(&p);
+        let mut s = p.rest();
         s.load = 0.7;
         s.stress = vec![vec![[2.0; 6]; 8], vec![[4.0; 6]; 8]];
         s.internal[0] = [-3.0, 1.0, 0.0];
@@ -946,7 +1067,7 @@ mod tests {
     fn contact_joins_the_equations_of_both_parts() {
         let m = stacked(0.0);
         let mut p = Problem::new(&m, &ELASTIC).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let mut total = 0;
         let Attempt::Balanced(next, _) = p.attempt(&from, 1.0, None, &mut total, &mut |_| true).unwrap() else { panic!("應該平衡") };
         // 每塊縮短 0.02；接觸剛度是 10E，所以穿透 0.002。
@@ -967,7 +1088,7 @@ mod tests {
     fn arrange_changes_the_layout_only_when_contact_moves() {
         let m = stacked(0.0);
         let mut p = Problem::new(&m, &ELASTIC).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let none = vec![[0.0; 3]; 16];
         let all = p.assemble(&none, &none, 0.0, &from.memory, &motion(&none, &from)).unwrap();
         let blocks = &all.contact.as_ref().unwrap().blocks;
@@ -995,7 +1116,7 @@ mod tests {
         let mut m = stacked(0.0);
         m.mesh.nodes[8..].iter_mut().for_each(|x| x[2] += 0.1);
         let mut p = Problem::new(&m, &ELASTIC).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let none = vec![[0.0; 3]; 16];
         let all = p.assemble(&none, &none, 0.0, &from.memory, &motion(&none, &from)).unwrap();
         assert!(all.contact.as_ref().unwrap().blocks.is_empty());
@@ -1003,7 +1124,7 @@ mod tests {
         near(x[(p.unknown[8][2], 0)] - x[(p.unknown[4][2], 0)], -0.1);
         let bar = pulled(1.0);
         let mut p = Problem::new(&bar, &ELASTIC).unwrap();
-        let from = rest(&p);
+        let from = p.rest();
         let none = vec![[0.0; 3]; 12];
         let all = assemble(&p, &none, &none, 0.0, &from.memory).unwrap();
         assert!(p.pull_together(&all, &motion(&none, &from), &Mat::zeros(p.count, 1)).unwrap().is_none(), "沒有接觸");

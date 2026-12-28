@@ -1,14 +1,14 @@
 # 和 Abaqus 對照
 
-這裡有 21 題，網格、材料、載重、拘束都已經寫在 `.inp` 裡，直接交給 Abaqus 算就好，不必開 CAE 設定。每題都不到 1000 個節點，免費的 Abaqus Learning Edition 也能算。
+這裡有 25 題，網格、材料、載重、拘束都已經寫在 `.inp` 裡，直接交給 Abaqus 算就好，不必開 CAE 設定。每題都不到 1000 個節點，免費的 Abaqus Learning Edition 也能算。
 
 ## 怎麼做
 
 1. 把這個資料夾複製到裝有 Abaqus 的電腦，在資料夾裡開啟命令列。
-2. 先跑靜力的 17 題。Windows 的命令提示字元可以貼這一行，一次跑完：
+2. 先跑靜力的 21 題。Windows 的命令提示字元可以貼這一行，一次跑完：
 
    ```bat
-   for %f in (single_*.inp coarse_*.inp linear_*.inp cylinder_*.inp twist_*.inp hbeam_*.inp plastic_*.inp large_*.inp bending_*.inp contact_*.inp) do call abaqus job=%~nf interactive
+   for %f in (single_*.inp coarse_*.inp linear_*.inp cylinder_*.inp twist_*.inp hbeam_*.inp plastic_*.inp large_*.inp bending_*.inp contact_*.inp unload_*.inp springback_*.inp) do call abaqus job=%~nf interactive
    ```
 
    也可以逐題執行，把 `<題目>` 換成下表的名稱（不加 `.inp`）：
@@ -29,7 +29,7 @@
 
 4. 把下面的檔案傳回來，或放進 `results/`，檔名不要改：
    - 動態的四題：`.csv`
-   - 其他 17 題：`.dat`
+   - 其他 21 題：`.dat`
    - 有題目算不完時，再加上那一題的 `.msg` 和 `.sta`
 5. 也請告訴我們 Abaqus 的版本。
 
@@ -50,6 +50,8 @@
 | `plastic_c3d8`、`plastic_c3d8r` | 厚壁圓筒由內往外降伏 | 塑性 | 3% |
 | `large_c3d8`、`large_c3d8r` | 細長樑大變形，壓力跟著轉向 | 大變形 | 3% |
 | `bending_c3d8`、`bending_c3d8r` | 樑受彎，降伏加大變形 | 塑性加大變形 | 5% |
+| `unload_c3d8`、`unload_c3d8r` | 和 `plastic` 相同，再把壓力減到 0 | 卸載與殘留應力 | 3% |
+| `springback_c3d8`、`springback_c3d8r` | 把樑的端面壓下 8 mm 再放手 | 指定位移、放手、永久變形 | 5% |
 | `explicit_c3d8`、`explicit_c3d8r` | 懸臂樑動態受力 | 動態分析 | 5% |
 | `contact_c3d8`、`contact_c3d8r` | 方塊放在底座上，網格對不上，往下壓又往旁邊推 | 接觸與摩擦 | 5% |
 | `explicit_impact_c3d8`、`explicit_impact_c3d8r` | 方塊以 1 m/s 撞底座 | 碰撞 | 10% |
@@ -70,5 +72,7 @@ cargo test -p fem-abaqus                       # results/ 裡有的題目會自�
 改了題目後，要重新執行 `cargo run -p fem-abaqus -- write`，舊的 Abaqus 結果也要重算。
 
 ## 還沒確認的事
+
+`unload` 與 `springback` 各有兩個 step，時刻 1 到 2 是放開的過程。放手那一面在放開途中的反力，這裡列出還沒放掉的力，Abaqus 可能列成 0；如果只有這一項對不上，請以時刻 1 和 2 為準。
 
 這裡沒有 Abaqus，`.inp` 與讀取程式是照公開手冊寫的，還沒有實際跑過。Abaqus 如果不接受檔案，或比對時讀不出結果，請把那一題的 `.dat` 傳回來，裡面有錯誤訊息。

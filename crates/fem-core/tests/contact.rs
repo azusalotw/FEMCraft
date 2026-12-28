@@ -30,7 +30,7 @@ fn press(m: &mut Model, axis: usize, at: f64, pressure: f64) {
 }
 
 fn run(m: &Model, large: bool, increments: usize) -> Path {
-    m.solve_nonlinear(&Nonlinear { hardening: None, large, increments }, |_| true).unwrap()
+    m.solve_nonlinear(&Nonlinear { hardening: None, large, increments, release: false }, |_| true).unwrap()
 }
 
 /// 兩塊網格對不齊的方塊疊在一起受壓：整個接觸面的壓力要均勻，位移和一整塊相同，只多了極小的穿透。
@@ -96,7 +96,7 @@ fn friction_holds_a_block_until_the_limit() {
         let bottom: Vec<_> = bottom.into_iter().filter(|&n| n >= 7 * 5 * 3).collect();
         assert_eq!(bottom.len(), 36);
         m.loads.extend(bottom.iter().map(|&node| Load::Force { node, force: [ratio * mu * 4000.0 / 36.0, 0.0, 0.0] }));
-        (m.solve_nonlinear(&Nonlinear { hardening: None, large, increments: 5 }, |_| true), m)
+        (m.solve_nonlinear(&Nonlinear { hardening: None, large, increments: 5, release: false }, |_| true), m)
     };
     for large in [false, true] {
         let (held, m) = push(0.9, large);
@@ -173,7 +173,7 @@ fn a_part_held_only_by_contact() {
     m.fix(m.mesh.nodes_where(|p| p[2] == 0.0), &[0, 1, 2]);
     press(&mut m, 2, 20.0, 1.0);
     for large in [false, true] {
-        let s = Nonlinear { hardening: None, large, increments: 1 };
+        let s = Nonlinear { hardening: None, large, increments: 1, release: false };
         let p = m.solve_nonlinear(&s, |_| true).unwrap();
         let last = p.increments.last().unwrap();
         for (x, u) in m.mesh.nodes.iter().zip(&last.displacement) {
@@ -247,4 +247,47 @@ fn a_sliding_block_slows_down() {
     near(moved, speed * duration - 0.5 * slowing * duration * duration, 0.03, "滑動距離");
     let e = last.energy;
     near(e.kinetic + e.strain + e.viscous + e.contact - e.work, h.frames[0].energy.kinetic, 0.01, "能量收支");
+}
+
+/// 用一塊方塊當模具壓下去，再退回原位：底下留下永久的凹陷，兩塊完全分開，沒有殘留的接觸力。
+/// 模具放手也可以，因為摩擦與側向拘束撐得住它；最後只輕輕靠著。
+#[test]
+fn a_punch_leaves_a_dent_and_separates() {
+    let settings = Nonlinear { hardening: Some(fem_core::Hardening::new(vec![[250.0, 0.0], [400.0, 0.1]]).unwrap()), large: false, increments: 5, release: true };
+    for (kind, let_go) in KINDS.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+        let mut m = blocks(kind, 0.3, 0.1, &[([0.0; 3], [40.0, 40.0, 10.0], [8, 8, 3]), ([10.0, 10.0, 10.0], [30.0, 30.0, 20.0], [5, 5, 3])]);
+        m.fix(m.mesh.nodes_where(|p| p[2] == 0.0), &[0, 1, 2]);
+        let top = m.mesh.nodes_where(|p| p[2] == 20.0);
+        m.fix(top.iter().copied(), &[0, 1]);
+        for &n in &top {
+            m.fixed.insert((n, 2), -0.2);
+            if let_go {
+                m.let_go.insert((n, 2));
+            }
+        }
+        let p = m.solve_nonlinear(&settings, |_| true).unwrap();
+        assert_eq!(p.end, End::Complete, "{kind:?} {let_go}");
+        let (loaded, left) = (&p.increments[5], &p.increments[10]);
+        let pressed = |i: &fem_core::Increment| -> f64 { i.contact_force[9 * 9 * 4..].iter().map(|f| f[2]).sum() };
+        assert!(pressed(loaded) > 100_000.0, "超過 250 MPa × 400 mm²，得到 {}", pressed(loaded));
+        assert!(pressed(left).abs() < 1e-3 * pressed(loaded), "{}", pressed(left));
+        let centre = m.mesh.nodes_where(|p| p == [20.0, 20.0, 10.0])[0];
+        let dent = |i: &fem_core::Increment| -i.displacement[centre][2];
+        assert!(dent(left) > 1e-3 && dent(left) < dent(loaded), "{} {}", dent(left), dent(loaded));
+    }
+}
+
+/// 上面的方塊沒有固定，只靠壓力和摩擦留在原位。壓力拿掉後要回到剛好碰到的位置，不能飛走。
+#[test]
+fn a_pressed_block_rests_after_unloading() {
+    for (kind, large) in KINDS.into_iter().flat_map(|k| [(k, false), (k, true)]) {
+        let mut m = blocks(kind, 0.3, 0.2, &[([0.0; 3], [60.0, 60.0, 20.0], [6, 6, 2]), ([20.0, 20.0, 20.0], [40.0, 40.0, 40.0], [3, 3, 2])]);
+        m.fix(m.mesh.nodes_where(|p| p[2] == 0.0), &[0, 1, 2]);
+        press(&mut m, 2, 40.0, 10.0);
+        let p = m.solve_nonlinear(&Nonlinear { hardening: None, large, increments: 4, release: true }, |_| true).unwrap();
+        let last = p.increments.last().unwrap();
+        let most = |i: usize| p.increments[i].displacement.iter().flatten().fold(0.0f64, |a, v| a.max(v.abs()));
+        assert!(p.end == End::Complete, "{kind:?} {large} {:?} {}", p.end, last.time);
+        assert!(most(8) < 0.1 * most(4), "{kind:?} {large} {} {}", most(8), most(4));
+    }
 }

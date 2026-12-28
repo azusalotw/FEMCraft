@@ -29,7 +29,7 @@ def database(kind):
     }
     frame = Fake(frameValue=0.1, fieldOutputs=outputs)
     part = Fake(elements=[Fake(type=kind)])
-    return Fake(steps={"STEP-1": Fake(frames=[frame])}, close=lambda: None,
+    return Fake(steps={"STEP-1": Fake(frames=[frame], totalTime=0.0)}, close=lambda: None,
                 rootAssembly=Fake(instances={"PART-1-1": part}))
 
 
@@ -55,6 +55,13 @@ class Conversion(unittest.TestCase):
         self.assertEqual(out.getvalue().splitlines(), [
             "time,component,label,point,section,value",
             "0.1,U1,3,0,0,0.5", "0.1,U2,3,0,0,-1", "0.1,S11,2,4,5,7", "0.1,PEEQ,2,1,0,0.25"])
+
+    def test_later_steps_continue_the_time(self):
+        odb = database("C3D8")
+        odb.steps["STEP-1"].totalTime = 1.0
+        out = io.StringIO()
+        odb_to_csv.convert(odb, out)
+        self.assertTrue(all(line.startswith("1.1,") for line in out.getvalue().splitlines()[1:]))
 
     def test_main_writes_next_to_the_odb(self):
         module = types.ModuleType("odbAccess")

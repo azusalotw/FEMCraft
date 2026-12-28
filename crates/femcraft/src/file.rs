@@ -16,7 +16,9 @@ use std::path::Path;
 /// 5：加入塑性與大變形，舊版會把它們忽略掉。沒用到時仍存成 2 到 4。
 /// 6：加入接觸與初速度。沒用到時仍存成 2 到 5。
 /// 7：殼加入自動抽中面與個別厚度。沒用到時仍存成較舊的格式。
-const FORMAT: u32 = 7;
+/// 8：保留給四面體、S3R 與 B31，這裡還沒有。
+/// 9：加入指定位移與卸載。沒用到時仍存成較舊的格式。
+const FORMAT: u32 = 9;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -100,8 +102,9 @@ impl Project {
             || study.conditions.iter().any(|c| matches!(c.kind, Kind::Clamp(_)));
         let uses_lines = scene.cuts.iter().any(|c| matches!(c, Cut::EdgePoint { .. } | Cut::FaceLine { .. }));
         let uses_contact = study.contact.on || study.conditions.iter().any(|c| matches!(c.kind, Kind::Velocity(_)));
+        let uses_motion = study.moves() || study.iterates() && study.nonlinear.release;
         Self {
-            format: if newer_shell { FORMAT } else if uses_contact { 6 } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
+            format: if uses_motion { FORMAT } else if newer_shell { 7 } else if uses_contact { 6 } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
@@ -213,7 +216,7 @@ mod tests {
             ],
             method: Method::Explicit,
             dynamic: Dynamic { density: 2700.0, duration: 0.25, gradual: true },
-            nonlinear: Nonlinear { plastic: true, table: vec![[110.0, 0.0], [150.0, 0.05], [160.0, 0.2]], large: true, increments: 7 },
+            nonlinear: Nonlinear { plastic: true, table: vec![[110.0, 0.0], [150.0, 0.05], [160.0, 0.2]], large: true, increments: 7, ..Nonlinear::default() },
             ..Default::default()
         };
         assert_eq!(study.conditions.iter().map(|c| c.faces.len()).collect::<Vec<_>>(), [8, 4]);
@@ -397,6 +400,26 @@ mod tests {
         assert_eq!((study2.contact, study2.conditions), (study.contact, study.conditions));
     }
 
+    #[test]
+    fn moves_and_release_are_saved() {
+        let scene = crate::testing::scene(crate::testing::BEAM);
+        let end = crate::testing::face(&scene, [100.0, 10.0, 5.0]);
+        let study = Study {
+            nonlinear: Nonlinear { plastic: true, release: true, back: true, ..Nonlinear::default() },
+            conditions: vec![Condition { kind: Kind::Move([Some(0.0), None, Some(-2.5)]), faces: vec![end] }],
+            ..Default::default()
+        };
+        let mut json = serde_json::to_value(Project::capture(&scene, &study, &Seeds::size(5.0))).unwrap();
+        let (_, study2, _, missing) = Project::read(json.to_string().as_bytes()).unwrap().restore().unwrap();
+        assert_eq!(missing, 0);
+        assert_eq!((study2.nonlinear, study2.conditions), (study.nonlinear, study.conditions));
+        // 舊檔案的非線性設定沒有卸載的欄位。
+        let fields = json["nonlinear"].as_object_mut().unwrap();
+        assert!(fields.remove("release").is_some() && fields.remove("back").is_some());
+        let old = Project::read(json.to_string().as_bytes()).unwrap();
+        assert!(old.nonlinear.plastic && !old.nonlinear.release && !old.nonlinear.back);
+    }
+
     fn beam() -> Project {
         Project::capture(&crate::testing::scene(crate::testing::BEAM), &Study::default(), &Seeds::size(5.0))
     }
@@ -420,6 +443,12 @@ mod tests {
         study.conditions.push(Condition { kind: Kind::Velocity([1.0; 3]), faces: vec![(0, 0)] });
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 6);
         study.shell.middle = true;
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 7);
+        study.nonlinear.release = true;
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
+        study.nonlinear.large = false;
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 7, "線性分析用不到卸載");
+        study.conditions.push(Condition { kind: Kind::Move([None; 3]), faces: vec![(0, 0)] });
         assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
     }
 

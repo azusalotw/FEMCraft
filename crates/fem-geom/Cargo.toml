@@ -8,5 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+serde = { workspace = true }
 solidcraft-kernel = { workspace = true }
+solidcraft-sketch = { workspace = true }
 thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

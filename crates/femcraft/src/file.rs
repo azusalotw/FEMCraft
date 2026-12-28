@@ -1,10 +1,11 @@
-//! 專案檔（.femcraft）：JSON，內含原始 STEP、切割步驟與分析設定。
+//! 專案檔（.femcraft）：JSON，內含原始 STEP、建模的特徵、切割步驟與分析設定。
 //!
 //! 面和邊都用位置記錄，不用編號，所以幾何核心改版後編號變動也不受影響。
 //! 網格與結果不存，開檔後重切重算就會得到一樣的東西。
 
 use crate::{contact::Contact, dynamic::{Dynamic, Method}, files, nonlinear::Nonlinear, scene::{Cut, Scene}, shell::{Custom, Shell}, study::{self, Condition, Kind, Study}};
 use fem_core::{ElementType, P3};
+use fem_geom::feature::Feature;
 use fem_mesh::Seeds;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -18,7 +19,8 @@ use std::path::Path;
 /// 7：殼加入自動抽中面與個別厚度。沒用到時仍存成較舊的格式。
 /// 8：加入 C3D10、C3D4、S3R、B31。沒用到時仍存成較舊的格式。
 /// 9：加入指定位移與卸載。沒用到時仍存成較舊的格式。
-const FORMAT: u32 = 9;
+/// 10：加入內建建模的特徵。沒用到時仍存成較舊的格式。
+const FORMAT: u32 = 10;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -51,7 +53,10 @@ pub struct Project {
     conditions: Vec<SavedCondition>,
     size: f64,
     edges: Vec<SavedEdge>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    features: Vec<Feature>,
     cuts: Vec<Cut>,
+    /// 從零開始建模時是空的。
     step: String,
 }
 
@@ -109,7 +114,7 @@ impl Project {
         let uses_contact = study.contact.on || study.conditions.iter().any(|c| matches!(c.kind, Kind::Velocity(_)));
         let uses_motion = study.moves() || (study.nonlinear.active() || study.contact.on) && study.nonlinear.release;
         Self {
-            format: if uses_motion { FORMAT } else if newer_element { 8 } else if newer_shell { 7 } else if uses_contact { 6 } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
+            format: if !scene.features().is_empty() { FORMAT } else if uses_motion { 9 } else if newer_element { 8 } else if newer_shell { 7 } else if uses_contact { 6 } else if study.nonlinear.active() { 5 } else if uses_lines { 4 } else if uses_shell { 3 } else { 2 },
             e: study.e,
             nu: study.nu,
             element: match study.element {
@@ -141,6 +146,7 @@ impl Project {
                 middle: scene.parts[p].solid.edge_points(e, &[0.5])[0],
                 count,
             }).collect(),
+            features: scene.features().to_vec(),
             cuts: scene.cuts.clone(),
             step: scene.step.clone(),
         }
@@ -165,7 +171,7 @@ impl Project {
     /// 重建模型。最後一個值是找不到對應面或邊的設定數。
     pub fn restore(&self) -> Result<(Scene, Study, Seeds, usize), Error> {
         let mut scene = Scene::default();
-        scene.load(&self.step)?;
+        scene.rebuild(&self.step, self.features.clone())?;
         for &cut in &self.cuts {
             scene.cut(cut)?;
         }
@@ -471,13 +477,31 @@ mod tests {
         study.shell.middle = true;
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 7);
         study.nonlinear.release = true;
-        assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 9);
         study.nonlinear.large = false;
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 7, "線性分析用不到卸載");
         study.element = study::Element::S3R;
         assert_eq!(Project::capture(&scene, &study, &seeds).format, 8);
         study.conditions.push(Condition { kind: Kind::Move([None; 3]), faces: vec![(0, 0)] });
-        assert_eq!(Project::capture(&scene, &study, &seeds).format, FORMAT);
+        assert_eq!(Project::capture(&scene, &study, &seeds).format, 9);
+    }
+
+    /// 自己建模的零件沒有 STEP，存的是每一步的做法。
+    #[test]
+    fn features_are_saved_as_steps() {
+        use fem_geom::{feature::{Action, Extent, Feature, Kind as Make, Support}, sketch::Sketch};
+        let mut sketch = Sketch::default();
+        let q = sketch.add_point([30.0, 20.0]);
+        sketch.add_rectangle(0, q);
+        let step = Feature { id: 0, name: "拉伸 1".into(), kind: Make::Extrude { support: Support::Datum { axis: 2, offset: 0.0 }, sketch, extent: Extent::Blind(5.0), flip: false, action: Action::New(0) } };
+        let mut scene = crate::scene::Scene::default();
+        scene.set_features(vec![step]).unwrap();
+        let project = Project::capture(&scene, &Study::default(), &Seeds::size(5.0));
+        assert_eq!((project.format, FORMAT), (10, 10));
+        let (back, ..) = Project::read(&serde_json::to_vec(&project).unwrap()).unwrap().restore().unwrap();
+        assert_eq!(back.features(), scene.features());
+        assert!((back.parts[0].volume - 3000.0).abs() < 1e-6 && back.step.is_empty());
+        assert!(!serde_json::to_string(&beam()).unwrap().contains("features"), "舊的功能存成舊的格式");
     }
 
     #[test]

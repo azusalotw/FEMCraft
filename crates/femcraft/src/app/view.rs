@@ -1,6 +1,6 @@
 //! 3D 畫面上的東西：切換幾何／網格／結果、標準視角、座標軸、切割平面的預覽，以及還沒有模型時的開始畫面。
 
-use super::{App, View};
+use super::{App, View, tool::Tool};
 use crate::{camera::Standard, files::Purpose, theme};
 use eframe::egui::{self, Align2, Button, Color32, FontId, Frame, Margin, Painter, Pos2, Rect, RichText, Stroke, Ui, pos2, vec2};
 use fem_core::P3;
@@ -73,6 +73,10 @@ impl App {
                 ui.add_space(8.0);
                 if ui.add(Button::new(RichText::new("選擇 STEP 或專案檔…").color(Color32::WHITE)).fill(theme::ACCENT).min_size(vec2(220.0, 34.0))).clicked() {
                     self.ask_file(Purpose::Open, ui.ctx());
+                }
+                ui.add_space(4.0);
+                if ui.add(Button::new("自己畫零件").min_size(vec2(220.0, 34.0))).on_hover_text("畫草圖，再拉伸或旋轉成實體").clicked() {
+                    self.open_tool(Tool::Extrude);
                 }
                 ui.add_space(12.0);
                 ui.label("或打開範例：");
@@ -154,6 +158,9 @@ mod tests {
         h.get_by_label("選擇 STEP 或專案檔…");
         click(&mut h, "階梯軸");
         assert_eq!((h.state().name.as_str(), h.state().scene.parts.len()), ("階梯軸", 1));
+        let mut h = only(window().into_state(), |ui, a| a.welcome(ui));
+        click(&mut h, "自己畫零件");
+        assert_eq!(h.state().tool, Tool::Extrude);
     }
 
     #[test]

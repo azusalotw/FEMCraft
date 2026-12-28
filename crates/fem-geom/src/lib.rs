@@ -4,7 +4,9 @@
 //! 所以日後要換成別的核心時，只需要改這裡。長度單位一律是 mm。
 
 mod adjacency;
+pub mod feature;
 mod pick;
+pub mod sketch;
 
 use solidcraft_kernel as k;
 
@@ -27,9 +29,17 @@ pub enum Error {
     ExtraLine,
     #[error("幾何核心拒絕了這個操作：{0}")]
     Kernel(String),
+    #[error(transparent)]
+    Feature(Box<feature::Failed>),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
+
+impl From<feature::Failed> for Error {
+    fn from(e: feature::Failed) -> Self {
+        Self::Feature(Box::new(e))
+    }
+}
 
 fn kernel(e: impl std::fmt::Display) -> Error {
     Error::Kernel(e.to_string())
@@ -457,6 +467,12 @@ mod tests {
     #[test]
     fn kernel_errors_keep_their_message() {
         assert_eq!(kernel("原因").to_string(), "幾何核心拒絕了這個操作：原因");
+    }
+
+    #[test]
+    fn feature_errors_keep_their_message() {
+        let e = feature::Failed { step: 1, name: "拉伸 2".into(), error: Error::NoSolid };
+        assert_eq!(Error::from(e).to_string(), "「拉伸 2」做不出來：STEP 檔裡沒有實體");
     }
 
     #[test]

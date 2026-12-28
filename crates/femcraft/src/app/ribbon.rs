@@ -5,6 +5,7 @@ use crate::{abaqus, dynamic::Method, files::{self, Purpose}, icons::{Icon, squar
 use eframe::egui::{self, Button, Color32, FontId, Frame, Key, Margin, Modifiers, Response, Role, Sense, Stroke, Ui, WidgetInfo, pos2, vec2};
 
 const HEIGHT: f32 = 84.0;
+const UNFINISHED: &str = "先在左下角按「完成」或「取消」";
 
 impl App {
     /// 最上面一列：檔案、範例、專案名稱。
@@ -18,6 +19,9 @@ impl App {
             ui.label(egui::RichText::new("FEMCraft").strong().color(Color32::WHITE));
             ui.menu_button("檔案", |ui| {
                 menu_style(ui);
+                if ui.button("新模型").on_hover_text("從空白開始，自己畫零件").clicked() {
+                    self.replace(guard::Next::Empty);
+                }
                 if ui.button("開啟…").on_hover_text(Command::Open.help()).clicked() {
                     self.ask_file(Purpose::Open, ui.ctx());
                 }
@@ -65,51 +69,35 @@ impl App {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             for tab in Tab::ALL {
-                if tab_button(ui, tab, self.tool.tab() == tab).on_hover_text(tab.help()).clicked() {
+                let response = ui.add_enabled_ui(self.making.is_none() || self.tool.tab() == tab, |ui| tab_button(ui, tab, self.tool.tab() == tab)).inner;
+                if response.on_hover_text(tab.help()).on_disabled_hover_text(UNFINISHED).clicked() && self.making.is_none() {
                     self.open_tab(tab);
                 }
             }
         });
     }
 
-    /// 目前這一頁的按鈕。視窗太窄時可以左右捲動。
+    /// 目前這一頁的按鈕；畫草圖時換成畫圖的工具。
     pub(super) fn ribbon(&mut self, ui: &mut Ui) {
-        ui.set_height(HEIGHT);
-        egui::ScrollArea::horizontal().id_salt("ribbon").auto_shrink(false).show(ui, |ui| {
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = 2.0;
-                let mut pressed = None;
-                for (i, (name, items)) in self.tool.tab().groups().iter().enumerate() {
-                    if i > 0 {
-                        let (rect, _) = ui.allocate_exact_size(vec2(9.0, HEIGHT), Sense::hover());
-                        ui.painter().vline(rect.center().x, rect.shrink(6.0).y_range(), Stroke::new(1.0, theme::LINE));
-                    }
-                    // 按鈕少的時候，寬度也要放得下組名。
-                    let name = ui.painter().layout_no_wrap((*name).into(), FontId::proportional(11.0), theme::FAINT);
-                    let group = ui.horizontal_top(|ui| {
-                        ui.set_min_width(name.size().x + 6.0);
-                        for &item in *items {
-                            let why = self.blocked(item);
-                            let selected = item == Item::Tool(self.tool);
-                            let response = ui.add_enabled_ui(why.is_none(), |ui| big_button(ui, item.icon(), item.name(), selected)).inner;
-                            if response.on_hover_text(item.help()).on_disabled_hover_text(why.unwrap_or_default()).clicked() {
-                                pressed = Some(item);
-                            }
-                        }
-                    }).response.rect;
-                    ui.painter().galley(pos2(group.center().x - 0.5 * name.size().x, group.top() + HEIGHT - 3.0 - name.size().y), name, theme::FAINT);
-                }
-                match pressed {
-                    Some(Item::Tool(tool)) => self.press_tool(tool),
-                    Some(Item::Command(command)) => self.run(command, ui.ctx()),
-                    None => {}
-                }
-            });
-        });
+        if self.draft.is_some() {
+            self.draft_ribbon(ui);
+            return;
+        }
+        let groups: Vec<_> = self.tool.tab().groups().iter().map(|(name, items)| (*name, items.iter().map(|&item| Press {
+            id: item, icon: item.icon(), name: item.name(), help: item.help(), selected: item == Item::Tool(self.tool), blocked: self.blocked(item),
+        }).collect())).collect();
+        match buttons(ui, &groups) {
+            Some(Item::Tool(tool)) => self.press_tool(tool),
+            Some(Item::Command(command)) => self.run(command, ui.ctx()),
+            None => {}
+        }
     }
 
     /// 再按一次正在點選的工具，就回到這一頁的第一個工具。
     fn press_tool(&mut self, tool: Tool) {
+        if self.making.is_some() {
+            return;
+        }
         if tool == self.tool && tool.pick() != super::Pick::Face {
             self.open_tab(tool.tab());
         } else {
@@ -122,8 +110,14 @@ impl App {
             // 先看目前用的，不要一打開就換掉使用者的選擇。
             Tab::Solve => self.method_tool(),
             Tab::Mesh => Tool::Size,
+            Tab::Model => self.first_model_tool(),
             _ => tab.tools().next().unwrap_or(Tool::CutPlane),
         });
+    }
+
+    /// 有零件時多半是要切割，沒有零件時要先做一個。
+    pub(super) fn first_model_tool(&self) -> Tool {
+        if self.scene.parts.is_empty() { Tool::Extrude } else { Tool::CutPlane }
     }
 
     /// 目前的分析方法。有些元素只能做靜力分析。
@@ -132,6 +126,10 @@ impl App {
     }
 
     pub(super) fn open_tool(&mut self, tool: Tool) {
+        if self.scene.parts.is_empty() && tool.builds() && !self.tool.builds() {
+            // 還沒有零件時，先看原點附近。
+            self.camera.fit([[-60.0; 3], [60.0; 3]]);
+        }
         self.tool = tool;
         self.pick = tool.pick();
         let method = match tool {
@@ -169,8 +167,15 @@ impl App {
         if item == Item::Command(Command::Open) {
             return None;
         }
+        // 正在用的工具不算，不然它的設定面板就打不開了。
+        if self.making.is_some() && item != Item::Tool(self.tool) {
+            return Some(UNFINISHED.into());
+        }
+        if item == Item::Command(Command::Undo) {
+            return (!self.scene.can_undo()).then(|| "還沒有可以復原的步驟".into());
+        }
         if self.scene.parts.is_empty() {
-            return Some("先開啟零件，或從範例開始".into());
+            return (!matches!(item, Item::Tool(t) if t.builds())).then(|| "先用「拉伸」或「方塊」做零件，或開啟檔案".into());
         }
         let element = self.study.element;
         let linear = || element.linear_only().then(|| format!("{} 目前只能做線性靜力分析", element.name()));
@@ -187,7 +192,6 @@ impl App {
                 _ => None,
             },
             Item::Command(command) => match command {
-                Command::Undo => unless(self.scene.can_undo(), "還沒有切割"),
                 Command::Mesh => self.unmeshable().map(Into::into),
                 Command::Solve if self.busy() => Some("正在計算".into()),
                 Command::Solve => self.unsolvable(),
@@ -245,6 +249,47 @@ impl App {
         self.study_changed();
         self.message = format!("材料已改成{name}。降伏應力要在「塑性」另外填");
     }
+}
+
+/// 工具列上的一個按鈕。
+pub(super) struct Press<T> {
+    pub id: T,
+    pub icon: Icon,
+    pub name: &'static str,
+    pub help: &'static str,
+    pub selected: bool,
+    /// 現在不能按的原因。
+    pub blocked: Option<String>,
+}
+
+/// 一排分組的按鈕，回傳按了哪一個。視窗太窄時可以左右捲動。
+pub(super) fn buttons<T: Copy>(ui: &mut Ui, groups: &[(&'static str, Vec<Press<T>>)]) -> Option<T> {
+    ui.set_height(HEIGHT);
+    let mut pressed = None;
+    egui::ScrollArea::horizontal().id_salt("ribbon").auto_shrink(false).show(ui, |ui| {
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            for (i, (name, items)) in groups.iter().enumerate() {
+                if i > 0 {
+                    let (rect, _) = ui.allocate_exact_size(vec2(9.0, HEIGHT), Sense::hover());
+                    ui.painter().vline(rect.center().x, rect.shrink(6.0).y_range(), Stroke::new(1.0, theme::LINE));
+                }
+                // 按鈕少的時候，寬度也要放得下組名。
+                let name = ui.painter().layout_no_wrap((*name).into(), FontId::proportional(11.0), theme::FAINT);
+                let group = ui.horizontal_top(|ui| {
+                    ui.set_min_width(name.size().x + 6.0);
+                    for item in items {
+                        let response = ui.add_enabled_ui(item.blocked.is_none(), |ui| big_button(ui, item.icon, item.name, item.selected)).inner;
+                        if response.on_hover_text(item.help).on_disabled_hover_text(item.blocked.as_deref().unwrap_or_default()).clicked() {
+                            pressed = Some(item.id);
+                        }
+                    }
+                }).response.rect;
+                ui.painter().galley(pos2(group.center().x - 0.5 * name.size().x, group.top() + HEIGHT - 3.0 - name.size().y), name, theme::FAINT);
+            }
+        });
+    });
+    pressed
 }
 
 /// 深色列上的按鈕。
@@ -438,12 +483,12 @@ mod tests {
     #[test]
     fn blocked_explains_why() {
         let empty = window().into_state();
-        assert!(all().all(|i| empty.blocked(i).is_some() == (i != Item::Command(Command::Open))));
+        assert!(all().all(|i| empty.blocked(i).is_none() == (i == Item::Command(Command::Open) || matches!(i, Item::Tool(t) if t.builds()))));
         let why = |a: &App, i: Item| a.blocked(i).unwrap_or_default();
         let mut a = beam().into_state();
         for (item, text) in [
             (Item::Tool(Tool::SplitBody), "還沒有線"), (Item::Tool(Tool::Contact), "只有一個零件"), (Item::Tool(Tool::Velocity), "只用在動態"),
-            (Item::Tool(Tool::Contour), "還沒有分析結果"), (Item::Tool(Tool::Curve), "塑性、大變形"), (Item::Command(Command::Undo), "還沒有切割"),
+            (Item::Tool(Tool::Contour), "還沒有分析結果"), (Item::Tool(Tool::Curve), "塑性、大變形"), (Item::Command(Command::Undo), "還沒有可以復原"),
             (Item::Command(Command::Solve), "還沒切網格"), (Item::Command(Command::Stop), "現在沒有"), (Item::Command(Command::Export), "還沒切網格"),
         ] {
             assert!(why(&a, item).starts_with(text), "{item:?}：{}", why(&a, item));
@@ -542,6 +587,24 @@ mod tests {
         assert_eq!(*h.state(), [1, 1, 0], "停用的按鈕不能按");
         assert_eq!(h.get_by_label("網格").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
         assert!(h.get_by_label("大").accesskit_node().is_disabled());
+    }
+
+    #[test]
+    fn buttons_return_the_pressed_one() {
+        let mut h = panel([400.0, 200.0], |ui, last: &mut Option<u8>| {
+            let press = |id, name, blocked| Press { id, icon: Icon::Mesh, name, help: "說明", selected: false, blocked };
+            *last = buttons(ui, &[("甲", vec![press(1, "一", None)]), ("乙", vec![press(2, "二", Some("不行".into()))])]).or(*last);
+        }, None);
+        h.run();
+        click(&mut h, "二");
+        assert_eq!(*h.state(), None);
+        click(&mut h, "一");
+        assert_eq!(*h.state(), Some(1));
+    }
+
+    #[test]
+    fn first_model_tool_depends_on_the_model() {
+        assert_eq!((window().into_state().first_model_tool(), beam().into_state().first_model_tool()), (Tool::Extrude, Tool::CutPlane));
     }
 
     #[test]

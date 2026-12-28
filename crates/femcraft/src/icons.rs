@@ -5,6 +5,10 @@ use eframe::egui::{Color32, Painter, Pos2, Rect, Stroke, pos2, vec2};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Icon {
     Open, Save, Undo,
+    Extrude, Revolve, Block, Cylinder, Fillet, Chamfer,
+    Select, Line, Rectangle, Circle, Arc, Guide,
+    Horizontal, Vertical, Parallel, Perpendicular, Equal, Tangent, Concentric, Coincident, FixPoint,
+    Delete, Finish, Cancel,
     CutPlane, CutPoints, CutFace, SplitEdge, SplitFace, SplitBody,
     Steel, Aluminium, Elastic, Plastic, Density, Contact,
     Hex, Tet, Shell, Beam, Size, EdgeCount, Mesh,
@@ -40,6 +44,30 @@ impl Icon {
             Self::Open => &[Ink(&[[3.0, 19.0], [3.0, 5.0], [9.0, 5.0], [11.0, 8.0], [19.0, 8.0], [19.0, 11.0]]), Accent(&[[3.0, 19.0], [6.5, 11.0], [22.0, 11.0], [18.5, 19.0], [3.0, 19.0]])],
             Self::Save => &[Ink(&[[4.0, 4.0], [17.0, 4.0], [20.0, 7.0], [20.0, 20.0], [4.0, 20.0], [4.0, 4.0]]), Ink(&[[8.0, 4.0], [8.0, 9.0], [15.0, 9.0], [15.0, 4.0]]), Accent(&[[8.0, 20.0], [8.0, 13.5], [16.0, 13.5], [16.0, 20.0]])],
             Self::Undo => &[Accent(&[[9.0, 4.0], [4.0, 9.0], [9.0, 14.0]]), Ink(&[[4.0, 9.0], [15.0, 9.0], [19.0, 11.5], [20.0, 15.0], [18.5, 18.5], [15.0, 20.0], [10.0, 20.0]])],
+            Self::Extrude => &[Ink(&[[3.0, 17.0], [12.0, 21.0], [21.0, 17.0], [12.0, 13.0], [3.0, 17.0]]), Accent(&[[12.0, 15.0], [12.0, 3.0]]), Accent(&[[8.0, 7.0], [12.0, 3.0], [16.0, 7.0]])],
+            Self::Revolve => &[Ink(&[[12.0, 2.0], [12.0, 22.0]]), Accent(&[[8.0, 7.5], [4.0, 9.5], [3.0, 12.0], [5.0, 14.8], [12.0, 16.5], [19.0, 14.8], [21.0, 12.0], [20.0, 9.5], [16.0, 7.5]]), Accent(&[[20.0, 6.5], [16.0, 7.5], [17.5, 11.0]])],
+            Self::Block => &[Fill(&[[3.0, 8.0], [12.0, 12.0], [12.0, 21.0], [3.0, 17.0]]), BOX, BOX_EDGE],
+            Self::Cylinder => &[Ink(&[[4.0, 6.0], [7.0, 3.8], [12.0, 3.0], [17.0, 3.8], [20.0, 6.0], [17.0, 8.2], [12.0, 9.0], [7.0, 8.2], [4.0, 6.0], [4.0, 18.0], [7.0, 20.2], [12.0, 21.0], [17.0, 20.2], [20.0, 18.0], [20.0, 6.0]]), Accent(&[[12.0, 6.0], [20.0, 6.0]]), Dot([12.0, 6.0], 1.4)],
+            Self::Fillet => &[Ink(&[[4.0, 21.0], [4.0, 12.0]]), Ink(&[[12.0, 4.0], [21.0, 4.0]]), Ink(&[[21.0, 4.0], [21.0, 21.0], [4.0, 21.0]]), Accent(&[[4.0, 12.0], [4.6, 8.9], [6.3, 6.3], [8.9, 4.6], [12.0, 4.0]])],
+            Self::Chamfer => &[Ink(&[[12.0, 4.0], [21.0, 4.0], [21.0, 21.0], [4.0, 21.0], [4.0, 12.0]]), Accent(&[[4.0, 12.0], [12.0, 4.0]])],
+            Self::Select => &[Accent(&[[6.0, 3.0], [6.0, 18.0], [10.0, 14.5], [13.0, 21.0], [15.5, 20.0], [12.5, 13.5], [18.0, 13.0], [6.0, 3.0]])],
+            Self::Line => &[Accent(&[[4.0, 19.0], [20.0, 5.0]]), Circle([4.0, 19.0], 1.8), Circle([20.0, 5.0], 1.8), Ink(&[[4.0, 5.0], [8.0, 5.0]])],
+            Self::Rectangle => &[Accent(&[[3.0, 6.0], [21.0, 6.0], [21.0, 18.0], [3.0, 18.0], [3.0, 6.0]]), Circle([3.0, 18.0], 1.6), Circle([21.0, 6.0], 1.6)],
+            Self::Circle => &[Circle([12.0, 12.0], 9.0), Dot([12.0, 12.0], 1.8), Accent(&[[12.0, 12.0], [18.4, 5.6]])],
+            Self::Arc => &[Accent(&[[3.0, 18.0], [4.2, 12.5], [7.5, 8.2], [12.0, 6.5], [16.5, 8.2], [19.8, 12.5], [21.0, 18.0]]), Circle([3.0, 18.0], 1.8), Circle([21.0, 18.0], 1.8), Dot([12.0, 6.5], 1.8)],
+            Self::Guide => &[Accent(&[[3.0, 20.0], [9.0, 14.0]]), Accent(&[[11.0, 12.0], [13.0, 10.0]]), Accent(&[[15.0, 8.0], [21.0, 2.0]])],
+            Self::Horizontal => &[Accent(&[[3.0, 12.0], [21.0, 12.0]]), Ink(&[[8.0, 16.0], [16.0, 16.0]]), Dot([3.0, 12.0], 1.8), Dot([21.0, 12.0], 1.8)],
+            Self::Vertical => &[Accent(&[[12.0, 3.0], [12.0, 21.0]]), Ink(&[[16.0, 8.0], [16.0, 16.0]]), Dot([12.0, 3.0], 1.8), Dot([12.0, 21.0], 1.8)],
+            Self::Parallel => &[Accent(&[[3.0, 16.0], [14.0, 4.0]]), Accent(&[[10.0, 20.0], [21.0, 8.0]])],
+            Self::Perpendicular => &[Accent(&[[12.0, 4.0], [12.0, 19.0]]), Accent(&[[3.0, 19.0], [21.0, 19.0]]), Ink(&[[12.0, 14.5], [16.5, 14.5], [16.5, 19.0]])],
+            Self::Equal => &[Accent(&[[5.0, 9.0], [19.0, 9.0]]), Accent(&[[5.0, 15.0], [19.0, 15.0]])],
+            Self::Tangent => &[Circle([11.0, 14.0], 7.0), Accent(&[[2.0, 7.0], [22.0, 7.0]])],
+            Self::Concentric => &[Circle([12.0, 12.0], 9.0), Circle([12.0, 12.0], 4.5), Dot([12.0, 12.0], 1.5)],
+            Self::Coincident => &[Ink(&[[3.0, 20.0], [12.0, 11.0], [21.0, 20.0]]), Ink(&[[12.0, 11.0], [12.0, 3.0]]), Dot([12.0, 11.0], 3.0)],
+            Self::FixPoint => &[Dot([12.0, 7.0], 3.0), Ink(&[[12.0, 10.0], [12.0, 17.0]]), GROUND, Ink(&[[8.0, 17.0], [5.0, 21.0]]), Ink(&[[16.0, 17.0], [13.0, 21.0]])],
+            Self::Delete => &[Ink(&[[4.0, 6.0], [20.0, 6.0]]), Ink(&[[9.0, 6.0], [9.0, 3.0], [15.0, 3.0], [15.0, 6.0]]), Accent(&[[6.0, 6.0], [7.0, 21.0], [17.0, 21.0], [18.0, 6.0]]), Accent(&[[10.0, 10.0], [10.0, 17.0]]), Accent(&[[14.0, 10.0], [14.0, 17.0]])],
+            Self::Finish => &[Accent(&[[4.0, 13.0], [10.0, 19.0], [21.0, 5.0]])],
+            Self::Cancel => &[Ink(&[[5.0, 5.0], [19.0, 19.0]]), Ink(&[[19.0, 5.0], [5.0, 19.0]])],
             Self::CutPlane => &[BOX, Accent(&[[9.0, 1.5], [9.0, 16.0], [15.0, 22.5], [15.0, 8.0], [9.0, 1.5]])],
             Self::CutPoints => &[BOX, Accent(&[[12.0, 3.5], [21.0, 17.0], [3.0, 17.0], [12.0, 3.5]]), Dot([12.0, 3.5], 2.2), Dot([21.0, 17.0], 2.2), Dot([3.0, 17.0], 2.2)],
             Self::CutFace => &[BOX, BOX_EDGE, Fill(&[[3.0, 8.0], [12.0, 3.5], [21.0, 8.0], [12.0, 12.0]])],
@@ -102,7 +130,9 @@ mod tests {
     use super::*;
     use eframe::egui::Context;
 
-    const ALL: [Icon; 35] = [
+    const ALL: [Icon; 59] = [
+        Icon::Extrude, Icon::Revolve, Icon::Block, Icon::Cylinder, Icon::Fillet, Icon::Chamfer, Icon::Select, Icon::Line, Icon::Rectangle, Icon::Circle, Icon::Arc, Icon::Guide,
+        Icon::Horizontal, Icon::Vertical, Icon::Parallel, Icon::Perpendicular, Icon::Equal, Icon::Tangent, Icon::Concentric, Icon::Coincident, Icon::FixPoint, Icon::Delete, Icon::Finish, Icon::Cancel,
         Icon::Open, Icon::Save, Icon::Undo, Icon::CutPlane, Icon::CutPoints, Icon::CutFace, Icon::SplitEdge, Icon::SplitFace, Icon::SplitBody,
         Icon::Steel, Icon::Aluminium, Icon::Elastic, Icon::Plastic, Icon::Density, Icon::Contact, Icon::Hex, Icon::Tet, Icon::Shell, Icon::Beam,
         Icon::Size, Icon::EdgeCount, Icon::Mesh, Icon::Fix, Icon::Move, Icon::Pressure, Icon::Force, Icon::Velocity, Icon::Static, Icon::Explicit,

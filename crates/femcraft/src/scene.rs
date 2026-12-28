@@ -1,7 +1,7 @@
 //! 目前的模型：一組實體、各自的顯示網格、選取的面，以及切割的復原紀錄。
 
 use crate::{study::FaceId, viewport::{Drawing, Vertex}};
-use fem_geom::{CutPlane, Cutter, Error, FaceKind, P3, Ray, Result, Solid, TriMesh, distance, read_step};
+use fem_geom::{feature::{self, Anchor, Built, Feature, Support}, CutPlane, Cutter, Error, FaceKind, P3, Ray, Result, Solid, TriMesh, distance, read_step};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -14,7 +14,7 @@ pub struct Part {
     pub meshable: std::result::Result<(), fem_mesh::Unmeshable>,
     /// 畫在平面上的線（邊的編號），以及沿它切體的平面。
     pub lines: Vec<(usize, CutPlane)>,
-    /// 來自 STEP 檔的第幾個零件，切割後不變。
+    /// 第幾個零件，切割後不變。
     pub body: usize,
 }
 
@@ -38,14 +38,40 @@ pub enum Cut {
     FaceLine { from: P3, to: P3 },
 }
 
+impl Cut {
+    /// 換掉步驟裡記住的位置。無限平面沒有對應的位置，維持不變。
+    fn moved(self, to: impl Fn(P3) -> Option<P3>) -> Option<Self> {
+        Some(match self {
+            Self::Plane { .. } => self,
+            Self::Face { point } => Self::Face { point: to(point)? },
+            Self::EdgePoint { point } => Self::EdgePoint { point: to(point)? },
+            Self::FaceLine { from, to: end } => Self::FaceLine { from: to(from)?, to: to(end)? },
+        })
+    }
+}
+
+/// 某個時候的模型，復原和比對前後的面都要用。
+#[derive(Clone, Default)]
+pub struct Snapshot {
+    pub parts: Vec<Part>,
+    cuts: Vec<Cut>,
+    features: Vec<Feature>,
+    built: Built,
+}
+
+/// 模型 = 匯入的 STEP，加上建模的特徵，再加上切割。
 #[derive(Default)]
 pub struct Scene {
     pub parts: Vec<Part>,
     pub selection: Vec<Selection>,
-    /// 原始 STEP 內容與切割步驟，合起來就是目前的模型。
+    /// 原始 STEP 內容；從零開始建模時是空的。
     pub step: String,
+    imported: Vec<Solid>,
+    features: Vec<Feature>,
+    /// 做完特徵、還沒切割的零件。
+    built: Built,
     pub cuts: Vec<Cut>,
-    undo: Vec<Vec<Part>>,
+    undo: Vec<Snapshot>,
 }
 
 pub const PALETTE: [[u8; 3]; 6] =
@@ -58,11 +84,77 @@ const EDGE: [u8; 3] = [25, 28, 34];
 impl Scene {
     /// 讀 STEP，回傳警告。失敗時模型維持原狀。
     pub fn load(&mut self, step: &str) -> Result<Vec<String>> {
-        let read = read_step(step)?;
-        let chord = 5e-4 * diagonal(&read.solids)?;
-        let parts = read.solids.into_iter().enumerate().map(|(body, s)| Part::new(s, chord, body)).collect::<Result<_>>()?;
-        *self = Self { parts, step: step.into(), ..Self::default() };
-        Ok(read.warnings)
+        self.rebuild(step, Vec::new())
+    }
+
+    /// 從 STEP 與特徵重建模型，還沒有切割。`step` 是空的代表從零開始建模。
+    pub fn rebuild(&mut self, step: &str, features: Vec<Feature>) -> Result<Vec<String>> {
+        let (imported, warnings) = if step.is_empty() && !features.is_empty() {
+            Default::default()
+        } else {
+            let read = read_step(step)?;
+            (read.solids, read.warnings)
+        };
+        let built = feature::build(&imported, &features)?;
+        *self = Self { parts: parts_of(&built)?, step: step.into(), imported, features, built, ..Self::default() };
+        Ok(warnings)
+    }
+
+    pub fn features(&self) -> &[Feature] {
+        &self.features
+    }
+
+    /// 換成新的特徵清單，重做之後的切割。回傳有幾個切割對不上新的形狀而拿掉。失敗時模型維持原狀。
+    pub fn set_features(&mut self, features: Vec<Feature>) -> Result<usize> {
+        let built = feature::build(&self.imported, &features)?;
+        let parts = parts_of(&built)?;
+        let old = self.snapshot();
+        (self.parts, self.features, self.built) = (parts, features, built);
+        self.cuts.clear();
+        let depth = self.undo.len();
+        for &cut in &old.cuts {
+            if let Some(cut) = cut.moved(|p| old.built.follow(&self.built, p)) {
+                // 對不上的切割直接跳過，不能讓整個修改失敗。
+                let _ = self.cut(cut);
+            }
+        }
+        let lost = old.cuts.len() - self.cuts.len();
+        // 重做切割不算新的步驟，整個修改一次復原。
+        self.undo.truncate(depth);
+        self.undo.push(old);
+        self.selection.clear();
+        Ok(lost)
+    }
+
+    /// 做到第 `step` 個特徵之前的零件，修改那個特徵時用。
+    pub fn before(&self, step: usize) -> Result<Built> {
+        Ok(feature::build(&self.imported, &self.features[..step])?)
+    }
+
+    /// 做完全部特徵的零件。
+    pub fn built(&self) -> &Built {
+        &self.built
+    }
+
+    /// 零件的編號；建模時用它指定要加工哪個零件。
+    pub fn body_id(&self, part: usize) -> usize {
+        self.built.bodies[self.parts[part].body].0
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        Snapshot { parts: self.parts.clone(), cuts: self.cuts.clone(), features: self.features.clone(), built: self.built.clone() }
+    }
+
+    /// 只選了一個平面時，可以在上面畫草圖。
+    pub fn support(&self) -> Option<Support> {
+        let [s] = self.selection[..] else { return None };
+        (self.face_kind(s.id) == FaceKind::Plane).then_some(())?;
+        Some(Support::Face { at: self.built.anchor(self.point_on(s.id)?), normal: s.normal })
+    }
+
+    /// 邊的中點，以特徵的方式記住。
+    pub fn edge_anchor(&self, (part, edge): (usize, usize)) -> Anchor {
+        self.built.anchor(self.parts[part].solid.edge_points(edge, &[0.5])[0])
     }
 
     /// 做一次切割，回傳有沒有切到東西。失敗時模型維持原狀。
@@ -78,7 +170,8 @@ impl Scene {
         let faces = |parts: &[Part]| parts.iter().map(|p| p.solid.faces().len()).sum::<usize>();
         let changed = matches!(cut, Cut::EdgePoint { .. }) || faces(&parts) != faces(&self.parts);
         if changed {
-            self.undo.push(std::mem::replace(&mut self.parts, parts));
+            self.undo.push(self.snapshot());
+            self.parts = parts;
             self.cuts.push(cut);
             self.selection.clear();
         }
@@ -165,6 +258,11 @@ impl Scene {
         self.parts.iter().any(|p| p.body != self.parts[0].body)
     }
 
+    /// 上一步只是在邊上加點，形狀沒有變。
+    pub fn last_was_a_point(&self) -> bool {
+        matches!(self.cuts.last(), Some(Cut::EdgePoint { .. })) && self.undo.last().is_some_and(|u| u.features == self.features)
+    }
+
     /// 使用者加在邊上的點。
     pub fn points(&self) -> impl Iterator<Item = P3> + '_ {
         self.cuts.iter().filter_map(|c| if let Cut::EdgePoint { point } = c { Some(*point) } else { None })
@@ -208,16 +306,30 @@ impl Scene {
 
     /// 切割或復原之後，原本的面（以內部一點加上所屬的舊實體表示）現在是哪些面。
     /// 一個面可能被切成幾塊，也可能由幾塊合回一塊。
-    pub fn successors(&self, old: &[Part], (part, face): FaceId) -> Vec<FaceId> {
+    #[cfg(test)]
+    pub fn successors(&self, old: &[Part], id: FaceId) -> Vec<FaceId> {
+        self.matching(old, id, Some, Some)
+    }
+
+    /// 和 `successors` 相同，但特徵的尺寸也可能改過，面會移到別的位置。
+    pub fn followers(&self, old: &Snapshot, id: FaceId) -> Vec<FaceId> {
+        if old.features == self.features {
+            return self.matching(&old.parts, id, Some, Some);
+        }
+        self.matching(&old.parts, id, |p| old.built.follow(&self.built, p), |p| self.built.follow(&old.built, p))
+    }
+
+    /// `forward` 把舊模型上的點換到新模型，`back` 相反。
+    fn matching(&self, old: &[Part], (part, face): FaceId, forward: impl Fn(P3) -> Option<P3>, back: impl Fn(P3) -> Option<P3>) -> Vec<FaceId> {
         let tol = self.tolerance();
         let before = &old[part].solid;
-        let inside = before.face_samples(&old[part].mesh, face, 1);
+        let inside: Vec<P3> = before.face_samples(&old[part].mesh, face, 1).into_iter().filter_map(forward).collect();
         self.parts.iter().enumerate().flat_map(|(i, p)| (0..p.solid.faces().len()).map(move |f| (i, f)))
             .filter(|&(i, f)| {
                 let now = &self.parts[i];
                 now.solid.faces()[f].kind == before.faces()[face].kind
                     && (inside.iter().any(|&q| now.solid.face_contains(f, q, tol))
-                        || now.solid.face_samples(&now.mesh, f, 1).iter().any(|&q| before.face_contains(face, q, tol)))
+                        || now.solid.face_samples(&now.mesh, f, 1).into_iter().filter_map(&back).any(|q| before.face_contains(face, q, tol)))
             }).collect()
     }
 
@@ -226,9 +338,8 @@ impl Scene {
     }
 
     pub fn undo(&mut self) {
-        if let Some(parts) = self.undo.pop() {
-            self.parts = parts;
-            self.cuts.pop();
+        if let Some(old) = self.undo.pop() {
+            (self.parts, self.cuts, self.features, self.built) = (old.parts, old.cuts, old.features, old.built);
             self.selection.clear();
         }
     }
@@ -321,6 +432,12 @@ impl Part {
     }
 }
 
+/// 每個零件一塊。
+fn parts_of(built: &Built) -> Result<Vec<Part>> {
+    let chord = 5e-4 * diagonal(built.bodies.iter().map(|b| &b.1))?;
+    built.bodies.iter().enumerate().map(|(body, (_, s))| Part::new(s.clone(), chord, body)).collect()
+}
+
 fn merged_bounds<'a>(solids: impl IntoIterator<Item = &'a Solid>) -> Result<Option<[P3; 2]>> {
     let mut all: Option<[P3; 2]> = None;
     for s in solids {
@@ -340,6 +457,7 @@ fn diagonal<'a>(solids: impl IntoIterator<Item = &'a Solid>) -> Result<f64> {
 mod tests {
     use super::*;
     use crate::testing::{BEAM, SHAFT, face, scene};
+    use fem_geom::{feature::{Action, Extent, Kind}, sketch::Sketch};
 
     #[test]
     fn bodies_survive_cuts_and_undo() {
@@ -508,6 +626,95 @@ mod tests {
         s.cut(x(30.0)).unwrap();
         assert_eq!(s.successors(&old, top).len(), 2);
         assert_eq!(s.successors(&old, left), [face(&s, [0.0, 10.0, 5.0])]);
+    }
+
+    /// 60×40×10 的底板，從零開始建模。
+    fn plate(height: f64) -> Feature {
+        let mut sketch = Sketch::default();
+        let q = sketch.add_point([60.0, 40.0]);
+        sketch.add_rectangle(0, q);
+        Feature { id: 0, name: "拉伸 1".into(), kind: Kind::Extrude { support: Support::Datum { axis: 2, offset: 0.0 }, sketch, extent: Extent::Blind(height), flip: false, action: Action::New(0) } }
+    }
+
+    fn built() -> Scene {
+        let mut s = Scene::default();
+        s.set_features(vec![plate(10.0)]).unwrap();
+        s
+    }
+
+    #[test]
+    fn features_build_a_model_from_nothing() {
+        let mut s = built();
+        assert_eq!((s.parts.len(), s.features().len(), s.built().bodies.len(), s.body_id(0)), (1, 1, 1, 0));
+        assert!((s.parts[0].volume - 24000.0).abs() < 1e-6);
+        let text = s.set_features(vec![plate(0.0)]).unwrap_err().to_string();
+        assert!(text.starts_with("「拉伸 1」做不出來") && s.parts.len() == 1, "失敗時維持原狀");
+        s.undo();
+        assert!(s.parts.is_empty() && s.features().is_empty());
+    }
+
+    /// 改高度之後，頂面仍是頂面，切割也要重做；高度減半後對不上的切割拿掉。
+    #[test]
+    fn set_features_carries_faces_and_cuts() {
+        let mut s = built();
+        s.cut(x(30.0)).unwrap();
+        s.cut(Cut::EdgePoint { point: [15.0, 0.0, 10.0] }).unwrap();
+        s.cut(Cut::Plane { origin: [0.0, 0.0, 8.0], normal: [0.0, 0.0, 1.0] }).unwrap();
+        let old = s.snapshot();
+        let top = face(&s, [15.0, 20.0, 10.0]);
+        assert_eq!(s.set_features(vec![plate(5.0)]).unwrap(), 1);
+        assert_eq!((s.parts.len(), s.points().collect::<Vec<_>>()), (2, vec![[15.0, 0.0, 5.0]]));
+        assert_eq!(s.followers(&old, top), [face(&s, [15.0, 20.0, 5.0])]);
+        s.undo();
+        assert_eq!((s.parts.len(), s.cuts.len()), (4, 3), "整個修改一次復原");
+    }
+
+    #[test]
+    fn rebuild_needs_a_step_or_features() {
+        let mut s = Scene::default();
+        assert!(s.rebuild("", Vec::new()).is_err());
+        assert!(s.rebuild("", vec![plate(10.0)]).unwrap().is_empty() && s.parts.len() == 1 && !s.can_undo());
+        s.rebuild(BEAM, vec![Feature { kind: Kind::Extrude { support: Support::Datum { axis: 2, offset: 50.0 }, sketch: plate(1.0).kind.sketch().unwrap().1.clone(), extent: Extent::Blind(1.0), flip: false, action: Action::New(1) }, ..plate(1.0) }]).unwrap();
+        assert_eq!((s.parts.len(), s.body_id(1)), (2, 1));
+    }
+
+    #[test]
+    fn before_stops_at_the_given_step() {
+        let s = built();
+        assert_eq!((s.before(0).unwrap().bodies.len(), s.before(1).unwrap().bodies.len()), (0, 1));
+    }
+
+    #[test]
+    fn support_and_edge_anchor_remember_the_feature() {
+        let mut s = built();
+        assert!(s.support().is_none());
+        s.select(&[face(&s, [30.0, 20.0, 10.0])]);
+        assert!(matches!(s.support(), Some(Support::Face { at: Anchor::Cap { feature: 0, end: true, .. }, normal }) if normal == [0.0, 0.0, 1.0]));
+        let edge = s.edge_at([60.0, 40.0, 5.0]).unwrap();
+        assert!(matches!(s.edge_anchor(edge), Anchor::Side { feature: 0, depth, .. } if (depth - 0.5).abs() < 1e-9));
+        let mut s = scene(SHAFT);
+        s.select(&[face(&s, [12.0, 16.0, 30.0])]);
+        assert!(s.support().is_none(), "圓柱面不能畫草圖");
+    }
+
+    #[test]
+    fn moved_cuts_keep_planes() {
+        let up = |p: P3| Some([p[0], p[1], p[2] + 1.0]);
+        assert_eq!(x(3.0).moved(up), Some(x(3.0)));
+        assert_eq!(Cut::Face { point: [0.0; 3] }.moved(up), Some(Cut::Face { point: [0.0, 0.0, 1.0] }));
+        assert_eq!(Cut::EdgePoint { point: [0.0; 3] }.moved(up), Some(Cut::EdgePoint { point: [0.0, 0.0, 1.0] }));
+        assert_eq!(Cut::FaceLine { from: [0.0; 3], to: [1.0; 3] }.moved(up), Some(Cut::FaceLine { from: [0.0, 0.0, 1.0], to: [1.0, 1.0, 2.0] }));
+        assert_eq!(Cut::EdgePoint { point: [0.0; 3] }.moved(|_| None), None);
+    }
+
+    #[test]
+    fn last_was_a_point_looks_at_the_last_step_only() {
+        let mut s = built();
+        s.cut(Cut::EdgePoint { point: [15.0, 0.0, 10.0] }).unwrap();
+        assert!(s.last_was_a_point());
+        s.set_features(vec![plate(5.0)]).unwrap();
+        assert!(!s.last_was_a_point(), "最後一步是改尺寸");
+        assert_eq!(parts_of(s.built()).unwrap().len(), 1);
     }
 
     #[test]

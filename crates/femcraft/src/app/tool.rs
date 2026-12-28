@@ -20,6 +20,12 @@ pub(super) enum Tab {
 /// 有設定要填，或要在畫面上點選的功能。選了之後，左下角顯示它的設定。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Tool {
+    Extrude,
+    Revolve,
+    Block,
+    Cylinder,
+    Fillet,
+    Chamfer,
     CutPlane,
     CutPoints,
     CutFace,
@@ -86,7 +92,7 @@ impl Tab {
 
     pub fn help(self) -> &'static str {
         match self {
-            Self::Model => "匯入零件，切割成容易切網格的形狀",
+            Self::Model => "自己畫零件或匯入，再切割成容易切網格的形狀",
             Self::Material => "零件是什麼材料",
             Self::Contact => "零件之間是黏在一起，還是會分開、滑動",
             Self::Mesh => "選元素種類與大小，切網格",
@@ -100,6 +106,8 @@ impl Tab {
     pub fn groups(self) -> &'static [(&'static str, &'static [Item])] {
         match self {
             Self::Model => &[
+                ("建立形狀", &[Use(Tool::Extrude), Use(Tool::Revolve), Use(Tool::Block), Use(Tool::Cylinder)]),
+                ("修飾", &[Use(Tool::Fillet), Use(Tool::Chamfer)]),
                 ("匯入", &[Do(Command::Open)]),
                 ("切割實體", &[Use(Tool::CutPlane), Use(Tool::CutPoints), Use(Tool::CutFace)]),
                 ("分割邊與面", &[Use(Tool::SplitEdge), Use(Tool::SplitFace), Use(Tool::SplitBody)]),
@@ -144,6 +152,12 @@ impl Tool {
 
     pub fn name(self) -> &'static str {
         match self {
+            Self::Extrude => "拉伸",
+            Self::Revolve => "旋轉",
+            Self::Block => "方塊",
+            Self::Cylinder => "圓柱",
+            Self::Fillet => "圓角",
+            Self::Chamfer => "倒角",
             Self::CutPlane => "平面切割",
             Self::CutPoints => "三點切割",
             Self::CutFace => "沿面切割",
@@ -176,6 +190,12 @@ impl Tool {
     /// 一兩句說明，顯示在設定面板上，也是按鈕的提示。
     pub fn help(self) -> &'static str {
         match self {
+            Self::Extrude => "在平面上畫輪廓，再拉出厚度。可以做新零件、加到零件上，或挖掉材料",
+            Self::Revolve => "在平面上畫輪廓，再繞一條軸旋轉。適合軸、輪子和管子",
+            Self::Block => "直接輸入長寬高，不必畫草圖",
+            Self::Cylinder => "直接輸入半徑和高度。也可以選「挖掉」來鑽孔",
+            Self::Fillet => "把選取的邊磨成圓的。內凹的邊會補上材料，可以減少應力集中",
+            Self::Chamfer => "把選取的邊斜切掉，兩邊切掉一樣長",
             Self::CutPlane => "用垂直於 X、Y 或 Z 軸的平面切開零件。藍框是要切的位置",
             Self::CutPoints => "在畫面上點三個頂點，用通過它們的平面切開零件",
             Self::CutFace => "點一個平面、圓柱面或圓錐面，把它延伸出去切開零件",
@@ -207,6 +227,12 @@ impl Tool {
 
     pub fn icon(self) -> Icon {
         match self {
+            Self::Extrude => Icon::Extrude,
+            Self::Revolve => Icon::Revolve,
+            Self::Block => Icon::Block,
+            Self::Cylinder => Icon::Cylinder,
+            Self::Fillet => Icon::Fillet,
+            Self::Chamfer => Icon::Chamfer,
             Self::CutPlane => Icon::CutPlane,
             Self::CutPoints => Icon::CutPoints,
             Self::CutFace => Icon::CutFace,
@@ -236,6 +262,11 @@ impl Tool {
         }
     }
 
+    /// 沒有零件時也能用，會做出新的形狀。
+    pub fn builds(self) -> bool {
+        matches!(self, Self::Extrude | Self::Revolve | Self::Block | Self::Cylinder)
+    }
+
     /// 用這個工具時，在畫面上點一下會選到什麼。
     pub fn pick(self) -> Pick {
         match self {
@@ -243,7 +274,7 @@ impl Tool {
             Self::SplitEdge => Pick::Split(None, 0.5),
             Self::SplitFace => Pick::Line(Vec::new()),
             Self::SplitBody => Pick::Along,
-            Self::EdgeCount => Pick::Edge(Vec::new()),
+            Self::EdgeCount | Self::Fillet | Self::Chamfer => Pick::Edge(Vec::new()),
             _ => Pick::Face,
         }
     }
@@ -256,7 +287,7 @@ impl Tool {
             Self::SplitEdge => "請在畫面上點一條邊",
             Self::SplitFace => "請點同一個面上的兩個點",
             Self::SplitBody => "請點一條藍色的線",
-            Self::EdgeCount => "請在畫面上點一條邊（⌘ 或 Ctrl 可選多條）",
+            Self::EdgeCount | Self::Fillet | Self::Chamfer => "請在畫面上點一條邊（⌘ 或 Ctrl 可選多條）",
             Self::Fix | Self::Move | Self::Pressure | Self::Force | Self::Velocity => "請在畫面上點選面（⌘ 或 Ctrl 可選多個）",
             _ => return None,
         })
@@ -278,7 +309,7 @@ impl Command {
     pub fn name(self) -> &'static str {
         match self {
             Self::Open => "開啟檔案",
-            Self::Undo => "復原切割",
+            Self::Undo => "復原",
             Self::Steel => "結構鋼",
             Self::Aluminium => "鋁合金",
             Self::Mesh => "切網格",
@@ -291,7 +322,7 @@ impl Command {
     pub fn help(self) -> &'static str {
         match self {
             Self::Open => "STEP 檔或 FEMCraft 專案",
-            Self::Undo => "回到上一次切割或分割之前",
+            Self::Undo => "回到上一次建模、切割或分割之前",
             Self::Steel => "E = 210000 MPa、ν = 0.3、密度 7850 kg/m³",
             Self::Aluminium => "E = 70000 MPa、ν = 0.33、密度 2700 kg/m³",
             Self::Mesh => "依照元素種類與大小切網格",
@@ -376,6 +407,12 @@ mod tests {
             assert!(tool.pick() == Pick::Face || tool.prompt().is_some(), "{tool:?} 要說明點什麼");
         }
         assert!(Tool::SplitBody.pick() == Pick::Along && Tool::Size.prompt().is_none());
+    }
+
+    #[test]
+    fn builds_needs_no_model() {
+        let all: Vec<Tool> = Tab::ALL.into_iter().flat_map(Tab::tools).filter(|t| t.builds()).collect();
+        assert_eq!(all, [Tool::Extrude, Tool::Revolve, Tool::Block, Tool::Cylinder]);
     }
 
     /// 每種元素剛好屬於一類。

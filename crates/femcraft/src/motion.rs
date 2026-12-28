@@ -29,7 +29,10 @@ impl Motion {
 
 /// 輸入移動量。按下按鈕時回傳要加的條件。
 pub fn tools(ui: &mut Ui, m: &mut Motion) -> Option<Kind> {
-    ui.horizontal(|ui| {
+    // 數字長時換行，不要把左側面板撐寬。
+    ui.horizontal_wrapped(|ui| {
+        let s = ui.spacing_mut();
+        (s.item_spacing.x, s.icon_spacing, s.button_padding.x, s.interact_size.x) = (4.0, 2.0, 4.0, 36.0);
         for ((on, by), name) in m.on.iter_mut().zip(&mut m.by).zip(["Ux", "Uy", "Uz"]) {
             ui.checkbox(on, name).on_hover_text("沒勾的方向可以自由移動；勾選並填 0 就是不能動");
             ui.add_enabled(*on, DragValue::new(by).speed(0.01))
